@@ -14,7 +14,7 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | `kem_dek` | `KEM_DEK:v1` data-key derivation, HKDF-SHA-256 (Section 9.2) | `kem-dek-001` |
 | `file_format` | `FILE:v1` header, chunk hashes, signed input, footer, object framing (Section 9.4) | `file-001` |
 | `audit` | `AUDIT_EVENT:v1` hash chain (interface contracts, Section 4.4) | `audit-chain-001` |
-| `provider` | Backend-neutral `CryptoProvider` port; algorithms named by registry `algorithm_name` | Backend tests |
+| `provider` | Backend-neutral `CryptoProvider` port (interface contracts 4.2): opaque `KeyHandle`s bound to one provider and one algorithm, incremental hashing, key import and export; algorithms named by registry `algorithm_name` | Backend tests, including key-isolation tests |
 | `chain` | Provider chain and startup capability check, with the validated-module requirement (Sections 6.1, 6.2, 6.4) | Checked against the `nist_default` settings of policy pack 2026.12.2 |
 | `hybrid` | `X25519MLKEM768` composed from provider components; `Z' = Z_MLKEM \|\| Z_X25519` into `KEM_DEK:v1` (Section 9.2) | Round trip, tamper test |
 | `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512` (Section 9.2) | Round trip, component-stripping tests (RFC test vectors pending) |
@@ -24,6 +24,8 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | Crate | Algorithms | Not supported (needs another backend) |
 | :--- | :--- | :--- |
 | `pqc-agility-provider-aws-lc` | AES-256-CTR, HMAC-SHA256/384/512, SHA-256/384/512, HKDF-SHA-256, AES-256-KW, ML-KEM-768/1024, X25519, ML-DSA-65/87, Ed25519 | SLH-DSA, KMAC256, Ed448, ECDSA-P384, XChaCha20 |
+
+**End-to-end flows.** `tests/end_to_end.rs` runs encrypt-then-MAC (HMAC-SHA512) and encrypt-then-sign (ML-DSA-65, ML-DSA-87, `MLDSA65-Ed25519-SHA512`) for database fields in Mode A, and Mode B envelopes with ML-KEM-768 and `X25519MLKEM768`. Each stored field is altered in 12 or more ways (ciphertext, IV, tag, row, column, table, row version, key version, organization, KEM ciphertext); every alteration must fail verification, and a spy provider confirms that nothing is decrypted or decapsulated after a failed verification. These flows are reference implementations; the runtime engine will be held to the same tests.
 
 The `aws-lc-rs` backend is checked with published known-answer tests (NIST SP 800-38A F.5.5, RFC 4231, RFC 5869, RFC 3394 §4.6, RFC 8032), the specification's `db-field-001` and `kem-dek-001` vectors, and round trips with registry sizes for ML-KEM and ML-DSA.
 
