@@ -70,3 +70,18 @@ pub fn derive_dek_with_info(
         .map_err(|_| Error::OutOfRange("HKDF output length"))?;
     Ok(okm)
 }
+
+/// Derives the data key through a provider. The key never leaves the provider: it is returned as
+/// a handle bound to `data_algorithm` (e.g., `AES-256-CTR`). `ikm` holds the shared-secret parts
+/// in their fixed order (one for pure ML-KEM; `Z_MLKEM`, `Z_X25519` for the hybrid).
+pub fn derive_dek_handle(
+    provider: &dyn crate::provider::CryptoProvider,
+    ikm: &[&crate::provider::KeyHandle],
+    ctx: &KemDekContext<'_>,
+    data_algorithm: &str,
+) -> crate::provider::ProviderResult<crate::provider::KeyHandle> {
+    let info = ctx
+        .info()
+        .map_err(|_| crate::provider::ProviderError::InvalidInput("KEM_DEK context"))?;
+    provider.hkdf("HKDF-SHA-256", ikm, &[], &info, data_algorithm, 32)
+}

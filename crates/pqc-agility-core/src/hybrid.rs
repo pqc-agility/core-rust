@@ -3,14 +3,22 @@
 //! Composed from any providers' `ML-KEM-768` and `X25519` components:
 //!
 //! * public key  = ML-KEM-768 encapsulation key (1,184 bytes) || X25519 public key (32 bytes)
-//! * private key = ML-KEM-768 decapsulation key || X25519 private scalar (32 bytes)
+//! * private key = ML-KEM-768 decapsulation key || X25519 private scalar (32 bytes) when stored
+//!   in the secrets store; in memory, one [`KeyHandle`] holding both component handles
 //! * ciphertext  = ML-KEM-768 ciphertext (1,088 bytes) || X25519 ephemeral public key (32 bytes)
 //! * shared secret `Z'` = `Z_MLKEM || Z_X25519` (64 bytes), always passed through `KEM_DEK:v1`
-//!   ([`crate::kem_dek`]), which binds the ciphertext and the recipient public key.
+//!   ([`crate::kem_dek::derive_dek_handle`]), which binds the ciphertext and the recipient public key.
+//!
+//! Both parts of `Z'` are placed in the post-quantum provider, so the key derivation runs there.
+//! When the classical component comes from another provider, its shared secret is moved with
+//! [`move_secret`]; SP 800-56C Rev. 2 allows such an auxiliary secret to come from outside the
+//! validated boundary.
 
 use zeroize::Zeroizing;
 
-use crate::provider::{CryptoProvider, Encapsulation, KeyPair, ProviderError, ProviderResult};
+use crate::provider::{
+    CryptoProvider, GeneratedKey, KeyHandle, ProviderError, ProviderResult, move_secret,
+};
 
 /// Registry name of the hybrid KEM.
 pub const X25519_MLKEM768: &str = "X25519MLKEM768";
@@ -18,24 +26,93 @@ pub const X25519_MLKEM768: &str = "X25519MLKEM768";
 pub const PQ_COMPONENT: &str = "ML-KEM-768";
 /// Classical component (second in the fixed order).
 pub const CLASSICAL_COMPONENT: &str = "X25519";
+/// Owner name of key handles composed in the core.
+pub const CORE_PROVIDER: &str = "pqc-agility-core";
 
 const MLKEM768_PUBLIC: usize = 1184;
 const MLKEM768_CIPHERTEXT: usize = 1088;
 const X25519_LEN: usize = 32;
 
+/// Private key of the hybrid: one handle per component.
+struct HybridPrivateKey {
+    pq: KeyHandle,
+    classical: KeyHandle,
+}
+
+fn parts(key: &KeyHandle) -> ProviderResult<&HybridPrivateKey> {
+    key.material_for::<HybridPrivateKey>(CORE_PROVIDER, X25519_MLKEM768)
+}
+
+/// The hybrid shared secret `Z'`, both parts held by the post-quantum provider.
+#[derive(Debug)]
+pub struct HybridSecret {
+    z_mlkem: KeyHandle,
+    z_x25519: KeyHandle,
+}
+
+impl HybridSecret {
+    /// The input keying material in its fixed order, for [`crate::kem_dek::derive_dek_handle`].
+    pub fn ikm(&self) -> [&KeyHandle; 2] {
+        [&self.z_mlkem, &self.z_x25519]
+    }
+}
+
+/// Result of a hybrid encapsulation.
+#[derive(Debug)]
+pub struct HybridEncapsulation {
+    /// ML-KEM-768 ciphertext || X25519 ephemeral public key (1,120 bytes).
+    pub ciphertext: Vec<u8>,
+    /// `Z'`.
+    pub shared_secret: HybridSecret,
+}
+
 /// Generates a hybrid key pair. `pq` and `classical` may be the same provider.
 pub fn generate(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
-) -> ProviderResult<KeyPair> {
-    let m = pq.kem_generate(PQ_COMPONENT)?;
-    let x = classical.kem_generate(CLASSICAL_COMPONENT)?;
+) -> ProviderResult<GeneratedKey> {
+    let m = pq.generate_key(PQ_COMPONENT)?;
+    let x = classical.generate_key(CLASSICAL_COMPONENT)?;
     let mut public = m.public;
     public.extend_from_slice(&x.public);
-    let mut private = Zeroizing::new(Vec::with_capacity(m.private.len() + x.private.len()));
-    private.extend_from_slice(&m.private);
-    private.extend_from_slice(&x.private);
-    Ok(KeyPair { public, private })
+    let handle = KeyHandle::new(
+        X25519_MLKEM768,
+        CORE_PROVIDER,
+        HybridPrivateKey {
+            pq: m.handle,
+            classical: x.handle,
+        },
+    );
+    Ok(GeneratedKey { handle, public })
+}
+
+/// Imports a stored hybrid private key (ML-KEM-768 decapsulation key || X25519 scalar).
+pub fn import(
+    pq: &dyn CryptoProvider,
+    classical: &dyn CryptoProvider,
+    material: &[u8],
+) -> ProviderResult<KeyHandle> {
+    if material.len() <= X25519_LEN {
+        return Err(ProviderError::InvalidInput("hybrid private key length"));
+    }
+    let (m, x) = material.split_at(material.len() - X25519_LEN);
+    let key = HybridPrivateKey {
+        pq: pq.import_key(PQ_COMPONENT, m)?,
+        classical: classical.import_key(CLASSICAL_COMPONENT, x)?,
+    };
+    Ok(KeyHandle::new(X25519_MLKEM768, CORE_PROVIDER, key))
+}
+
+/// Exports a hybrid private key for storage in the secrets store (provisioning only).
+pub fn export(
+    pq: &dyn CryptoProvider,
+    classical: &dyn CryptoProvider,
+    key: &KeyHandle,
+) -> ProviderResult<Zeroizing<Vec<u8>>> {
+    let k = parts(key)?;
+    let mut out = pq.export_key(&k.pq)?;
+    out.extend_from_slice(&classical.export_key(&k.classical)?);
+    Ok(out)
 }
 
 /// Encapsulates to a hybrid public key.
@@ -43,7 +120,7 @@ pub fn encapsulate(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
     public_key: &[u8],
-) -> ProviderResult<Encapsulation> {
+) -> ProviderResult<HybridEncapsulation> {
     if public_key.len() != MLKEM768_PUBLIC + X25519_LEN {
         return Err(ProviderError::InvalidInput("hybrid public key length"));
     }
@@ -52,12 +129,13 @@ pub fn encapsulate(
     let x = classical.kem_encapsulate(CLASSICAL_COMPONENT, x_pk)?;
     let mut ciphertext = m.ciphertext;
     ciphertext.extend_from_slice(&x.ciphertext);
-    let mut shared_secret = Zeroizing::new(Vec::with_capacity(64));
-    shared_secret.extend_from_slice(&m.shared_secret);
-    shared_secret.extend_from_slice(&x.shared_secret);
-    Ok(Encapsulation {
+    let z_x25519 = move_secret(classical, pq, x.shared_secret)?;
+    Ok(HybridEncapsulation {
         ciphertext,
-        shared_secret,
+        shared_secret: HybridSecret {
+            z_mlkem: m.shared_secret,
+            z_x25519,
+        },
     })
 }
 
@@ -65,20 +143,16 @@ pub fn encapsulate(
 pub fn decapsulate(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
-    private_key: &[u8],
+    private_key: &KeyHandle,
     ciphertext: &[u8],
-) -> ProviderResult<Zeroizing<Vec<u8>>> {
-    if ciphertext.len() != MLKEM768_CIPHERTEXT + X25519_LEN || private_key.len() <= X25519_LEN {
-        return Err(ProviderError::InvalidInput(
-            "hybrid ciphertext or private key length",
-        ));
+) -> ProviderResult<HybridSecret> {
+    if ciphertext.len() != MLKEM768_CIPHERTEXT + X25519_LEN {
+        return Err(ProviderError::InvalidInput("hybrid ciphertext length"));
     }
-    let (m_sk, x_sk) = private_key.split_at(private_key.len() - X25519_LEN);
+    let k = parts(private_key)?;
     let (m_ct, x_ct) = ciphertext.split_at(MLKEM768_CIPHERTEXT);
-    let zm = pq.kem_decapsulate(PQ_COMPONENT, m_sk, m_ct)?;
-    let zx = classical.kem_decapsulate(CLASSICAL_COMPONENT, x_sk, x_ct)?;
-    let mut z = Zeroizing::new(Vec::with_capacity(64));
-    z.extend_from_slice(&zm);
-    z.extend_from_slice(&zx);
-    Ok(z)
+    let z_mlkem = pq.kem_decapsulate(PQ_COMPONENT, &k.pq, m_ct)?;
+    let zx = classical.kem_decapsulate(CLASSICAL_COMPONENT, &k.classical, x_ct)?;
+    let z_x25519 = move_secret(classical, pq, zx)?;
+    Ok(HybridSecret { z_mlkem, z_x25519 })
 }

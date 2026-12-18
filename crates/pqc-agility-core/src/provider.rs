@@ -4,12 +4,22 @@
 //! library, or a FIPS-validated module. Algorithms are named by their registry `algorithm_name`
 //! (for example `AES-256-CTR`, `ML-KEM-768`, `ML-DSA-65`), never by provider-specific identifiers.
 //!
-//! Secret outputs are returned in [`Zeroizing`] buffers so that they are wiped when dropped.
+//! Secret and private keys are held in opaque [`KeyHandle`]s. Only the provider that created a
+//! handle can use it, and a handle is bound to one algorithm, so a key loaded for encryption cannot
+//! be used as a MAC or signature key (three-way key isolation, Section 8.2). Key bytes leave a
+//! provider only through [`CryptoProvider::export_key`], which exists for provisioning (storing a
+//! new key in the secrets store), for composing hybrid schemes across providers, and for tests.
+//! Public keys are not secret and are passed as bytes.
+//!
 //! Errors are deliberately coarse; callers surface one uniform error (Section 9.6).
 
+use std::any::Any;
 use std::fmt;
 
 use zeroize::Zeroizing;
+
+/// Algorithm name of a generic secret: a KEM shared secret or HKDF input keying material.
+pub const SECRET: &str = "SECRET";
 
 /// Which deployment architecture a provider belongs to (Section 6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +33,7 @@ pub enum Backend {
 /// Description of a provider, recorded in the provider inventory (CBOM evidence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderInfo {
-    /// Provider name, e.g., `aws-lc-rs`.
+    /// Provider name, e.g., `aws-lc-rs`. Also identifies the owner of a [`KeyHandle`].
     pub name: &'static str,
     /// Provider or module version.
     pub version: String,
@@ -35,36 +45,108 @@ pub struct ProviderInfo {
     pub cmvp_certificate: Option<&'static str>,
 }
 
-/// A generated key pair. The private key is wiped when dropped.
-pub struct KeyPair {
-    /// Public key bytes.
-    pub public: Vec<u8>,
-    /// Private key bytes (an ML-DSA or Ed25519 seed, an ML-KEM decapsulation key, or an X25519 scalar).
-    pub private: Zeroizing<Vec<u8>>,
+/// Opaque handle to a secret or private key held by one provider.
+///
+/// The key material is provider-specific and private to the provider's crate; it is wiped when
+/// the handle is dropped or [destroyed](KeyHandle::destroy).
+pub struct KeyHandle {
+    algorithm: String,
+    provider: &'static str,
+    fingerprint: Option<String>,
+    material: Box<dyn Any + Send + Sync>,
 }
 
-impl fmt::Debug for KeyPair {
+impl KeyHandle {
+    /// Creates a handle. Called by providers (and by the core for hybrid and composite keys).
+    pub fn new<M: Any + Send + Sync>(algorithm: &str, provider: &'static str, material: M) -> Self {
+        Self {
+            algorithm: algorithm.to_owned(),
+            provider,
+            fingerprint: None,
+            material: Box::new(material),
+        }
+    }
+
+    /// Attaches the key's fingerprint (the SHA-256 of its public key, for asymmetric keys).
+    pub fn with_fingerprint(mut self, fingerprint: String) -> Self {
+        self.fingerprint = Some(fingerprint);
+        self
+    }
+
+    /// Registry name of the algorithm the key may be used with.
+    pub fn algorithm(&self) -> &str {
+        &self.algorithm
+    }
+
+    /// Name of the provider that holds the key material.
+    pub fn provider(&self) -> &'static str {
+        self.provider
+    }
+
+    /// Fingerprint of the key, when known.
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.fingerprint.as_deref()
+    }
+
+    /// Provider-specific material. Returns `None` if the material is not of type `M`.
+    pub fn material<M: Any>(&self) -> Option<&M> {
+        self.material.downcast_ref::<M>()
+    }
+
+    /// Checks that the handle belongs to `provider` and is bound to `algorithm`, and returns its material.
+    pub fn material_for<M: Any>(&self, provider: &str, algorithm: &str) -> ProviderResult<&M> {
+        if self.provider != provider {
+            return Err(ProviderError::InvalidInput(
+                "key handle belongs to another provider",
+            ));
+        }
+        if self.algorithm != algorithm {
+            return Err(ProviderError::InvalidInput(
+                "key handle is bound to another algorithm",
+            ));
+        }
+        self.material()
+            .ok_or(ProviderError::InvalidInput("key handle material"))
+    }
+
+    /// Destroys the key material (it is wiped on drop).
+    pub fn destroy(self) {}
+}
+
+impl fmt::Debug for KeyHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyPair")
-            .field("public_len", &self.public.len())
+        f.debug_struct("KeyHandle")
+            .field("algorithm", &self.algorithm)
+            .field("provider", &self.provider)
+            .field("fingerprint", &self.fingerprint)
             .finish_non_exhaustive()
     }
 }
 
-/// Result of a key encapsulation. The shared secret is wiped when dropped.
+/// A newly generated key.
+#[derive(Debug)]
+pub struct GeneratedKey {
+    /// The secret or private key.
+    pub handle: KeyHandle,
+    /// The public key; empty for symmetric keys.
+    pub public: Vec<u8>,
+}
+
+/// Result of a key encapsulation.
+#[derive(Debug)]
 pub struct Encapsulation {
     /// KEM ciphertext (for X25519, the ephemeral public key).
     pub ciphertext: Vec<u8>,
-    /// Shared secret.
-    pub shared_secret: Zeroizing<Vec<u8>>,
+    /// Shared secret, as a [`SECRET`] handle.
+    pub shared_secret: KeyHandle,
 }
 
-impl fmt::Debug for Encapsulation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Encapsulation")
-            .field("ciphertext_len", &self.ciphertext.len())
-            .finish_non_exhaustive()
-    }
+/// Incremental hash, used for streamed content such as file chunks (Section 9.4).
+pub trait IncrementalHash: Send {
+    /// Absorbs more input.
+    fn update(&mut self, data: &[u8]);
+    /// Returns the digest.
+    fn finish(self: Box<Self>) -> Vec<u8>;
 }
 
 /// Provider errors.
@@ -74,8 +156,10 @@ pub enum ProviderError {
     Unsupported(String),
     /// The algorithm is implemented but not inside a validated module, and one is required.
     NotValidated(String),
-    /// A key, IV, or ciphertext had the wrong length or format.
+    /// A key, IV, handle, or ciphertext had the wrong length, format, owner, or algorithm.
     InvalidInput(&'static str),
+    /// The provider refuses to export key material.
+    ExportRefused,
     /// The underlying library reported a failure.
     Crypto,
 }
@@ -88,6 +172,7 @@ impl fmt::Display for ProviderError {
                 write!(f, "algorithm not available in a validated module: {a}")
             }
             ProviderError::InvalidInput(what) => write!(f, "invalid input: {what}"),
+            ProviderError::ExportRefused => write!(f, "key export refused by provider"),
             ProviderError::Crypto => write!(f, "cryptographic operation failed"),
         }
     }
@@ -116,76 +201,106 @@ pub trait CryptoProvider: Send + Sync {
         false
     }
 
-    /// Fills `out` with cryptographically secure random bytes.
-    fn random(&self, out: &mut [u8]) -> ProviderResult<()>;
+    /// Returns `length` cryptographically secure random bytes.
+    fn random_bytes(&self, length: usize) -> ProviderResult<Vec<u8>>;
 
-    /// Applies a stream cipher (e.g., `AES-256-CTR`) in place. Encryption and decryption are the same operation.
-    fn apply_cipher(
+    /// Generates a key for `algorithm`: a symmetric key (`AES-256-CTR`, `AES-256-KW`, `HMAC-*`),
+    /// a KEM key pair, or a signature key pair.
+    fn generate_key(&self, algorithm: &str) -> ProviderResult<GeneratedKey>;
+
+    /// Imports key material loaded from the secrets store: a symmetric key, an ML-DSA or Ed25519
+    /// seed, an ML-KEM decapsulation key, an X25519 private scalar, or a [`SECRET`].
+    fn import_key(&self, algorithm: &str, material: &[u8]) -> ProviderResult<KeyHandle>;
+
+    /// Exports key material from a handle this provider holds. Validated modules may refuse.
+    fn export_key(&self, key: &KeyHandle) -> ProviderResult<Zeroizing<Vec<u8>>>;
+
+    /// Encrypts with a stream cipher (e.g., `AES-256-CTR`).
+    fn encrypt(
         &self,
         algorithm: &str,
-        key: &[u8],
+        key: &KeyHandle,
         iv: &[u8],
-        data: &mut [u8],
-    ) -> ProviderResult<()>;
+        plaintext: &[u8],
+    ) -> ProviderResult<Vec<u8>>;
+
+    /// Decrypts with a stream cipher. Callers verify the signature or MAC first (Section 9.3).
+    fn decrypt(
+        &self,
+        algorithm: &str,
+        key: &KeyHandle,
+        iv: &[u8],
+        ciphertext: &[u8],
+    ) -> ProviderResult<Zeroizing<Vec<u8>>>;
 
     /// Computes a MAC (e.g., `HMAC-SHA512`).
-    fn mac(&self, algorithm: &str, key: &[u8], data: &[u8]) -> ProviderResult<Vec<u8>>;
+    fn mac(&self, algorithm: &str, key: &KeyHandle, data: &[u8]) -> ProviderResult<Vec<u8>>;
 
     /// Verifies a MAC in constant time.
     fn mac_verify(
         &self,
         algorithm: &str,
-        key: &[u8],
+        key: &KeyHandle,
         data: &[u8],
         tag: &[u8],
     ) -> ProviderResult<bool>;
 
-    /// Computes a hash (e.g., `SHA-512`).
-    fn hash(&self, algorithm: &str, data: &[u8]) -> ProviderResult<Vec<u8>>;
+    /// Starts an incremental hash (e.g., `SHA-512`).
+    fn hash(&self, algorithm: &str) -> ProviderResult<Box<dyn IncrementalHash>>;
 
-    /// HKDF extract-and-expand (e.g., `HKDF-SHA-256`); an empty salt means a zero-filled salt.
+    /// One-shot hash.
+    fn digest(&self, algorithm: &str, data: &[u8]) -> ProviderResult<Vec<u8>> {
+        let mut h = self.hash(algorithm)?;
+        h.update(data);
+        Ok(h.finish())
+    }
+
+    /// HKDF extract-and-expand (e.g., `HKDF-SHA-256`). The input keying material is the
+    /// concatenation of the [`SECRET`] handles in `ikm` (a hybrid `Z'` has two parts). An empty
+    /// salt means a zero-filled salt. The output key is bound to `output_algorithm`.
     fn hkdf(
         &self,
         algorithm: &str,
-        ikm: &[u8],
+        ikm: &[&KeyHandle],
         salt: &[u8],
         info: &[u8],
+        output_algorithm: &str,
         length: usize,
-    ) -> ProviderResult<Zeroizing<Vec<u8>>>;
+    ) -> ProviderResult<KeyHandle>;
 
     /// Wraps a key (e.g., `AES-256-KW`).
-    fn wrap_key(&self, algorithm: &str, kek: &[u8], key: &[u8]) -> ProviderResult<Vec<u8>>;
+    fn wrap_key(
+        &self,
+        algorithm: &str,
+        kek: &KeyHandle,
+        key: &KeyHandle,
+    ) -> ProviderResult<Vec<u8>>;
 
-    /// Unwraps a key (e.g., `AES-256-KW`).
+    /// Unwraps a key and binds it to `key_algorithm`.
     fn unwrap_key(
         &self,
         algorithm: &str,
-        kek: &[u8],
+        kek: &KeyHandle,
         wrapped: &[u8],
-    ) -> ProviderResult<Zeroizing<Vec<u8>>>;
+        key_algorithm: &str,
+    ) -> ProviderResult<KeyHandle>;
 
-    /// Generates a KEM key pair (`ML-KEM-768`, `ML-KEM-1024`, or the `X25519` hybrid component).
-    fn kem_generate(&self, algorithm: &str) -> ProviderResult<KeyPair>;
-
-    /// Encapsulates to a public key.
+    /// Encapsulates to a public key (`ML-KEM-768`, `ML-KEM-1024`, or the `X25519` hybrid component).
     fn kem_encapsulate(&self, algorithm: &str, public_key: &[u8]) -> ProviderResult<Encapsulation>;
 
-    /// Decapsulates a ciphertext with a private key.
+    /// Decapsulates a ciphertext; the shared secret is returned as a [`SECRET`] handle.
     fn kem_decapsulate(
         &self,
         algorithm: &str,
-        private_key: &[u8],
+        private_key: &KeyHandle,
         ciphertext: &[u8],
-    ) -> ProviderResult<Zeroizing<Vec<u8>>>;
+    ) -> ProviderResult<KeyHandle>;
 
-    /// Generates a signature key pair (`ML-DSA-65`, `ML-DSA-87`, `Ed25519`, ...).
-    fn signature_generate(&self, algorithm: &str) -> ProviderResult<KeyPair>;
-
-    /// Signs `message` with an optional context string (empty for every non-composite use).
+    /// Signs `message` with a context string (empty for every non-composite use).
     fn sign(
         &self,
         algorithm: &str,
-        private_key: &[u8],
+        private_key: &KeyHandle,
         message: &[u8],
         context: &[u8],
     ) -> ProviderResult<Vec<u8>>;
@@ -199,4 +314,18 @@ pub trait CryptoProvider: Send + Sync {
         signature: &[u8],
         context: &[u8],
     ) -> ProviderResult<bool>;
+}
+
+/// Moves a [`SECRET`] handle into `target`, exporting it from `from` if needed.
+/// Used when the components of a hybrid scheme come from different providers.
+pub fn move_secret(
+    from: &dyn CryptoProvider,
+    target: &dyn CryptoProvider,
+    secret: KeyHandle,
+) -> ProviderResult<KeyHandle> {
+    if secret.provider() == target.info().name {
+        return Ok(secret);
+    }
+    let bytes = from.export_key(&secret)?;
+    target.import_key(SECRET, &bytes)
 }
