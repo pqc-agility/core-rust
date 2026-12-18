@@ -1,0 +1,25 @@
+//! Shared Rust core of the PQC Agility library.
+//!
+//! This crate implements the deterministic parts of the normative specification
+//! ([Blueprint v8.2](https://github.com/pqc-agility/spec), Part II) and is validated against the
+//! specification's conformance vectors:
+//!
+//! * [`encoding`]: the canonical, length-prefixed byte encoding of signed and derived inputs (Section 9.1).
+//! * [`ids`]: UUID normalization, `key_label` rules, and canonical `record_pk` forms (Sections 8.1, 9.1).
+//! * [`signed_inputs`]: typed builders for `DB_FIELD:v1`, `BLIND_INDEX:v1`, `WIRE:v1`, and `LOG_FIELD:v1` (Sections 9.3–9.7).
+//! * [`kem_dek`]: `KEM_DEK:v1` data-key derivation with HKDF-SHA-256 (Section 9.2).
+//! * [`file_format`]: the `FILE:v1` object layout (Section 9.4).
+//! * [`audit`]: the `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log.
+//!
+//! Ciphers, key encapsulation, signatures, the provider chain, and language bindings are added in
+//! later releases. Nothing in this crate is ready for production use yet.
+
+pub mod audit;
+pub mod encoding;
+pub mod error;
+pub mod file_format;
+pub mod ids;
+pub mod kem_dek;
+pub mod signed_inputs;
+
+pub use error::Error;

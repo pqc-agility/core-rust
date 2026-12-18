@@ -1,0 +1,8 @@
+# LF on every platform; conformance depends on exact bytes.
+*.rs    text eol=lf
+*.toml  text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.json  text eol=lf
+.gitmodules text eol=lf
+Cargo.lock  text eol=lf

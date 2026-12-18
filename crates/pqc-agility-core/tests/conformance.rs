@@ -1,0 +1,533 @@
+//! Conformance tests against the specification's vectors (spec/conformance/vectors).
+//!
+//! The vectors come from the `spec` git submodule (pinned commit) or from the directory named by
+//! the `PQCA_SPEC_DIR` environment variable.
+
+use std::path::PathBuf;
+
+use hmac::{Hmac, Mac};
+use pqc_agility_core::audit::{AuditEvent, GENESIS};
+use pqc_agility_core::encoding::{Field, canonical};
+use pqc_agility_core::file_format::{self, FileHeader};
+use pqc_agility_core::ids::{
+    PkColumn, normalize_uuid, record_pk_parts, sidecar_record_pk, validate_key_label,
+};
+use pqc_agility_core::kem_dek::{KemDekContext, derive_dek, derive_dek_with_info};
+use pqc_agility_core::signed_inputs::{
+    BlindIndex, Channel, DbField, KeyBinding, LogField, Payload, Wire,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256, Sha512};
+
+fn spec_dir() -> PathBuf {
+    std::env::var_os("PQCA_SPEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec"))
+}
+
+fn load(suite: &str) -> Value {
+    let path = spec_dir().join("conformance/vectors").join(suite);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {}: {e}. Run `git submodule update --init` or set PQCA_SPEC_DIR.",
+            path.display()
+        )
+    });
+    serde_json::from_str(&text).expect("valid JSON")
+}
+
+/// Owned form of a vector field, so that `Field` can borrow from it.
+enum Owned {
+    Utf8(String),
+    Uuid(String),
+    U32(u32),
+    U64(u64),
+    Bytes(Vec<u8>),
+    Absent,
+}
+
+impl Owned {
+    fn from_json(f: &Value) -> Self {
+        let v = &f["value"];
+        match f["type"].as_str().unwrap() {
+            "utf8" => Owned::Utf8(v.as_str().unwrap().to_owned()),
+            "uuid" => Owned::Uuid(v.as_str().unwrap().to_owned()),
+            "uint32" => Owned::U32(v.as_u64().unwrap().try_into().unwrap()),
+            "uint64" => Owned::U64(
+                v.as_str()
+                    .map(|s| s.parse().unwrap())
+                    .or_else(|| v.as_u64())
+                    .unwrap(),
+            ),
+            "hex" => Owned::Bytes(hex::decode(v.as_str().unwrap()).unwrap()),
+            "absent" => Owned::Absent,
+            other => panic!("unknown field type {other}"),
+        }
+    }
+    fn field(&self) -> Field<'_> {
+        match self {
+            Owned::Utf8(s) => Field::Utf8(s),
+            Owned::Uuid(s) => Field::Uuid(s),
+            Owned::U32(v) => Field::U32(*v),
+            Owned::U64(v) => Field::U64(*v),
+            Owned::Bytes(b) => Field::Bytes(b),
+            Owned::Absent => Field::Absent,
+        }
+    }
+}
+
+fn owned(fields: &Value) -> Vec<Owned> {
+    fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(Owned::from_json)
+        .collect()
+}
+
+fn encode(fields: &Value) -> Vec<u8> {
+    let o = owned(fields);
+    let f: Vec<Field<'_>> = o.iter().map(Owned::field).collect();
+    canonical(&f).unwrap()
+}
+
+/// Looks up a named field's value in a vector's field list.
+fn named<'a>(fields: &'a Value, name: &str) -> &'a Value {
+    fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == name)
+        .unwrap_or_else(|| panic!("field {name}"))
+}
+fn s<'a>(fields: &'a Value, name: &str) -> Option<&'a str> {
+    let f = named(fields, name);
+    if f["type"] == "absent" {
+        None
+    } else {
+        f["value"].as_str()
+    }
+}
+fn bytes(fields: &Value, name: &str) -> Option<Vec<u8>> {
+    s(fields, name).map(|h| hex::decode(h).unwrap())
+}
+fn u32_of(fields: &Value, name: &str) -> Option<u32> {
+    let f = named(fields, name);
+    if f["type"] == "absent" {
+        None
+    } else {
+        Some(f["value"].as_u64().unwrap() as u32)
+    }
+}
+fn u64_of(fields: &Value, name: &str) -> Option<u64> {
+    let f = named(fields, name);
+    if f["type"] == "absent" {
+        None
+    } else {
+        Some(f["value"].as_str().unwrap().parse().unwrap())
+    }
+}
+
+fn hmac_sha512(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut m = <Hmac<Sha512> as Mac>::new_from_slice(key).unwrap();
+    m.update(data);
+    m.finalize().into_bytes().to_vec()
+}
+
+fn vector<'a>(doc: &'a Value, id: &str) -> &'a Value {
+    doc["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == id)
+        .unwrap_or_else(|| panic!("vector {id}"))
+}
+
+fn key(doc: &Value, name: &str) -> Vec<u8> {
+    hex::decode(doc["keys"][name].as_str().unwrap()).unwrap()
+}
+
+// ----------------------------------------------------------------------------- generic runner
+
+#[test]
+fn canonical_suite_generic_runner() {
+    let doc = load("canonical-v1.json");
+    let mut ran = 0;
+    for v in doc["vectors"].as_array().unwrap() {
+        let id = v["id"].as_str().unwrap();
+        let exp = &v["expected"];
+        match v["operation"].as_str().unwrap() {
+            "canonical_mac" => {
+                let c = encode(&v["fields"]);
+                assert_eq!(
+                    hex::encode(&c),
+                    exp["canonical_hex"].as_str().unwrap(),
+                    "{id} canonical"
+                );
+                assert_eq!(
+                    c.len() as u64,
+                    exp["canonical_length"].as_u64().unwrap(),
+                    "{id} length"
+                );
+                let mac = hmac_sha512(&key(&doc, v["mac"]["key"].as_str().unwrap()), &c);
+                assert_eq!(
+                    hex::encode(mac),
+                    exp["mac_hex"].as_str().unwrap(),
+                    "{id} mac"
+                );
+            }
+            "canonical_distinct" => {
+                let (a, b) = (encode(&v["fields_a"]), encode(&v["fields_b"]));
+                assert_ne!(a, b, "{id}");
+                assert_eq!(hex::encode(&a), exp["canonical_hex_a"].as_str().unwrap());
+                assert_eq!(hex::encode(&b), exp["canonical_hex_b"].as_str().unwrap());
+            }
+            "hkdf_sha256" => {
+                let info = encode(&v["info_fields"]);
+                assert_eq!(
+                    hex::encode(Sha256::digest(&info)),
+                    exp["info_sha256"].as_str().unwrap(),
+                    "{id} info"
+                );
+                let ikm = hex::decode(v["ikm_hex"].as_str().unwrap()).unwrap();
+                let (prk, _) = hkdf::Hkdf::<Sha256>::extract(None, &ikm);
+                assert_eq!(
+                    hex::encode(prk),
+                    exp["prk_hex"].as_str().unwrap(),
+                    "{id} prk"
+                );
+                let dek = derive_dek_with_info(&ikm, &info).unwrap();
+                assert_eq!(
+                    hex::encode(dek.as_ref()),
+                    exp["okm_hex"].as_str().unwrap(),
+                    "{id} okm"
+                );
+            }
+            "file_object_v1" => check_file_object(&doc, v),
+            "audit_chain_v1" => check_audit_chain(v),
+            other => panic!("{id}: unknown operation {other}"),
+        }
+        ran += 1;
+    }
+    assert_eq!(ran, doc["vectors"].as_array().unwrap().len());
+}
+
+fn check_file_object(doc: &Value, v: &Value) {
+    let hf = &v["header_fields"];
+    let exp = &v["expected"];
+    let iv = bytes(hf, "base_iv").unwrap();
+    let kem = bytes(hf, "kem_ciphertext");
+    let header = FileHeader {
+        file_id: s(hf, "file_id").unwrap(),
+        org_id: s(hf, "org_id"),
+        key_label: s(hf, "key_label").unwrap(),
+        key_version: u32_of(hf, "key_version").unwrap(),
+        encryption_algorithm: s(hf, "encryption_algorithm").unwrap(),
+        ds_algorithm: s(hf, "ds_algorithm").unwrap(),
+        chunk_size: u32_of(hf, "chunk_size").unwrap(),
+        base_iv: &iv,
+        kem_ciphertext: kem.as_deref(),
+    };
+    let header_bytes = header.encode().unwrap();
+    assert_eq!(
+        hex::encode(&header_bytes),
+        exp["header_hex"].as_str().unwrap(),
+        "file header"
+    );
+
+    let chunks: Vec<Vec<u8>> = v["chunk_ciphertexts_hex"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| hex::decode(c.as_str().unwrap()).unwrap())
+        .collect();
+    let n = chunks.len();
+    let hashes: Vec<[u8; 64]> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| file_format::chunk_hash(header.file_id, i as u64, i == n - 1, c).unwrap())
+        .collect();
+    let expected_hashes: Vec<&str> = exp["chunk_hashes_hex"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hashes.iter().map(hex::encode).collect::<Vec<_>>(),
+        expected_hashes,
+        "chunk hashes"
+    );
+
+    let total = v["total_plaintext_length"].as_u64().unwrap();
+    let signed = file_format::signed_input(header.file_id, &header_bytes, &hashes, total).unwrap();
+    assert_eq!(
+        hex::encode(Sha512::digest(&signed)),
+        exp["signed_input_sha512"].as_str().unwrap(),
+        "signed input"
+    );
+    let file_ds = hmac_sha512(&key(doc, v["mac"]["key"].as_str().unwrap()), &signed);
+    assert_eq!(
+        hex::encode(&file_ds),
+        exp["file_ds_hex"].as_str().unwrap(),
+        "file_ds"
+    );
+
+    let footer = file_format::footer(&hashes, total, &file_ds).unwrap();
+    let refs: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+    let object = file_format::assemble(&header_bytes, &refs, &footer).unwrap();
+    assert_eq!(footer.len() as u64, exp["footer_length"].as_u64().unwrap());
+    assert_eq!(object.len() as u64, exp["object_length"].as_u64().unwrap());
+    assert_eq!(
+        hex::encode(Sha256::digest(&object)),
+        exp["object_sha256"].as_str().unwrap(),
+        "object"
+    );
+}
+
+fn check_audit_chain(v: &Value) {
+    let mut prev = GENESIS;
+    for e in v["events"].as_array().unwrap() {
+        let f = &e["fields"];
+        assert_eq!(
+            hex::encode(prev),
+            e["expected"]["prev_row_hash"].as_str().unwrap()
+        );
+        let event = AuditEvent {
+            audit_event_id: s(f, "audit_event_id").unwrap(),
+            event_type: s(f, "event_type").unwrap(),
+            org_id: s(f, "org_id"),
+            key_label: s(f, "key_label"),
+            key_version: u32_of(f, "key_version"),
+            target_table: s(f, "target_table"),
+            target_id: s(f, "target_id"),
+            old_value: s(f, "old_value"),
+            new_value: s(f, "new_value"),
+            request_ref: s(f, "request_ref"),
+            details_json: s(f, "details_json"),
+            actor: s(f, "actor_sm_memb_id").unwrap(),
+            event_datetime_epoch: u64_of(f, "event_datetime_epoch").unwrap(),
+        };
+        // The typed builder and the generic encoding must agree byte for byte.
+        assert_eq!(event.canonical().unwrap(), encode(f));
+        prev = event.row_hash(&prev).unwrap();
+        assert_eq!(
+            hex::encode(prev),
+            e["expected"]["row_hash"].as_str().unwrap(),
+            "row_hash"
+        );
+    }
+}
+
+// ----------------------------------------------------------------------------- typed builders
+
+fn expected_canonical(doc: &Value, id: &str) -> String {
+    vector(doc, id)["expected"]["canonical_hex"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn typed_db_field_builders() {
+    let doc = load("canonical-v1.json");
+    for id in ["db-field-001", "db-field-002", "db-field-003"] {
+        let f = &vector(&doc, id)["fields"];
+        let pk: Vec<String> = f
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["name"].as_str().unwrap().starts_with("record_pk"))
+            .map(|x| x["value"].as_str().unwrap().to_owned())
+            .collect();
+        let (iv, ct) = (bytes(f, "iv").unwrap(), bytes(f, "ciphertext").unwrap());
+        let input = DbField {
+            key: KeyBinding {
+                org_id: s(f, "org_id"),
+                key_label: s(f, "key_label").unwrap(),
+                key_version: u32_of(f, "key_version").unwrap(),
+            },
+            table: s(f, "table").unwrap(),
+            column: s(f, "column").unwrap(),
+            record_pk: &pk,
+            row_version: u32_of(f, "row_version"),
+            payload: Payload {
+                kem_ciphertext: None,
+                iv: &iv,
+                ciphertext: &ct,
+            },
+        };
+        assert_eq!(
+            hex::encode(input.signed_input().unwrap()),
+            expected_canonical(&doc, id),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn typed_blind_index_builder() {
+    let doc = load("canonical-v1.json");
+    let f = &vector(&doc, "blind-index-001")["fields"];
+    let input = BlindIndex {
+        key: KeyBinding {
+            org_id: s(f, "org_id"),
+            key_label: s(f, "key_label").unwrap(),
+            key_version: u32_of(f, "key_version").unwrap(),
+        },
+        table: s(f, "table").unwrap(),
+        column: s(f, "column").unwrap(),
+        normalized_plaintext: s(f, "normalized_plaintext").unwrap(),
+    };
+    assert_eq!(
+        hex::encode(input.input().unwrap()),
+        expected_canonical(&doc, "blind-index-001")
+    );
+}
+
+#[test]
+fn typed_wire_builder() {
+    let doc = load("canonical-v1.json");
+    for id in ["wire-001", "wire-002"] {
+        let f = &vector(&doc, id)["fields"];
+        let (iv, ct) = (bytes(f, "iv").unwrap(), bytes(f, "ciphertext").unwrap());
+        let channel = match s(f, "channel").unwrap() {
+            "b2b" => Channel::B2b,
+            "ws" => Channel::Ws,
+            "wt" => Channel::Wt,
+            "webhook" => Channel::Webhook,
+            other => panic!("{other}"),
+        };
+        let input = Wire {
+            channel,
+            sender_org_id: s(f, "sender_org_id").unwrap(),
+            receiver_org_id: s(f, "receiver_org_id").unwrap(),
+            signer_key_label: s(f, "signer_key_label").unwrap(),
+            signer_key_version: u32_of(f, "signer_key_version").unwrap(),
+            recipient_key_label: s(f, "recipient_key_label").unwrap(),
+            recipient_key_version: u32_of(f, "recipient_key_version").unwrap(),
+            message_id: s(f, "message_id"),
+            endpoint: s(f, "endpoint"),
+            session_id: s(f, "session_id"),
+            stream_id: u64_of(f, "stream_id"),
+            sequence: u64_of(f, "sequence"),
+            timestamp_epoch_ms: u64_of(f, "timestamp_epoch_ms").unwrap(),
+            payload: Payload {
+                kem_ciphertext: None,
+                iv: &iv,
+                ciphertext: &ct,
+            },
+        };
+        assert_eq!(
+            hex::encode(input.signed_input().unwrap()),
+            expected_canonical(&doc, id),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn typed_log_field_builder() {
+    let doc = load("canonical-v1.json");
+    let f = &vector(&doc, "log-field-001")["fields"];
+    let (iv, ct) = (bytes(f, "iv").unwrap(), bytes(f, "ciphertext").unwrap());
+    let input = LogField {
+        key: KeyBinding {
+            org_id: s(f, "org_id"),
+            key_label: s(f, "key_label").unwrap(),
+            key_version: u32_of(f, "key_version").unwrap(),
+        },
+        log_stream: s(f, "log_stream").unwrap(),
+        field_name: s(f, "field_name").unwrap(),
+        log_event_id: s(f, "log_event_id").unwrap(),
+        payload: Payload {
+            kem_ciphertext: None,
+            iv: &iv,
+            ciphertext: &ct,
+        },
+    };
+    assert_eq!(
+        hex::encode(input.signed_input().unwrap()),
+        expected_canonical(&doc, "log-field-001")
+    );
+}
+
+#[test]
+fn typed_kem_dek_derivation() {
+    let doc = load("canonical-v1.json");
+    let v = vector(&doc, "kem-dek-001");
+    let f = &v["info_fields"];
+    // The vector's recipient public key is 1,184 bytes of 0x11 (Appendix B.4).
+    let pk = vec![0x11u8; 1184];
+    assert_eq!(
+        hex::encode(Sha256::digest(&pk)),
+        s(f, "recipient_public_key_sha256").unwrap()
+    );
+    let kem_ct = bytes(f, "kem_ciphertext").unwrap();
+    let ctx = KemDekContext {
+        org_id: s(f, "org_id"),
+        key_label: s(f, "key_label").unwrap(),
+        key_version: u32_of(f, "key_version").unwrap(),
+        kem_algorithm: s(f, "kem_algorithm").unwrap(),
+        recipient_public_key: &pk,
+        kem_ciphertext: &kem_ct,
+    };
+    let dek = derive_dek(&hex::decode(v["ikm_hex"].as_str().unwrap()).unwrap(), &ctx).unwrap();
+    assert_eq!(
+        hex::encode(dek.as_ref()),
+        v["expected"]["okm_hex"].as_str().unwrap()
+    );
+}
+
+// ----------------------------------------------------------------------------- identifiers
+
+#[test]
+fn identifiers_suite() {
+    let doc = load("identifiers-v1.json");
+    for c in doc["uuid_normalization"]["cases"].as_array().unwrap() {
+        let got = normalize_uuid(c["input"].as_str().unwrap()).ok();
+        assert_eq!(
+            got.as_deref(),
+            c["expected"].as_str(),
+            "uuid: {}",
+            c["description"]
+        );
+    }
+    for c in doc["record_pk"]["cases"].as_array().unwrap() {
+        let cols: Vec<PkColumn<'_>> = c["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|col| {
+                let v = col["value"].as_str().unwrap();
+                match col["type"].as_str().unwrap() {
+                    "uuid" => PkColumn::Uuid(v),
+                    "integer" => PkColumn::Integer(v),
+                    _ => PkColumn::Text(v),
+                }
+            })
+            .collect();
+        let parts = record_pk_parts(&cols).unwrap();
+        let expected_parts: Vec<&str> = c["expected"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        assert_eq!(parts, expected_parts, "record_pk: {}", c["description"]);
+        assert_eq!(
+            sidecar_record_pk(&parts),
+            c["expected"]["sidecar_record_pk"].as_str().unwrap(),
+            "sidecar: {}",
+            c["description"]
+        );
+    }
+    for c in doc["key_label"]["cases"].as_array().unwrap() {
+        assert_eq!(
+            validate_key_label(c["input"].as_str().unwrap()).is_ok(),
+            c["valid"].as_bool().unwrap(),
+            "key_label {}",
+            c["input"]
+        );
+    }
+}
