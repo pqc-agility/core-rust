@@ -1,6 +1,6 @@
 //! Shared Rust core of the PQC Agility library.
 //!
-//! This crate implements the deterministic parts of the normative specification
+//! This crate implements the normative specification
 //! ([Blueprint v8.2](https://github.com/pqc-agility/spec), Part II) and is validated against the
 //! specification's conformance vectors:
 //!
@@ -10,16 +10,25 @@
 //! * [`kem_dek`]: `KEM_DEK:v1` data-key derivation with HKDF-SHA-256 (Section 9.2).
 //! * [`file_format`]: the `FILE:v1` object layout (Section 9.4).
 //! * [`audit`]: the `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log.
+//! * [`provider`]: the backend-neutral cryptographic provider port.
+//! * [`chain`]: the provider chain and the startup capability check (Sections 6.1, 6.2, 6.4).
+//! * [`hybrid`]: the `X25519MLKEM768` hybrid KEM composed from provider components.
+//! * [`composite`]: RFC 10073 composite signatures (`MLDSA65-Ed25519-SHA512`).
 //!
-//! Ciphers, key encapsulation, signatures, the provider chain, and language bindings are added in
-//! later releases. Nothing in this crate is ready for production use yet.
+//! Backends live in separate crates (first: `pqc-agility-provider-aws-lc`). Runtime operations,
+//! the policy evaluator, and language bindings are added in later releases. Nothing in this crate
+//! is ready for production use yet.
 
 pub mod audit;
+pub mod chain;
+pub mod composite;
 pub mod encoding;
 pub mod error;
 pub mod file_format;
+pub mod hybrid;
 pub mod ids;
 pub mod kem_dek;
+pub mod provider;
 pub mod signed_inputs;
 
 pub use error::Error;

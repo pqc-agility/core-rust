@@ -1,0 +1,30 @@
+[package]
+name = "pqc-agility-provider-aws-lc"
+description = "aws-lc-rs backend for the PQC Agility provider chain (FIPS-capable)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[features]
+default = ["non-fips"]
+# Standard AWS-LC build. `prebuilt-nasm` avoids requiring NASM on Windows (no effect elsewhere).
+non-fips = ["aws-lc-rs/non-fips", "aws-lc-rs/prebuilt-nasm"]
+# AWS-LC FIPS module (aws-lc-fips-sys); building it requires CMake and Go.
+fips = ["aws-lc-rs/fips"]
+
+[dependencies]
+# `unstable` exposes ML-DSA signing with a context string, required by RFC 10073 composites.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["alloc", "unstable"] }
+pqc-agility-core = { path = "../pqc-agility-core" }
+zeroize = "1"
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"
+
+[lints]
+workspace = true

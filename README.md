@@ -2,7 +2,7 @@
 
 The shared, memory-safe Rust core of the PQC Agility library, implementing the normative specification in [`pqc-agility/spec`](https://github.com/pqc-agility/spec) (Blueprint v8.2, Part II). Language bindings for Node.js, .NET, JVM languages, Python, Go, PHP, Ruby, and others will call this core through FFI, alongside native implementations that pass the same conformance vectors (Blueprint Sections 6.3 and 6.4).
 
-> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification and is verified against its conformance vectors. Cryptographic operations are not implemented yet.
+> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and the first cryptographic backend (`aws-lc-rs`). Runtime operations (encrypting fields, files, and wire envelopes) are not implemented yet.
 
 ## What Is Implemented
 
@@ -14,9 +14,23 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | `kem_dek` | `KEM_DEK:v1` data-key derivation, HKDF-SHA-256 (Section 9.2) | `kem-dek-001` |
 | `file_format` | `FILE:v1` header, chunk hashes, signed input, footer, object framing (Section 9.4) | `file-001` |
 | `audit` | `AUDIT_EVENT:v1` hash chain (interface contracts, Section 4.4) | `audit-chain-001` |
+| `provider` | Backend-neutral `CryptoProvider` port; algorithms named by registry `algorithm_name` | Backend tests |
+| `chain` | Provider chain and startup capability check, with the validated-module requirement (Sections 6.1, 6.2, 6.4) | Checked against the `nist_default` settings of policy pack 2026.12.2 |
+| `hybrid` | `X25519MLKEM768` composed from provider components; `Z' = Z_MLKEM \|\| Z_X25519` into `KEM_DEK:v1` (Section 9.2) | Round trip, tamper test |
+| `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512` (Section 9.2) | Round trip, component-stripping tests (RFC test vectors pending) |
+
+## Backends
+
+| Crate | Algorithms | Not supported (needs another backend) |
+| :--- | :--- | :--- |
+| `pqc-agility-provider-aws-lc` | AES-256-CTR, HMAC-SHA256/384/512, SHA-256/384/512, HKDF-SHA-256, AES-256-KW, ML-KEM-768/1024, X25519, ML-DSA-65/87, Ed25519 | SLH-DSA, KMAC256, Ed448, ECDSA-P384, XChaCha20 |
+
+The `aws-lc-rs` backend is checked with published known-answer tests (NIST SP 800-38A F.5.5, RFC 4231, RFC 5869, RFC 3394 §4.6, RFC 8032), the specification's `db-field-001` and `kem-dek-001` vectors, and round trips with registry sizes for ML-KEM and ML-DSA.
+
+**FIPS mode.** Build with `--no-default-features --features fips` to link the AWS-LC FIPS module (requires CMake and Go). The provider then reports as validated only AES, HMAC, SHA-2, HKDF, AES Key Wrap, and ML-KEM. ML-DSA is not reported as validated until its inclusion in the module's certificate is confirmed. The FIPS module rejects ML-DSA context strings, so RFC 10073 composites are unavailable in FIPS mode. On Windows, the default build uses prebuilt NASM objects, so NASM does not need to be installed.
 
 ## Roadmap
-1. **Provider chain** (`ICryptoProvider`): AES-256-CTR, HMAC, KMAC, AES Key Wrap; ML-KEM, ML-DSA, SLH-DSA; hybrid KEM and RFC 10073 composite signatures; selectable backends—`aws-lc-rs` (FIPS), the `openssl` crate (OpenSSL FIPS provider), and RustCrypto—with the startup capability check (Sections 6.1, 6.2, 6.4).
+1. **More backends**: RustCrypto (SLH-DSA, KMAC256, Ed448, ECDSA-P384, and the remaining composites) and the `openssl` crate (OpenSSL FIPS provider); RFC 10073 test vectors for composites.
 2. **Runtime operations** (`ICryptoAgilityEngine`): fields, blind indexes, files, log fields, and wire envelopes, including the `wire-envelope-v1.json` suite.
 3. **Policy evaluator**, verified by `policy-resolution-v1.json`.
 4. **C ABI** and the first language bindings.
@@ -40,7 +54,7 @@ Updating the pinned specification is an explicit, reviewed change: `git submodul
 * Unsafe code is forbidden across the workspace (`unsafe_code = "forbid"` workspace lint); the future C ABI will live in a separate crate.
 
 ## Continuous Integration
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting, Clippy with warnings as errors, and the full test suite on Linux, Windows, and macOS, plus a build and test on the minimum supported Rust version.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting, Clippy with warnings as errors, and the full test suite on Linux, Windows, and macOS, plus a build and test on the minimum supported Rust version and a Linux build and test of the `aws-lc-rs` backend in FIPS mode.
 
 ## License
 [Apache License 2.0](LICENSE).

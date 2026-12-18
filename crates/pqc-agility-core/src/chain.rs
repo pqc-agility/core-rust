@@ -1,0 +1,136 @@
+//! Provider chain and startup capability check (Blueprint Sections 6.1, 6.2, and 6.4).
+//!
+//! Providers are tried in order. For each enabled algorithm the chain selects the first provider
+//! that supports it. Hybrid and composite algorithms are composed in the core from their
+//! components, which may come from different providers. When the policy profile requires a
+//! validated module, only validated providers are eligible—except for the classical component of a
+//! hybrid or composite scheme, which NIST IR 8547 (Section 3.2) allows outside the validated
+//! boundary as long as the post-quantum component is inside it.
+
+use std::sync::Arc;
+
+use crate::composite;
+use crate::hybrid;
+use crate::provider::{CryptoProvider, ProviderError, ProviderInfo};
+
+/// How an algorithm is served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// Served directly by the provider at this index.
+    Direct(usize),
+    /// Composed in the core from a post-quantum and a classical component.
+    Composed {
+        /// Provider index serving the post-quantum component.
+        pq: usize,
+        /// Provider index serving the classical component.
+        classical: usize,
+    },
+}
+
+/// Result of the startup capability check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityReport {
+    /// Algorithms that resolved, with their resolution.
+    pub resolved: Vec<(String, Resolution)>,
+    /// Algorithms that could not be served, with the reason.
+    pub unresolved: Vec<(String, ProviderError)>,
+}
+
+impl CapabilityReport {
+    /// `true` if every enabled algorithm resolved.
+    pub fn is_complete(&self) -> bool {
+        self.unresolved.is_empty()
+    }
+}
+
+/// Ordered list of providers.
+pub struct ProviderChain {
+    providers: Vec<Arc<dyn CryptoProvider>>,
+    require_validated_module: bool,
+}
+
+impl ProviderChain {
+    /// Builds a chain. `require_validated_module` comes from the policy profile (Section 6.2).
+    pub fn new(providers: Vec<Arc<dyn CryptoProvider>>, require_validated_module: bool) -> Self {
+        Self {
+            providers,
+            require_validated_module,
+        }
+    }
+
+    /// Descriptions of the providers, for the provider inventory.
+    pub fn inventory(&self) -> Vec<ProviderInfo> {
+        self.providers.iter().map(|p| p.info()).collect()
+    }
+
+    /// The provider at `index`.
+    pub fn provider(&self, index: usize) -> &dyn CryptoProvider {
+        self.providers[index].as_ref()
+    }
+
+    fn find(
+        &self,
+        algorithm: &str,
+        must_be_validated: bool,
+        needs_context: bool,
+    ) -> Result<usize, ProviderError> {
+        let mut implemented = false;
+        for (i, p) in self.providers.iter().enumerate() {
+            if !p.supports(algorithm) || (needs_context && !p.supports_signature_context(algorithm))
+            {
+                continue;
+            }
+            implemented = true;
+            if !must_be_validated || p.is_validated(algorithm) {
+                return Ok(i);
+            }
+        }
+        Err(if implemented {
+            ProviderError::NotValidated(algorithm.to_owned())
+        } else {
+            ProviderError::Unsupported(algorithm.to_owned())
+        })
+    }
+
+    /// Resolves one algorithm.
+    pub fn resolve(&self, algorithm: &str) -> Result<Resolution, ProviderError> {
+        let composed = match algorithm {
+            hybrid::X25519_MLKEM768 => {
+                Some((hybrid::PQ_COMPONENT, hybrid::CLASSICAL_COMPONENT, false))
+            }
+            composite::MLDSA65_ED25519_SHA512 => Some((
+                composite::PQ_COMPONENT,
+                composite::CLASSICAL_COMPONENT,
+                true,
+            )),
+            _ => None,
+        };
+        match composed {
+            Some((pq, classical, needs_context)) => Ok(Resolution::Composed {
+                pq: self.find(pq, self.require_validated_module, needs_context)?,
+                classical: self.find(classical, false, false)?,
+            }),
+            None => Ok(Resolution::Direct(self.find(
+                algorithm,
+                self.require_validated_module,
+                false,
+            )?)),
+        }
+    }
+
+    /// Startup capability check: every algorithm enabled by the policy profile must resolve.
+    /// The library refuses to start when the report is incomplete.
+    pub fn check(&self, enabled_algorithms: &[&str]) -> CapabilityReport {
+        let mut report = CapabilityReport {
+            resolved: Vec::new(),
+            unresolved: Vec::new(),
+        };
+        for a in enabled_algorithms {
+            match self.resolve(a) {
+                Ok(r) => report.resolved.push(((*a).to_owned(), r)),
+                Err(e) => report.unresolved.push(((*a).to_owned(), e)),
+            }
+        }
+        report
+    }
+}

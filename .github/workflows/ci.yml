@@ -48,3 +48,14 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@1.85
       - run: cargo test --locked
+
+  fips:
+    name: aws-lc-rs FIPS module build (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      # The FIPS module build needs CMake and Go, both preinstalled on GitHub's Ubuntu runners.
+      - run: cargo test --locked -p pqc-agility-provider-aws-lc --no-default-features --features fips

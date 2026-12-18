@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pqc-agility-core"]
+members = ["crates/pqc-agility-core", "crates/pqc-agility-provider-aws-lc"]
 
 [workspace.package]
 version = "0.1.0"
