@@ -393,30 +393,110 @@ fn ml_dsa_round_trip_sizes_and_context() {
 #[test]
 fn composite_mldsa65_ed25519_round_trip_and_non_separability() {
     let prov = p();
-    let kp = composite::generate(&prov, &prov).unwrap();
+    let kp = composite::generate(composite::MLDSA65_ED25519_SHA512, &prov, &prov).unwrap();
     assert_eq!(kp.public.len(), 1952 + 32);
     let msg = b"WIRE:v1 canonical input";
-    let sig = composite::sign(&prov, &prov, &kp.handle, msg, &[]).unwrap();
+    let sig = composite::sign(
+        composite::MLDSA65_ED25519_SHA512,
+        &prov,
+        &prov,
+        &kp.handle,
+        msg,
+        &[],
+    )
+    .unwrap();
     assert_eq!(sig.len(), 3309 + 64);
-    assert!(composite::verify(&prov, &prov, &kp.public, msg, &sig, &[]).unwrap());
-    assert!(!composite::verify(&prov, &prov, &kp.public, b"tampered", &sig, &[]).unwrap());
+    assert!(
+        composite::verify(
+            composite::MLDSA65_ED25519_SHA512,
+            &prov,
+            &prov,
+            &kp.public,
+            msg,
+            &sig,
+            &[]
+        )
+        .unwrap()
+    );
+    assert!(
+        !composite::verify(
+            composite::MLDSA65_ED25519_SHA512,
+            &prov,
+            &prov,
+            &kp.public,
+            b"tampered",
+            &sig,
+            &[]
+        )
+        .unwrap()
+    );
 
     // Stripping the classical component fails.
-    assert!(!composite::verify(&prov, &prov, &kp.public, msg, &sig[..3309], &[]).unwrap());
+    assert!(
+        !composite::verify(
+            composite::MLDSA65_ED25519_SHA512,
+            &prov,
+            &prov,
+            &kp.public,
+            msg,
+            &sig[..3309],
+            &[]
+        )
+        .unwrap()
+    );
 
     // An ML-DSA signature over M' without the composite Label as context does not verify:
     // the ML-DSA component cannot be lifted out and reused as a standalone signature.
-    let stored = composite::export(&prov, &prov, &kp.handle).unwrap();
+    let stored =
+        composite::export(composite::MLDSA65_ED25519_SHA512, &prov, &prov, &kp.handle).unwrap();
     let mldsa_only = prov.import_key("ML-DSA-65", &stored[..32]).unwrap();
-    let m_prime = composite::message_representative(&prov, msg, &[]).unwrap();
+    let m_prime = composite::message_representative(
+        composite::MLDSA65_ED25519_SHA512,
+        &prov,
+        &prov,
+        msg,
+        &[],
+    )
+    .unwrap();
     let mut forged = prov.sign("ML-DSA-65", &mldsa_only, &m_prime, &[]).unwrap();
     forged.extend_from_slice(&sig[3309..]);
-    assert!(!composite::verify(&prov, &prov, &kp.public, msg, &forged, &[]).unwrap());
+    assert!(
+        !composite::verify(
+            composite::MLDSA65_ED25519_SHA512,
+            &prov,
+            &prov,
+            &kp.public,
+            msg,
+            &forged,
+            &[]
+        )
+        .unwrap()
+    );
 
     // The stored form round-trips.
-    let reloaded = composite::import(&prov, &prov, &stored).unwrap();
-    let sig2 = composite::sign(&prov, &prov, &reloaded, msg, &[]).unwrap();
-    assert!(composite::verify(&prov, &prov, &kp.public, msg, &sig2, &[]).unwrap());
+    let reloaded =
+        composite::import(composite::MLDSA65_ED25519_SHA512, &prov, &prov, &stored).unwrap();
+    let sig2 = composite::sign(
+        composite::MLDSA65_ED25519_SHA512,
+        &prov,
+        &prov,
+        &reloaded,
+        msg,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        composite::verify(
+            composite::MLDSA65_ED25519_SHA512,
+            &prov,
+            &prov,
+            &kp.public,
+            msg,
+            &sig2,
+            &[]
+        )
+        .unwrap()
+    );
 }
 
 #[test]

@@ -1,65 +1,139 @@
-//! Composite ML-DSA signatures per RFC 10073 (Blueprint Section 9.2), currently `MLDSA65-Ed25519-SHA512`.
+//! Composite ML-DSA signatures per RFC 10073 (Blueprint Section 9.2).
 //!
 //! For a message `M` and an (empty) application context `ctx`:
 //!
 //! ```text
-//! M' = Prefix || Label || len(ctx) || ctx || PH(M)
-//! Prefix = "CompositeAlgorithmSignatures2025"   Label = "COMPSIG-MLDSA65-Ed25519-SHA512"   PH = SHA-512
+//! M' = Prefix || Label || len(ctx) || ctx || PH(M)       Prefix = "CompositeAlgorithmSignatures2025"
 //! ```
 //!
-//! The ML-DSA component signs `M'` with `Label` as its own context string; Ed25519 signs `M'`.
-//! The composite signature is the ML-DSA signature followed by the Ed25519 signature, and it is
-//! valid only if both components verify. Stored keys are the components' keys concatenated in the
-//! same order (ML-DSA seed || Ed25519 seed; ML-DSA public key || Ed25519 public key); in memory
-//! the private key is one [`KeyHandle`] holding both component handles.
+//! The ML-DSA component signs `M'` with `Label` as its own context string; the classical component
+//! signs `M'` (ECDSA P-384 with SHA-384; Ed25519 and Ed448 in their pure form). The composite
+//! signature is the ML-DSA signature followed by the classical signature, and it is valid only if
+//! both components verify.
+//!
+//! | Algorithm | ML-DSA | Classical | `PH` |
+//! | :--- | :--- | :--- | :--- |
+//! | `MLDSA65-Ed25519-SHA512` | ML-DSA-65 | Ed25519 | SHA-512 |
+//! | `MLDSA87-ECDSA-P384-SHA512` | ML-DSA-87 | ECDSA P-384 (DER signature) | SHA-512 |
+//! | `MLDSA87-Ed448-SHAKE256` | ML-DSA-87 | Ed448 | SHAKE256, 64-byte output |
+//!
+//! Stored private keys are the 32-byte ML-DSA seed followed by the classical private key (32-byte
+//! Ed25519 seed, 48-byte P-384 scalar, or 57-byte Ed448 seed); public keys are the ML-DSA public
+//! key followed by the classical public key (32 bytes, 97-byte uncompressed SEC1 point, or
+//! 57 bytes). In memory the private key is one [`KeyHandle`] holding both component handles.
 //!
 //! The composite is assembled in the core rather than inside a provider, so its components may come
-//! from different providers (for example, ML-DSA from a validated module and Ed25519 from another).
+//! from different providers (for example, ML-DSA from a validated module and ECDSA from another).
+//! `PH` is computed by the first of the two providers that supports it.
 //!
-//! This implementation is checked by round trips and component-stripping tests; checking it against
-//! the RFC's published test vectors is a pending task.
+//! This implementation is checked by round trips, component-stripping tests, and cross-provider
+//! tests; checking it against the RFC's published test vectors is a pending task.
 
 use zeroize::Zeroizing;
 
 use crate::hybrid::CORE_PROVIDER;
 use crate::provider::{CryptoProvider, GeneratedKey, KeyHandle, ProviderError, ProviderResult};
 
-/// Registry name of the composite algorithm.
-pub const MLDSA65_ED25519_SHA512: &str = "MLDSA65-Ed25519-SHA512";
 /// RFC 10073 prefix.
 pub const PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
-/// RFC 10073 label of this combination.
-pub const LABEL: &[u8] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
-/// Post-quantum component.
-pub const PQ_COMPONENT: &str = "ML-DSA-65";
-/// Classical component.
-pub const CLASSICAL_COMPONENT: &str = "Ed25519";
 
-const MLDSA65_SEED: usize = 32;
-const MLDSA65_PUBLIC: usize = 1952;
-const MLDSA65_SIGNATURE: usize = 3309;
+/// `MLDSA65-Ed25519-SHA512`.
+pub const MLDSA65_ED25519_SHA512: &str = "MLDSA65-Ed25519-SHA512";
+/// `MLDSA87-ECDSA-P384-SHA512`.
+pub const MLDSA87_ECDSA_P384_SHA512: &str = "MLDSA87-ECDSA-P384-SHA512";
+/// `MLDSA87-Ed448-SHAKE256`.
+pub const MLDSA87_ED448_SHAKE256: &str = "MLDSA87-Ed448-SHAKE256";
+
+/// Hash-algorithm name of SHAKE256 with a 64-byte output, used as `PH` for the Ed448 composite.
+pub const SHAKE256_512: &str = "SHAKE256-512";
+
+/// Parameters of one composite combination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Combination {
+    /// Registry name.
+    pub name: &'static str,
+    /// RFC 10073 label (the ML-DSA context string).
+    pub label: &'static [u8],
+    /// Post-quantum component.
+    pub pq: &'static str,
+    /// Classical component.
+    pub classical: &'static str,
+    /// Pre-hash.
+    pub ph: &'static str,
+    /// ML-DSA public key length.
+    pub pq_public_len: usize,
+    /// ML-DSA signature length.
+    pub pq_signature_len: usize,
+}
+
+/// ML-DSA seed length (both parameter sets).
+pub const MLDSA_SEED_LEN: usize = 32;
+
+/// The supported combinations.
+pub const COMBINATIONS: &[Combination] = &[
+    Combination {
+        name: MLDSA65_ED25519_SHA512,
+        label: b"COMPSIG-MLDSA65-Ed25519-SHA512",
+        pq: "ML-DSA-65",
+        classical: "Ed25519",
+        ph: "SHA-512",
+        pq_public_len: 1952,
+        pq_signature_len: 3309,
+    },
+    Combination {
+        name: MLDSA87_ECDSA_P384_SHA512,
+        label: b"COMPSIG-MLDSA87-ECDSA-P384-SHA512",
+        pq: "ML-DSA-87",
+        classical: "ECDSA-P384",
+        ph: "SHA-512",
+        pq_public_len: 2592,
+        pq_signature_len: 4627,
+    },
+    Combination {
+        name: MLDSA87_ED448_SHAKE256,
+        label: b"COMPSIG-MLDSA87-Ed448-SHAKE256",
+        pq: "ML-DSA-87",
+        classical: "Ed448",
+        ph: SHAKE256_512,
+        pq_public_len: 2592,
+        pq_signature_len: 4627,
+    },
+];
+
+/// Looks up a combination by registry name.
+pub fn combination(algorithm: &str) -> Option<&'static Combination> {
+    COMBINATIONS.iter().find(|c| c.name == algorithm)
+}
+
+fn lookup(algorithm: &str) -> ProviderResult<&'static Combination> {
+    combination(algorithm).ok_or_else(|| ProviderError::Unsupported(algorithm.to_owned()))
+}
 
 struct CompositePrivateKey {
     pq: KeyHandle,
     classical: KeyHandle,
 }
 
-fn parts(key: &KeyHandle) -> ProviderResult<&CompositePrivateKey> {
-    key.material_for::<CompositePrivateKey>(CORE_PROVIDER, MLDSA65_ED25519_SHA512)
+fn parts<'a>(c: &Combination, key: &'a KeyHandle) -> ProviderResult<&'a CompositePrivateKey> {
+    key.material_for::<CompositePrivateKey>(CORE_PROVIDER, c.name)
 }
 
 /// Builds the message representative `M'` for an application context `ctx` (at most 255 bytes).
 pub fn message_representative(
+    algorithm: &str,
     pq: &dyn CryptoProvider,
+    classical: &dyn CryptoProvider,
     message: &[u8],
     ctx: &[u8],
 ) -> ProviderResult<Vec<u8>> {
+    let c = lookup(algorithm)?;
     let ctx_len = u8::try_from(ctx.len())
         .map_err(|_| ProviderError::InvalidInput("composite context longer than 255 bytes"))?;
-    let ph = pq.digest("SHA-512", message)?;
-    let mut m = Vec::with_capacity(PREFIX.len() + LABEL.len() + 1 + ctx.len() + ph.len());
+    let hasher = if pq.supports(c.ph) { pq } else { classical };
+    let ph = hasher.digest(c.ph, message)?;
+    let mut m = Vec::with_capacity(PREFIX.len() + c.label.len() + 1 + ctx.len() + ph.len());
     m.extend_from_slice(PREFIX);
-    m.extend_from_slice(LABEL);
+    m.extend_from_slice(c.label);
     m.push(ctx_len);
     m.extend_from_slice(ctx);
     m.extend_from_slice(&ph);
@@ -68,15 +142,17 @@ pub fn message_representative(
 
 /// Generates a composite key pair.
 pub fn generate(
+    algorithm: &str,
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
 ) -> ProviderResult<GeneratedKey> {
-    let m = pq.generate_key(PQ_COMPONENT)?;
-    let e = classical.generate_key(CLASSICAL_COMPONENT)?;
+    let c = lookup(algorithm)?;
+    let m = pq.generate_key(c.pq)?;
+    let e = classical.generate_key(c.classical)?;
     let mut public = m.public;
     public.extend_from_slice(&e.public);
     let handle = KeyHandle::new(
-        MLDSA65_ED25519_SHA512,
+        c.name,
         CORE_PROVIDER,
         CompositePrivateKey {
             pq: m.handle,
@@ -86,30 +162,34 @@ pub fn generate(
     Ok(GeneratedKey { handle, public })
 }
 
-/// Imports a stored composite private key (ML-DSA-65 seed || Ed25519 seed).
+/// Imports a stored composite private key (ML-DSA seed || classical private key).
 pub fn import(
+    algorithm: &str,
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
     material: &[u8],
 ) -> ProviderResult<KeyHandle> {
-    if material.len() <= MLDSA65_SEED {
+    let c = lookup(algorithm)?;
+    if material.len() <= MLDSA_SEED_LEN {
         return Err(ProviderError::InvalidInput("composite private key length"));
     }
-    let (m, e) = material.split_at(MLDSA65_SEED);
+    let (m, e) = material.split_at(MLDSA_SEED_LEN);
     let key = CompositePrivateKey {
-        pq: pq.import_key(PQ_COMPONENT, m)?,
-        classical: classical.import_key(CLASSICAL_COMPONENT, e)?,
+        pq: pq.import_key(c.pq, m)?,
+        classical: classical.import_key(c.classical, e)?,
     };
-    Ok(KeyHandle::new(MLDSA65_ED25519_SHA512, CORE_PROVIDER, key))
+    Ok(KeyHandle::new(c.name, CORE_PROVIDER, key))
 }
 
 /// Exports a composite private key for storage in the secrets store (provisioning only).
 pub fn export(
+    algorithm: &str,
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
     key: &KeyHandle,
 ) -> ProviderResult<Zeroizing<Vec<u8>>> {
-    let k = parts(key)?;
+    let c = lookup(algorithm)?;
+    let k = parts(c, key)?;
     let mut out = pq.export_key(&k.pq)?;
     out.extend_from_slice(&classical.export_key(&k.classical)?);
     Ok(out)
@@ -117,21 +197,24 @@ pub fn export(
 
 /// Signs `message` (the canonical signed input) with the application context `ctx` (empty in this specification).
 pub fn sign(
+    algorithm: &str,
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
     private_key: &KeyHandle,
     message: &[u8],
     ctx: &[u8],
 ) -> ProviderResult<Vec<u8>> {
-    let k = parts(private_key)?;
-    let m_prime = message_representative(pq, message, ctx)?;
-    let mut sig = pq.sign(PQ_COMPONENT, &k.pq, &m_prime, LABEL)?;
-    sig.extend_from_slice(&classical.sign(CLASSICAL_COMPONENT, &k.classical, &m_prime, &[])?);
+    let c = lookup(algorithm)?;
+    let k = parts(c, private_key)?;
+    let m_prime = message_representative(algorithm, pq, classical, message, ctx)?;
+    let mut sig = pq.sign(c.pq, &k.pq, &m_prime, c.label)?;
+    sig.extend_from_slice(&classical.sign(c.classical, &k.classical, &m_prime, &[])?);
     Ok(sig)
 }
 
 /// Verifies a composite signature; both components must verify.
 pub fn verify(
+    algorithm: &str,
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
     public_key: &[u8],
@@ -139,13 +222,14 @@ pub fn verify(
     signature: &[u8],
     ctx: &[u8],
 ) -> ProviderResult<bool> {
-    if public_key.len() <= MLDSA65_PUBLIC || signature.len() <= MLDSA65_SIGNATURE {
+    let c = lookup(algorithm)?;
+    if public_key.len() <= c.pq_public_len || signature.len() <= c.pq_signature_len {
         return Ok(false);
     }
-    let (m_pk, e_pk) = public_key.split_at(MLDSA65_PUBLIC);
-    let (m_sig, e_sig) = signature.split_at(MLDSA65_SIGNATURE);
-    let m_prime = message_representative(pq, message, ctx)?;
-    let pq_ok = pq.verify(PQ_COMPONENT, m_pk, &m_prime, m_sig, LABEL)?;
-    let classical_ok = classical.verify(CLASSICAL_COMPONENT, e_pk, &m_prime, e_sig, &[])?;
+    let (m_pk, e_pk) = public_key.split_at(c.pq_public_len);
+    let (m_sig, e_sig) = signature.split_at(c.pq_signature_len);
+    let m_prime = message_representative(algorithm, pq, classical, message, ctx)?;
+    let pq_ok = pq.verify(c.pq, m_pk, &m_prime, m_sig, c.label)?;
+    let classical_ok = classical.verify(c.classical, e_pk, &m_prime, e_sig, &[])?;
     Ok(pq_ok && classical_ok)
 }

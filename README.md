@@ -2,7 +2,7 @@
 
 The shared, memory-safe Rust core of the PQC Agility library, implementing the normative specification in [`pqc-agility/spec`](https://github.com/pqc-agility/spec) (Blueprint v8.2, Part II). Language bindings for Node.js, .NET, JVM languages, Python, Go, PHP, Ruby, and others will call this core through FFI, alongside native implementations that pass the same conformance vectors (Blueprint Sections 6.3 and 6.4).
 
-> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and the first cryptographic backend (`aws-lc-rs`). Runtime operations (encrypting fields, files, and wire envelopes) are not implemented yet.
+> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and two cryptographic backends (`aws-lc-rs` and RustCrypto) that together cover every algorithm in the NIST profile. Runtime operations (encrypting fields, files, and wire envelopes) are not implemented yet.
 
 ## What Is Implemented
 
@@ -17,22 +17,27 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | `provider` | Backend-neutral `CryptoProvider` port (interface contracts 4.2): opaque `KeyHandle`s bound to one provider and one algorithm, incremental hashing, key import and export; algorithms named by registry `algorithm_name` | Backend tests, including key-isolation tests |
 | `chain` | Provider chain and startup capability check, with the validated-module requirement (Sections 6.1, 6.2, 6.4) | Checked against the `nist_default` settings of policy pack 2026.12.2 |
 | `hybrid` | `X25519MLKEM768` composed from provider components; `Z' = Z_MLKEM \|\| Z_X25519` into `KEM_DEK:v1` (Section 9.2) | Round trip, tamper test |
-| `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512` (Section 9.2) | Round trip, component-stripping tests (RFC test vectors pending) |
+| `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512`, `MLDSA87-ECDSA-P384-SHA512`, `MLDSA87-Ed448-SHAKE256` (Section 9.2) | Round trips, component-stripping and cross-provider tests (RFC test vectors pending) |
 
 ## Backends
 
 | Crate | Algorithms | Not supported (needs another backend) |
 | :--- | :--- | :--- |
-| `pqc-agility-provider-aws-lc` | AES-256-CTR, HMAC-SHA256/384/512, SHA-256/384/512, HKDF-SHA-256, AES-256-KW, ML-KEM-768/1024, X25519, ML-DSA-65/87, Ed25519 | SLH-DSA, KMAC256, Ed448, ECDSA-P384, XChaCha20 |
+| `pqc-agility-provider-aws-lc` (FIPS-capable) | AES-256-CTR, HMAC-SHA256/384/512, SHA-256/384/512, HKDF-SHA-256, AES-256-KW, ML-KEM-768/1024, X25519, ML-DSA-65/87, Ed25519 | SLH-DSA, KMAC256, Ed448, ECDSA-P384, XChaCha20 |
+| `pqc-agility-provider-rustcrypto` (not validated) | All of the above, plus SLH-DSA-SHA2-128s/192s/256s, KMAC256, Ed448 (experimental: pre-release crate), ECDSA-P384, XChaCha20, SHAKE256 | — |
+
+A chain of `aws-lc-rs` followed by RustCrypto resolves the whole `nist_default` profile: `aws-lc-rs` serves what it supports, RustCrypto serves SLH-DSA and KMAC256, and the ECDSA and Ed448 composites take ML-DSA from `aws-lc-rs` and the classical component from RustCrypto.
+
+**Portability.** Both backends use the stored private-key formats of Blueprint Section 9.2, so a key written by one loads in the other. `tests/cross_provider.rs` checks identical outputs for deterministic algorithms, cross-backend encapsulation and signature verification, hybrid KEMs and composites built from components of both backends, and stored-key transfer.
 
 **End-to-end flows.** `tests/end_to_end.rs` runs encrypt-then-MAC (HMAC-SHA512) and encrypt-then-sign (ML-DSA-65, ML-DSA-87, `MLDSA65-Ed25519-SHA512`) for database fields in Mode A, and Mode B envelopes with ML-KEM-768 and `X25519MLKEM768`. Each stored field is altered in 12 or more ways (ciphertext, IV, tag, row, column, table, row version, key version, organization, KEM ciphertext); every alteration must fail verification, and a spy provider confirms that nothing is decrypted or decapsulated after a failed verification. These flows are reference implementations; the runtime engine will be held to the same tests.
 
-The `aws-lc-rs` backend is checked with published known-answer tests (NIST SP 800-38A F.5.5, RFC 4231, RFC 5869, RFC 3394 §4.6, RFC 8032), the specification's `db-field-001` and `kem-dek-001` vectors, and round trips with registry sizes for ML-KEM and ML-DSA.
+Both backends are checked with published known-answer tests (NIST SP 800-38A F.5.5, RFC 4231, RFC 5869, RFC 3394 §4.6, RFC 8032 for Ed25519 and Ed448, and NIST SP 800-185 KMAC samples), the specification's `db-field-001` and `kem-dek-001` vectors, and round trips with registry sizes for ML-KEM, ML-DSA, and SLH-DSA. RustCrypto's ECDSA P-384 signatures are verified by `aws-lc-rs` and vice versa.
 
 **FIPS mode.** Build with `--no-default-features --features fips` to link the AWS-LC FIPS module (requires CMake and Go). The provider then reports as validated only AES, HMAC, SHA-2, HKDF, AES Key Wrap, and ML-KEM. ML-DSA is not reported as validated until its inclusion in the module's certificate is confirmed. The FIPS module rejects ML-DSA context strings, so RFC 10073 composites are unavailable in FIPS mode. On Windows, the default build uses prebuilt NASM objects, so NASM does not need to be installed.
 
 ## Roadmap
-1. **More backends**: RustCrypto (SLH-DSA, KMAC256, Ed448, ECDSA-P384, and the remaining composites) and the `openssl` crate (OpenSSL FIPS provider); RFC 10073 test vectors for composites.
+1. **More backends**: the `openssl` crate (OpenSSL FIPS provider); RFC 10073 test vectors for composites; ACVP vectors for ML-KEM, ML-DSA, and SLH-DSA.
 2. **Runtime operations** (`ICryptoAgilityEngine`): fields, blind indexes, files, log fields, and wire envelopes, including the `wire-envelope-v1.json` suite.
 3. **Policy evaluator**, verified by `policy-resolution-v1.json`.
 4. **C ABI** and the first language bindings.
@@ -52,7 +57,7 @@ PQCA_SPEC_DIR=/path/to/spec cargo test
 Updating the pinned specification is an explicit, reviewed change: `git submodule update --remote spec`, then `cargo test`, then commit.
 
 ## Requirements
-* Rust 1.85 or later (edition 2024).
+* Rust 1.89 or later (edition 2024).
 * Unsafe code is forbidden across the workspace (`unsafe_code = "forbid"` workspace lint); the future C ABI will live in a separate crate.
 
 ## Continuous Integration

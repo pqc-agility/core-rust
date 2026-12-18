@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/pqc-agility-core", "crates/pqc-agility-provider-aws-lc"]
+members = ["crates/pqc-agility-core", "crates/pqc-agility-provider-aws-lc", "crates/pqc-agility-provider-rustcrypto"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/pqc-agility/core-rust"
 homepage = "https://github.com/pqc-agility/spec"
@@ -16,3 +16,7 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Optimize dependencies in debug and test builds; SLH-DSA signing is very slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2

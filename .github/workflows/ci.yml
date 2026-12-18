@@ -40,13 +40,13 @@ jobs:
       - run: cargo test --locked
 
   msrv:
-    name: Minimum supported Rust version (1.85)
+    name: Minimum supported Rust version (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.89
       - run: cargo test --locked
 
   fips:

@@ -94,16 +94,10 @@ impl ProviderChain {
 
     /// Resolves one algorithm.
     pub fn resolve(&self, algorithm: &str) -> Result<Resolution, ProviderError> {
-        let composed = match algorithm {
-            hybrid::X25519_MLKEM768 => {
-                Some((hybrid::PQ_COMPONENT, hybrid::CLASSICAL_COMPONENT, false))
-            }
-            composite::MLDSA65_ED25519_SHA512 => Some((
-                composite::PQ_COMPONENT,
-                composite::CLASSICAL_COMPONENT,
-                true,
-            )),
-            _ => None,
+        let composed = if algorithm == hybrid::X25519_MLKEM768 {
+            Some((hybrid::PQ_COMPONENT, hybrid::CLASSICAL_COMPONENT, false))
+        } else {
+            composite::combination(algorithm).map(|c| (c.pq, c.classical, true))
         };
         match composed {
             Some((pq, classical, needs_context)) => Ok(Resolution::Composed {

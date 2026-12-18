@@ -131,16 +131,25 @@ impl CryptoProvider for Spy {
 /// How a field is authenticated (`ds_algorithm`).
 enum Authenticator {
     Mac(KeyHandle),
-    Signature { private: KeyHandle, public: Vec<u8> },
-    Composite { private: KeyHandle, public: Vec<u8> },
+    Signature {
+        private: KeyHandle,
+        public: Vec<u8>,
+    },
+    Composite {
+        algorithm: &'static str,
+        private: KeyHandle,
+        public: Vec<u8>,
+    },
 }
 
 impl Authenticator {
     fn new(p: &Spy, algorithm: &str) -> Self {
         match algorithm {
-            composite::MLDSA65_ED25519_SHA512 => {
-                let g = composite::generate(p, p).unwrap();
+            a if composite::combination(a).is_some() => {
+                let c = composite::combination(a).unwrap();
+                let g = composite::generate(c.name, p, p).unwrap();
                 Authenticator::Composite {
+                    algorithm: c.name,
                     private: g.handle,
                     public: g.public,
                 }
@@ -162,9 +171,9 @@ impl Authenticator {
             Authenticator::Signature { private, .. } => {
                 p.sign(private.algorithm(), private, input, &[]).unwrap()
             }
-            Authenticator::Composite { private, .. } => {
-                composite::sign(p, p, private, input, &[]).unwrap()
-            }
+            Authenticator::Composite {
+                algorithm, private, ..
+            } => composite::sign(algorithm, p, p, private, input, &[]).unwrap(),
         }
     }
 
@@ -174,9 +183,9 @@ impl Authenticator {
             Authenticator::Signature { private, public } => p
                 .verify(private.algorithm(), public, input, tag, &[])
                 .unwrap(),
-            Authenticator::Composite { public, .. } => {
-                composite::verify(p, p, public, input, tag, &[]).unwrap()
-            }
+            Authenticator::Composite {
+                algorithm, public, ..
+            } => composite::verify(algorithm, p, p, public, input, tag, &[]).unwrap(),
         }
     }
 }
