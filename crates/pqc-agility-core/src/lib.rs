@@ -17,6 +17,9 @@
 //! * [`crypto_core`]: the sans-I/O cryptographic core—database fields, blind indexes, and log fields
 //!   with encrypt-then-sign/MAC and verify-before-decrypt, and `WIRE:v1` envelopes (interface
 //!   contracts, Execution Model).
+//! * [`engine`]: the runtime engine and key resolver over the core: field policies, current and
+//!   stored key versions, normalization for blind indexes, and a key cache.
+//! * [`memory`]: in-memory reference adapter for the engine's ports (development and tests).
 //! * [`files`]: `FILE:v1` objects in the core—constant-memory sealing, progressive and ranged
 //!   opening with verification before release, and whole-file stream verification.
 //! * [`wire`]: the `WIRE:v1` JSON envelope: strict parsing, serialization, and stream framing.
@@ -30,12 +33,14 @@ pub mod chain;
 pub mod composite;
 pub mod crypto_core;
 pub mod encoding;
+pub mod engine;
 pub mod error;
 pub mod file_format;
 pub mod files;
 pub mod hybrid;
 pub mod ids;
 pub mod kem_dek;
+pub mod memory;
 pub mod provider;
 pub mod signed_inputs;
 pub mod wire;

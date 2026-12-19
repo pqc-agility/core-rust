@@ -1,0 +1,438 @@
+//! Tests for the runtime engine and key resolver (`pqc_agility_core::engine`) with the in-memory
+//! reference adapter, over a chain of aws-lc-rs and RustCrypto.
+
+// Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
+// (workspace lints in Cargo.toml).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::composite;
+use pqc_agility_core::crypto_core::{
+    Binding, CryptoError, FieldContext, KeyStatus, LogContext, Reason,
+};
+use pqc_agility_core::engine::{
+    BlindIndexMode, Clock, EncryptionKeyRecord, Engine, FieldPolicy, SignatureKeyRecord, normalize,
+};
+use pqc_agility_core::hybrid;
+use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
+use pqc_agility_provider_aws_lc::AwsLcProvider;
+use pqc_agility_provider_rustcrypto::RustCryptoProvider;
+
+const SERVICE: &str = "crm";
+const ORG: &str = "0190f1a2-7b3c-7d4e-8f50-123456789abc";
+const ROW: &str = "0190f1a2-7c00-7a11-9b22-0123456789ab";
+
+struct ManualClock(AtomicU64);
+
+impl Clock for ManualClock {
+    fn now_epoch_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct Setup {
+    engine: Engine,
+    store: Arc<MemoryStore>,
+    chain: Arc<ProviderChain>,
+    clock: Arc<ManualClock>,
+}
+
+fn setup() -> Setup {
+    let chain = Arc::new(ProviderChain::new(
+        vec![
+            Arc::new(AwsLcProvider::new().unwrap()),
+            Arc::new(RustCryptoProvider::new()),
+        ],
+        false,
+    ));
+    let store = Arc::new(MemoryStore::new());
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000_000)));
+    let engine = Engine::new(
+        SERVICE,
+        chain.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        clock.clone(),
+        300,
+    );
+    Setup {
+        engine,
+        store,
+        chain,
+        clock,
+    }
+}
+
+fn binding(label: &str, version: u32) -> Binding {
+    Binding {
+        org_id: Some(ORG.into()),
+        key_label: label.into(),
+        key_version: version,
+    }
+}
+
+fn spec(ds: &str, kem: Option<&str>, bi: bool) -> KeySetSpec {
+    KeySetSpec {
+        cipher: "AES-256-CTR".into(),
+        kem: kem.map(Into::into),
+        ds_algorithm: ds.into(),
+        blind_index: bi.then(|| "HMAC-SHA512".into()),
+    }
+}
+
+fn email_policy() -> FieldPolicy {
+    FieldPolicy {
+        key_label: "customer-pii".into(),
+        data_subject_scope: false,
+        blind_index: BlindIndexMode::Standalone,
+        normalization_rule: Some("nfc_trim_lower".into()),
+        active: true,
+    }
+}
+
+fn ctx(column: &str) -> FieldContext {
+    FieldContext {
+        table: "customers".into(),
+        column: column.into(),
+        record_pk: vec![ROW.into()],
+        row_version: None,
+    }
+}
+
+fn reason<T: std::fmt::Debug>(r: Result<T, CryptoError>) -> Reason {
+    r.expect_err("operation must fail").reason()
+}
+
+#[test]
+fn normalization_rules() {
+    // Blueprint Section 8.4 example.
+    assert_eq!(
+        normalize("nfc_trim_lower", "  Alice@Example.COM ").unwrap(),
+        "alice@example.com"
+    );
+    assert_eq!(
+        normalize("nfc", "e\u{301}").unwrap(),
+        "\u{e9}",
+        "NFC composes e + combining acute"
+    );
+    assert_eq!(normalize("nfc_trim", "  X ").unwrap(), "X");
+    assert_eq!(normalize("exact", " A ").unwrap(), " A ");
+    assert_eq!(
+        reason(normalize("soundex", "x")),
+        Reason::PolicyNotSupported
+    );
+}
+
+#[test]
+fn protect_open_and_search() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", None, true),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"Alice@Example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(v.binding, binding("customer-pii", 1));
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &v).unwrap(),
+        b"Alice@Example.com"
+    );
+    // Searching with any casing or surrounding whitespace finds the value.
+    let q = s
+        .engine
+        .blind_indexes_for_query("customers", "email", "  ALICE@example.COM ", Some(ORG))
+        .unwrap();
+    assert_eq!(q, vec![v.blind_index.clone().unwrap()]);
+}
+
+#[test]
+fn rotation_cache_and_status() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    let old = s
+        .engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+
+    // Rotation: version 2 becomes active, version 1 moves to verify_decrypt_only.
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 2),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::VerifyDecryptOnly);
+    s.engine.resolver().invalidate(&binding("customer-pii", 1));
+    let new = s
+        .engine
+        .protect_field(&ctx("email"), b"bob@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(new.binding.key_version, 2);
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &old).unwrap(),
+        b"bob@example.com"
+    );
+    // Queries cover both usable versions, so rows not yet re-encrypted are still found.
+    let q = s
+        .engine
+        .blind_indexes_for_query("customers", "email", "bob@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(q.len(), 2);
+    assert!(
+        q.contains(old.blind_index.as_ref().unwrap())
+            && q.contains(new.blind_index.as_ref().unwrap())
+    );
+
+    // Disabling version 1 takes effect when the cache entry expires (or on invalidation).
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::Disabled);
+    assert!(
+        s.engine.open_field(&ctx("email"), &old).is_ok(),
+        "still cached"
+    );
+    s.clock.0.fetch_add(300_001, Ordering::SeqCst);
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &old)),
+        Reason::KeyStatusNotUsable
+    );
+}
+
+#[test]
+fn policies_are_enforced() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store.put_policy(
+        SERVICE,
+        "customers",
+        "notes",
+        FieldPolicy {
+            key_label: "notes".into(),
+            blind_index: BlindIndexMode::None,
+            normalization_rule: None,
+            ..email_policy()
+        },
+    );
+    s.store.put_policy(
+        SERVICE,
+        "customers",
+        "dob",
+        FieldPolicy {
+            data_subject_scope: true,
+            ..email_policy()
+        },
+    );
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    s.store
+        .provision(
+            &s.chain,
+            &binding("notes", 1),
+            &spec("HMAC-SHA512", None, false),
+        )
+        .unwrap();
+
+    let notes = s
+        .engine
+        .protect_field(&ctx("notes"), b"call back", Some(ORG))
+        .unwrap();
+    assert!(notes.blind_index.is_none());
+    // A value of another field's key label does not open in this field.
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &notes)),
+        Reason::BindingMismatch
+    );
+    assert_eq!(
+        reason(s.engine.protect_field(&ctx("phone"), b"x", Some(ORG))),
+        Reason::PolicyNotFound
+    );
+    assert_eq!(
+        reason(s.engine.protect_field(&ctx("dob"), b"x", Some(ORG))),
+        Reason::PolicyNotSupported
+    );
+    assert_eq!(
+        reason(s.engine.protect_field(&ctx("email"), b"x", None)),
+        Reason::KeyNotFound,
+        "no application-scope key"
+    );
+    assert_eq!(
+        reason(
+            s.engine
+                .blind_indexes_for_query("customers", "notes", "x", Some(ORG))
+        ),
+        Reason::PolicyNotSupported
+    );
+}
+
+#[test]
+fn mode_b_write_only_deployment() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", Some("ML-KEM-768"), true),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"carol@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &v).unwrap(),
+        b"carol@example.com"
+    );
+    // A write-only deployment has no reference to the decapsulation key: it can write but not read.
+    use pqc_agility_core::engine::KeyMetadataRepository;
+    let b = binding("customer-pii", 1);
+    let mut enc = s.store.encryption_key(&b).unwrap().unwrap();
+    enc.secret_key_ref = None;
+    let sig = s.store.signature_key(&b).unwrap().unwrap();
+    let bi = s.store.blind_index_key(&b).unwrap();
+    s.store.put_records(enc, sig, bi);
+    s.engine.resolver().clear();
+    let w = s
+        .engine
+        .protect_field(&ctx("email"), b"dave@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(
+        reason(s.engine.open_field(&ctx("email"), &w)),
+        Reason::AlgorithmMismatch
+    );
+}
+
+#[test]
+fn composite_and_hybrid_key_sets() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec(
+                composite::MLDSA87_ED448_SHAKE256,
+                Some(hybrid::X25519_MLKEM768),
+                true,
+            ),
+        )
+        .unwrap();
+    let v = s
+        .engine
+        .protect_field(&ctx("email"), b"erin@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &v).unwrap(),
+        b"erin@example.com"
+    );
+}
+
+#[test]
+fn mismatched_key_material_is_rejected() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", None, true),
+        )
+        .unwrap();
+    // Register another key's public key against this signing key.
+    let other = RustCryptoProvider::new();
+    let wrong_public =
+        pqc_agility_core::provider::CryptoProvider::generate_key(&other, "ML-DSA-65")
+            .unwrap()
+            .public;
+    s.store.put_records(
+        EncryptionKeyRecord {
+            binding: binding("customer-pii", 2),
+            status: KeyStatus::Active,
+            cipher: "AES-256-CTR".into(),
+            kem_algorithm: None,
+            secret_key_ref: Some(format!("{ORG}/customer-pii/v1/enc")),
+            public_key: None,
+        },
+        SignatureKeyRecord {
+            binding: binding("customer-pii", 2),
+            status: KeyStatus::Active,
+            algorithm: "ML-DSA-65".into(),
+            signing_key_ref: Some(format!("{ORG}/customer-pii/v1/ds")),
+            public_key: Some(wrong_public),
+        },
+        None,
+    );
+    assert_eq!(
+        reason(s.engine.resolver().resolve(&binding("customer-pii", 2))),
+        Reason::FingerprintMismatch
+    );
+    // A missing secret is a store failure, reported uniformly.
+    s.store.remove_secret(&format!("{ORG}/customer-pii/v1/ds"));
+    s.engine.resolver().clear();
+    let e = s
+        .engine
+        .protect_field(&ctx("email"), b"x", Some(ORG))
+        .unwrap_err();
+    assert_eq!(
+        (e.reason(), e.to_string().as_str()),
+        (Reason::StoreUnavailable, "CRYPTO_OPERATION_FAILED")
+    );
+}
+
+#[test]
+fn log_fields() {
+    let s = setup();
+    s.store
+        .provision(
+            &s.chain,
+            &binding("payment-logs", 1),
+            &spec("HMAC-SHA512", None, false),
+        )
+        .unwrap();
+    let lc = LogContext {
+        log_stream: "payments".into(),
+        field_name: "card_holder".into(),
+        log_event_id: "0190f1a2-7d00-7a11-9b22-0123456789ab".into(),
+    };
+    let v = s
+        .engine
+        .protect_log_field(&lc, b"A. Kumar", "payment-logs", Some(ORG))
+        .unwrap();
+    assert_eq!(*s.engine.open_log_field(&lc, &v).unwrap(), b"A. Kumar");
+}

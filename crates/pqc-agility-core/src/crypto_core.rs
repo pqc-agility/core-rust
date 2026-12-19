@@ -72,6 +72,16 @@ pub enum Reason {
     SequenceNotIncreasing,
     /// A wire envelope's `message_id` was already accepted.
     ReplayDetected,
+    /// No key metadata or key material for the binding.
+    KeyNotFound,
+    /// A metadata store or secrets store failed.
+    StoreUnavailable,
+    /// A private key does not match its registered public key.
+    FingerprintMismatch,
+    /// No active policy for the field.
+    PolicyNotFound,
+    /// The policy uses a feature this release does not support.
+    PolicyNotSupported,
 }
 
 /// The uniform error of every core operation. Its `Display` form is always the public code.
@@ -154,7 +164,7 @@ impl KeyStatus {
 }
 
 /// Key binding: the reference that stored values carry instead of algorithm names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Binding {
     /// Tenant identifier (canonical lowercase UUID); `None` for application-scope keys.
     pub org_id: Option<String>,
