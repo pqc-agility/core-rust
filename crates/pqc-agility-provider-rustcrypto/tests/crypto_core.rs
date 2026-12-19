@@ -599,8 +599,8 @@ mod wire_tests {
             k.authentication.binding = signer.clone();
             k.encryption.binding = recipient.clone();
             ResolvedWireKeys {
-                signer: k.authentication,
-                recipient: k.encryption,
+                signer: Arc::new(k.authentication),
+                recipient: Arc::new(k.encryption),
             }
         };
         (rebind(w), rebind(r))
@@ -842,19 +842,19 @@ mod wire_tests {
         // The B.1 ciphertext is opaque test bytes; any AES key exercises decryption after verification.
         let enc_key = f.aws.import_key("AES-256-CTR", &[7u8; 32]).unwrap();
         let open = ResolvedWireKeys {
-            signer: AuthenticationKey {
+            signer: Arc::new(AuthenticationKey {
                 binding: binding(SENDER, "acme-webhook-sig", 2),
                 status: KeyStatus::Active,
                 algorithm: "HMAC-SHA512".into(),
                 secret: Some(ds_key),
                 public_key: None,
-            },
-            recipient: EncryptionKey {
+            }),
+            recipient: Arc::new(EncryptionKey {
                 binding: binding(RECEIVER, "acme-webhook-enc", 5),
                 status: KeyStatus::Active,
                 cipher: "AES-256-CTR".into(),
                 mode: EncryptionMode::Symmetric(enc_key),
-            },
+            }),
         };
         let c = WireOpenContext {
             now_epoch_ms: NOW,

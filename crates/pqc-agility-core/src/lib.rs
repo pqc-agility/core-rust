@@ -29,6 +29,7 @@
 //! is ready for production use yet.
 
 pub mod audit;
+mod cache;
 pub mod chain;
 pub mod composite;
 pub mod crypto_core;

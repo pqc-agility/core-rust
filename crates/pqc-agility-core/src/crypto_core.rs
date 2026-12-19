@@ -317,10 +317,10 @@ pub struct ResolvedWireKeys {
     /// Bound to (`sender_org_id`, `signer_key_label`, `signer_key_version`). For sealing: the
     /// sender's signing key or shared MAC key. For opening: the counterparty's registered
     /// verification key or the shared MAC key.
-    pub signer: AuthenticationKey,
+    pub signer: Arc<AuthenticationKey>,
     /// Bound to (`receiver_org_id`, `recipient_key_label`, `recipient_key_version`). Mode B: the
     /// recipient's KEM key (public to seal, private to open); Mode A: a shared symmetric key.
-    pub recipient: EncryptionKey,
+    pub recipient: Arc<EncryptionKey>,
 }
 
 /// What the receiver knows, passed in by the caller (receiver steps 2 and 4).

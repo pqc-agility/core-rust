@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
+use crate::cache::TtlCache;
 use crate::chain::{ProviderChain, Resolution};
 use crate::composite;
 use crate::crypto_core::{
@@ -357,6 +358,8 @@ pub struct KeyResolver {
     clock: Arc<dyn Clock>,
     ttl_ms: u64,
     cache: Mutex<HashMap<Binding, CacheEntry>>,
+    own_authentication: TtlCache<Binding, Arc<AuthenticationKey>>,
+    own_encryption: TtlCache<Binding, Arc<EncryptionKey>>,
 }
 
 impl KeyResolver {
@@ -375,6 +378,8 @@ impl KeyResolver {
             clock,
             ttl_ms: key_cache_ttl_seconds.saturating_mul(1000),
             cache: Mutex::new(HashMap::new()),
+            own_authentication: TtlCache::new(key_cache_ttl_seconds.saturating_mul(1000)),
+            own_encryption: TtlCache::new(key_cache_ttl_seconds.saturating_mul(1000)),
         }
     }
 
@@ -388,11 +393,33 @@ impl KeyResolver {
     /// Drops one binding from the cache (on rotation, status change, or revocation).
     pub fn invalidate(&self, binding: &Binding) {
         self.cache().remove(binding);
+        self.own_authentication.remove(binding);
+        self.own_encryption.remove(binding);
     }
 
     /// Drops every cached key.
     pub fn clear(&self) {
         self.cache().clear();
+        self.own_authentication.clear();
+        self.own_encryption.clear();
+    }
+
+    /// This deployment's signature or MAC key for a binding, cached (wire envelopes).
+    pub fn cached_authentication(&self, binding: &Binding) -> CoreResult<Arc<AuthenticationKey>> {
+        self.own_authentication
+            .get_or_load(binding.clone(), self.clock.now_epoch_ms(), || {
+                self.own_authentication(binding).map(|k| Some(Arc::new(k)))
+            })?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))
+    }
+
+    /// This deployment's encryption key for a binding, cached (wire envelopes).
+    pub fn cached_encryption(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
+        self.own_encryption
+            .get_or_load(binding.clone(), self.clock.now_epoch_ms(), || {
+                self.own_encryption(binding).map(|k| Some(Arc::new(k)))
+            })?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))
     }
 
     /// Resolves the keys of one binding.
@@ -555,6 +582,34 @@ pub struct Engine {
     subjects: Option<SubjectPorts>,
     subject_cache: Mutex<HashMap<SubjectCacheKey, SubjectCacheEntry>>,
     cache_ttl_ms: u64,
+    wire_cache: WireCache,
+}
+
+/// Cached counterparty data and wire policies (never the replay store).
+struct WireCache {
+    /// (holding `org_id`, `partner_org_id`).
+    by_partner_org: TtlCache<(String, String), Counterparty>,
+    by_id: TtlCache<String, Counterparty>,
+    /// (`org_id`, `counterparty_id`, channel).
+    policies: TtlCache<(String, Option<String>, &'static str), WireChannelPolicy>,
+    /// (`counterparty_id`, `key_label`).
+    current_encryption: TtlCache<(String, String), u32>,
+    /// (`counterparty_id`, `key_label`, `key_version`).
+    encryption: TtlCache<(String, String, u32), Arc<EncryptionKey>>,
+    signature: TtlCache<(String, String, u32), Arc<AuthenticationKey>>,
+}
+
+impl WireCache {
+    fn new(ttl_ms: u64) -> Self {
+        Self {
+            by_partner_org: TtlCache::new(ttl_ms),
+            by_id: TtlCache::new(ttl_ms),
+            policies: TtlCache::new(ttl_ms),
+            current_encryption: TtlCache::new(ttl_ms),
+            encryption: TtlCache::new(ttl_ms),
+            signature: TtlCache::new(ttl_ms),
+        }
+    }
 }
 
 /// Ports needed for Mode C (per-data-subject keys).
@@ -620,6 +675,7 @@ impl Engine {
             subjects: None,
             subject_cache: Mutex::new(HashMap::new()),
             cache_ttl_ms: key_cache_ttl_seconds.saturating_mul(1000),
+            wire_cache: WireCache::new(key_cache_ttl_seconds.saturating_mul(1000)),
         }
     }
 
@@ -648,11 +704,21 @@ impl Engine {
         channel: Channel,
         outbound: bool,
     ) -> CoreResult<WireChannelPolicy> {
+        let ports = self.wire_ports()?;
+        let key = (
+            org_id.to_owned(),
+            counterparty_id.map(str::to_owned),
+            channel.as_str(),
+        );
         let p = self
-            .wire_ports()?
+            .wire_cache
             .policies
-            .find(Some(org_id), counterparty_id, channel)
-            .map_err(store)?
+            .get_or_load(key, self.clock.now_epoch_ms(), || {
+                ports
+                    .policies
+                    .find(Some(org_id), counterparty_id, channel)
+                    .map_err(store)
+            })?
             .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
         let direction_ok = match p.direction {
             WireDirection::Both => true,
@@ -676,37 +742,54 @@ impl Engine {
         )?;
         let signer = self
             .resolver
-            .own_authentication(&self.current(Some(&req.org_id), &policy.signer_key_label)?)?;
+            .cached_authentication(&self.current(Some(&req.org_id), &policy.signer_key_label)?)?;
         let (receiver_org_id, recipient) = match &req.counterparty_id {
             Some(cp_id) => {
-                let cp = ports
-                    .counterparties
-                    .find(cp_id)
-                    .map_err(store)?
-                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                let now = self.clock.now_epoch_ms();
+                let not_found = || CryptoError::new(Reason::KeyNotFound);
+                let cp = self
+                    .wire_cache
+                    .by_id
+                    .get_or_load(cp_id.clone(), now, || {
+                        ports.counterparties.find(cp_id).map_err(store)
+                    })?
+                    .ok_or_else(not_found)?;
                 if !cp.active || cp.org_id.as_deref() != Some(req.org_id.as_str()) {
                     return fail(Reason::KeyStatusNotUsable);
                 }
-                let version = ports
-                    .counterparties
-                    .current_encryption_version(cp_id, &policy.recipient_key_label)
-                    .map_err(store)?
-                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                let rec = ports
-                    .counterparties
-                    .encryption_key(cp_id, &policy.recipient_key_label, version)
-                    .map_err(store)?
-                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                (cp.partner_org_id, self.resolver.encryption_from(rec)?)
+                let label = &policy.recipient_key_label;
+                let version = self
+                    .wire_cache
+                    .current_encryption
+                    .get_or_load((cp_id.clone(), label.clone()), now, || {
+                        ports
+                            .counterparties
+                            .current_encryption_version(cp_id, label)
+                            .map_err(store)
+                    })?
+                    .ok_or_else(not_found)?;
+                let key = self
+                    .wire_cache
+                    .encryption
+                    .get_or_load((cp_id.clone(), label.clone(), version), now, || match ports
+                        .counterparties
+                        .encryption_key(cp_id, label, version)
+                        .map_err(store)?
+                    {
+                        Some(rec) => Ok(Some(Arc::new(self.resolver.encryption_from(rec)?))),
+                        None => Ok(None),
+                    })?
+                    .ok_or_else(not_found)?;
+                (cp.partner_org_id, key)
             }
             None => {
                 let receiver = req
                     .internal_receiver_org_id
                     .clone()
                     .unwrap_or_else(|| req.org_id.clone());
-                let key = self
-                    .resolver
-                    .own_encryption(&self.current(Some(&receiver), &policy.recipient_key_label)?)?;
+                let key = self.resolver.cached_encryption(
+                    &self.current(Some(&receiver), &policy.recipient_key_label)?,
+                )?;
                 (receiver, key)
             }
         };
@@ -744,10 +827,16 @@ impl Engine {
         let counterparty = if h.sender_org_id == rx.org_id {
             None
         } else {
-            let cp = ports
-                .counterparties
-                .find_by_partner_org(Some(&rx.org_id), &h.sender_org_id)
-                .map_err(store)?
+            let key = (rx.org_id.clone(), h.sender_org_id.clone());
+            let cp = self
+                .wire_cache
+                .by_partner_org
+                .get_or_load(key, self.clock.now_epoch_ms(), || {
+                    ports
+                        .counterparties
+                        .find_by_partner_org(Some(&rx.org_id), &h.sender_org_id)
+                        .map_err(store)
+                })?
                 .ok_or(CryptoError::new(Reason::KeyNotFound))?;
             if !cp.active {
                 return fail(Reason::KeyStatusNotUsable);
@@ -761,20 +850,34 @@ impl Engine {
         }
         let signer = match cp_id {
             Some(id) => {
-                let rec = ports
-                    .counterparties
-                    .signature_key(id, &h.signer_key_label, h.signer_key_version)
-                    .map_err(store)?
-                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                self.resolver.authentication_from(rec)?
+                let key = (
+                    id.to_owned(),
+                    h.signer_key_label.clone(),
+                    h.signer_key_version,
+                );
+                self.wire_cache
+                    .signature
+                    .get_or_load(key, self.clock.now_epoch_ms(), || {
+                        match ports
+                            .counterparties
+                            .signature_key(id, &h.signer_key_label, h.signer_key_version)
+                            .map_err(store)?
+                        {
+                            Some(rec) => {
+                                Ok(Some(Arc::new(self.resolver.authentication_from(rec)?)))
+                            }
+                            None => Ok(None),
+                        }
+                    })?
+                    .ok_or(CryptoError::new(Reason::KeyNotFound))?
             }
-            None => self.resolver.own_authentication(&Binding {
+            None => self.resolver.cached_authentication(&Binding {
                 org_id: Some(h.sender_org_id.clone()),
                 key_label: h.signer_key_label.clone(),
                 key_version: h.signer_key_version,
             })?,
         };
-        let recipient = self.resolver.own_encryption(&Binding {
+        let recipient = self.resolver.cached_encryption(&Binding {
             org_id: Some(h.receiver_org_id.clone()),
             key_label: h.recipient_key_label.clone(),
             key_version: h.recipient_key_version,
@@ -831,6 +934,33 @@ impl Engine {
             return fail(Reason::SequenceNotIncreasing);
         }
         Ok(opened)
+    }
+
+    /// Drops a counterparty's cached record, keys, and policies (after suspension, key
+    /// registration or revocation, or a policy change). Without it, changes take effect within the
+    /// key-cache lifetime.
+    pub fn invalidate_counterparty(&self, counterparty_id: &str) {
+        let c = &self.wire_cache;
+        c.by_partner_org
+            .retain(|_, cp| cp.counterparty_id != counterparty_id);
+        c.by_id.remove(&counterparty_id.to_owned());
+        c.policies
+            .retain(|(_, cp, _), _| cp.as_deref() != Some(counterparty_id));
+        c.current_encryption
+            .retain(|(cp, _), _| cp != counterparty_id);
+        c.encryption.retain(|(cp, _, _), _| cp != counterparty_id);
+        c.signature.retain(|(cp, _, _), _| cp != counterparty_id);
+    }
+
+    /// Drops every cached counterparty record, partner key, and wire policy.
+    pub fn clear_wire_cache(&self) {
+        let c = &self.wire_cache;
+        c.by_partner_org.clear();
+        c.by_id.clear();
+        c.policies.clear();
+        c.current_encryption.clear();
+        c.encryption.clear();
+        c.signature.clear();
     }
 
     /// The key resolver (for cache invalidation after rotation or status changes).
