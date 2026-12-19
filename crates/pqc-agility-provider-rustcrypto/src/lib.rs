@@ -11,7 +11,8 @@
 //!
 //! Key formats match the other backends so that stored keys are portable: ML-KEM private keys are
 //! FIPS 203 expanded decapsulation keys, ML-DSA private keys are 32-byte seeds, SLH-DSA private
-//! keys are the FIPS 205 encoding, ECDSA P-384 private keys are 48-byte scalars with 97-byte
+//! keys are the FIPS 205 encoding, ECDSA P-384 private keys are DER `ECPrivateKey` structures as in
+//! RFC 10073 (version 1, the 48-byte scalar, the `secp384r1` parameters, no public key) with 97-byte
 //! uncompressed public keys, and Ed25519/Ed448 private keys are RFC 8032 seeds.
 //!
 //! `Ed448` comes from a pre-release crate (`ed448-goldilocks` 0.14 pre-release) and is experimental.
@@ -69,6 +70,30 @@ const SUPPORTED: &[&str] = &[
 ];
 
 const MIN_HMAC_KEY: usize = 32;
+
+/// DER `ECPrivateKey` for P-384 as used by RFC 10073 (RFC 5915; no `publicKey`):
+/// `SEQUENCE { INTEGER 1, OCTET STRING (48 bytes), [0] OID 1.3.132.0.34 }`, always 64 bytes.
+const P384_DER_PREFIX: [u8; 7] = [0x30, 0x3e, 0x02, 0x01, 0x01, 0x04, 0x30];
+const P384_DER_SUFFIX: [u8; 9] = [0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+const P384_SCALAR_LEN: usize = 48;
+
+fn p384_from_der(der: &[u8]) -> ProviderResult<p384::ecdsa::SigningKey> {
+    let scalar = der
+        .strip_prefix(&P384_DER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(&P384_DER_SUFFIX))
+        .filter(|scalar| scalar.len() == P384_SCALAR_LEN)
+        .ok_or(invalid(
+            "ECDSA P-384 private key must be a DER ECPrivateKey (RFC 10073)",
+        ))?;
+    p384::ecdsa::SigningKey::from_slice(scalar).map_err(|_| invalid("ECDSA P-384 private key"))
+}
+
+fn p384_to_der(sk: &p384::ecdsa::SigningKey) -> Vec<u8> {
+    let mut out = P384_DER_PREFIX.to_vec();
+    out.extend_from_slice(&sk.to_bytes());
+    out.extend_from_slice(&P384_DER_SUFFIX);
+    out
+}
 const KMAC_OUTPUT: usize = 64;
 
 fn unsupported(algorithm: &str) -> ProviderError {
@@ -480,10 +505,7 @@ impl CryptoProvider for RustCryptoProvider {
             "Ed448" => Material::Ed448(Box::new(
                 ed448_goldilocks::SigningKey::try_from(bytes).map_err(|_| invalid("Ed448 seed"))?,
             )),
-            "ECDSA-P384" => Material::EcdsaP384(
-                p384::ecdsa::SigningKey::from_slice(bytes)
-                    .map_err(|_| invalid("ECDSA P-384 private key"))?,
-            ),
+            "ECDSA-P384" => Material::EcdsaP384(p384_from_der(bytes)?),
             _ => return Err(unsupported(algorithm)),
         };
         Ok(self.handle(algorithm, material))
@@ -503,7 +525,7 @@ impl CryptoProvider for RustCryptoProvider {
             Material::Slh256s(sk) => sk.to_vec(),
             Material::Ed25519(sk) => sk.to_bytes().to_vec(),
             Material::Ed448(sk) => sk.to_bytes().to_vec(),
-            Material::EcdsaP384(sk) => sk.to_bytes().to_vec(),
+            Material::EcdsaP384(sk) => p384_to_der(sk),
         }))
     }
 

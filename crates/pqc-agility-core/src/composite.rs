@@ -18,7 +18,7 @@
 //! | `MLDSA87-Ed448-SHAKE256` | ML-DSA-87 | Ed448 | SHAKE256, 64-byte output |
 //!
 //! Stored private keys are the 32-byte ML-DSA seed followed by the classical private key (32-byte
-//! Ed25519 seed, 48-byte P-384 scalar, or 57-byte Ed448 seed); public keys are the ML-DSA public
+//! Ed25519 seed, 64-byte DER `ECPrivateKey` for P-384, or 57-byte Ed448 seed); public keys are the ML-DSA public
 //! key followed by the classical public key (32 bytes, 97-byte uncompressed SEC1 point, or
 //! 57 bytes). In memory the private key is one [`KeyHandle`] holding both component handles.
 //!
@@ -27,7 +27,8 @@
 //! `PH` is computed by the first of the two providers that supports it.
 //!
 //! This implementation is checked by round trips, component-stripping tests, and cross-provider
-//! tests; checking it against the RFC's published test vectors is a pending task.
+//! tests, and against the RFC's published test vectors (`tests/rfc10073.rs` in the RustCrypto
+//! provider crate).
 
 use zeroize::Zeroizing;
 

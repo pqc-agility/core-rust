@@ -225,10 +225,14 @@ fn ecdsa_p384_interoperates_with_aws_lc() {
         .verify(msg, &der)
         .expect("aws-lc-rs verifies the RustCrypto signature");
     // aws-lc-rs signature with the same private key verified by RustCrypto.
-    let scalar = export(&g.handle);
+    // The stored form is the RFC 10073 DER ECPrivateKey; the scalar sits at bytes 7..55.
+    let der = export(&g.handle);
+    assert_eq!(der.len(), 64);
+    assert_eq!(der[..7], [0x30, 0x3e, 0x02, 0x01, 0x01, 0x04, 0x30]);
+    let scalar = &der[7..55];
     let kp = EcdsaKeyPair::from_private_key_and_public_key(
         &signature::ECDSA_P384_SHA384_ASN1_SIGNING,
-        &scalar,
+        scalar,
         &g.public,
     )
     .unwrap();
