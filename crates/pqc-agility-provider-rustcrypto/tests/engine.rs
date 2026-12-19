@@ -97,6 +97,7 @@ fn email_policy() -> FieldPolicy {
         data_subject_scope: false,
         blind_index: BlindIndexMode::Standalone,
         normalization_rule: Some("nfc_trim_lower".into()),
+        compound_columns: Vec::new(),
         active: true,
     }
 }
@@ -435,4 +436,116 @@ fn log_fields() {
         .protect_log_field(&lc, b"A. Kumar", "payment-logs", Some(ORG))
         .unwrap();
     assert_eq!(*s.engine.open_log_field(&lc, &v).unwrap(), b"A. Kumar");
+}
+
+#[test]
+fn compound_blind_indexes() {
+    let s = setup();
+    let status_policy = FieldPolicy {
+        blind_index: BlindIndexMode::Compound,
+        compound_columns: vec!["branch_code".into(), "status".into()],
+        ..email_policy()
+    };
+    s.store
+        .put_policy(SERVICE, "customers", "status", status_policy.clone());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+
+    let v = s
+        .engine
+        .protect_field_compound(
+            &ctx("status"),
+            b"Active",
+            &[("branch_code", "BLR-01 ")],
+            Some(ORG),
+        )
+        .unwrap();
+    assert_eq!(*s.engine.open_field(&ctx("status"), &v).unwrap(), b"Active");
+    let query = |values: &[(&str, &str)]| {
+        s.engine
+            .compound_blind_indexes_for_query("customers", "status", values, Some(ORG))
+    };
+    // Values are normalized and placed in declared order whatever order the caller uses.
+    let q = query(&[("status", "active"), ("branch_code", "blr-01")]).unwrap();
+    assert_eq!(q, vec![v.blind_index.clone().unwrap()]);
+    // Another branch with the same status does not match: the index covers both columns.
+    let other = query(&[("branch_code", "blr-02"), ("status", "active")]).unwrap();
+    assert_ne!(other, q);
+    // The compound index differs from a standalone index of the same value.
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    let standalone = s
+        .engine
+        .blind_indexes_for_query("customers", "email", "active", Some(ORG))
+        .unwrap();
+    assert_ne!(standalone, q);
+
+    // Every listed column exactly once.
+    assert_eq!(reason(query(&[("status", "active")])), Reason::InvalidInput);
+    assert_eq!(
+        reason(query(&[("status", "active"), ("status", "active")])),
+        Reason::InvalidInput
+    );
+    assert_eq!(
+        reason(query(&[
+            ("status", "active"),
+            ("branch_code", "a"),
+            ("email", "x")
+        ])),
+        Reason::InvalidInput
+    );
+    assert_eq!(
+        reason(query(&[("status", "active"), ("region", "blr-01")])),
+        Reason::InvalidInput
+    );
+    // The standalone and compound APIs are not interchangeable.
+    assert_eq!(
+        reason(s.engine.protect_field(&ctx("status"), b"Active", Some(ORG))),
+        Reason::PolicyNotSupported
+    );
+    assert_eq!(
+        reason(
+            s.engine
+                .blind_indexes_for_query("customers", "status", "active", Some(ORG))
+        ),
+        Reason::PolicyNotSupported
+    );
+    // A policy whose column list omits the field itself, or has one column, is refused.
+    for cols in [vec!["branch_code", "region"], vec!["status"]] {
+        s.store.put_policy(
+            SERVICE,
+            "customers",
+            "status",
+            FieldPolicy {
+                compound_columns: cols.into_iter().map(Into::into).collect(),
+                ..status_policy.clone()
+            },
+        );
+        assert_eq!(
+            reason(query(&[("status", "a"), ("branch_code", "b")])),
+            Reason::PolicyNotSupported
+        );
+    }
+    s.store
+        .put_policy(SERVICE, "customers", "status", status_policy);
+
+    // After rotation, a query covers both usable versions and still finds the old row.
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 2),
+            &spec("HMAC-SHA512", None, true),
+        )
+        .unwrap();
+    s.store
+        .set_status(&binding("customer-pii", 1), KeyStatus::VerifyDecryptOnly);
+    s.engine.resolver().invalidate(&binding("customer-pii", 1));
+    let q2 = query(&[("branch_code", "blr-01"), ("status", "active")]).unwrap();
+    assert_eq!(q2.len(), 2);
+    assert!(q2.contains(v.blind_index.as_ref().unwrap()));
 }

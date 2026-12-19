@@ -34,7 +34,9 @@ use crate::composite;
 use crate::hybrid;
 use crate::kem_dek::{KemDekContext, derive_dek_handle};
 use crate::provider::{CryptoProvider, KeyHandle, ProviderError};
-use crate::signed_inputs::{BlindIndex, DbField, KeyBinding, LogField, Payload};
+use crate::signed_inputs::{
+    BlindIndex, BlindIndexCompound, DbField, KeyBinding, LogField, Payload,
+};
 use crate::wire::{self, Channel, WireEnvelope, WireHeader};
 
 // ----------------------------------------------------------------------------- errors
@@ -480,6 +482,41 @@ impl CryptoCore {
             .filter(|k| k.status.can_read())
             .map(|k| self.blind_index(k, table, column, normalized))
             .collect()
+    }
+
+    /// Compound blind indexes (`BLIND_INDEX_COMPOUND:v1`) of normalized values in declared column
+    /// order, one per usable key version.
+    pub fn compound_blind_indexes(
+        &self,
+        keys: &[BlindIndexKey],
+        table: &str,
+        parts: &[(&str, &str)],
+    ) -> CoreResult<Vec<Vec<u8>>> {
+        keys.iter()
+            .filter(|k| k.status.can_read())
+            .map(|k| self.compound_blind_index(k, table, parts))
+            .collect()
+    }
+
+    /// The compound blind index under one key (writes use the active version).
+    pub fn compound_blind_index(
+        &self,
+        key: &BlindIndexKey,
+        table: &str,
+        parts: &[(&str, &str)],
+    ) -> CoreResult<Vec<u8>> {
+        if !is_mac(&key.algorithm) {
+            return fail(Reason::AlgorithmMismatch);
+        }
+        let input = BlindIndexCompound {
+            key: key.binding.signed(),
+            table,
+            parts,
+        }
+        .input()?;
+        Ok(self
+            .owner(&key.key)?
+            .mac(&key.algorithm, &key.key, &input)?)
     }
 
     /// Protects a log field (`LOG_FIELD:v1`).

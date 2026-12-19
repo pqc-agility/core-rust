@@ -101,6 +101,45 @@ impl BlindIndex<'_> {
     }
 }
 
+/// `BLIND_INDEX_COMPOUND:v1` input (Section 9.3): one blind index over several columns, each value
+/// already normalized with the field's rule, in the policy's declared column order.
+#[derive(Debug, Clone, Copy)]
+pub struct BlindIndexCompound<'a> {
+    /// Key binding of the blind-index key.
+    pub key: KeyBinding<'a>,
+    /// Table name.
+    pub table: &'a str,
+    /// `(column, normalized value)` pairs in declared order.
+    pub parts: &'a [(&'a str, &'a str)],
+}
+
+impl BlindIndexCompound<'_> {
+    /// Builds the canonical input.
+    pub fn input(&self) -> Result<Vec<u8>, Error> {
+        validate_key_label(self.key.key_label)?;
+        let count = u32::try_from(self.parts.len())
+            .map_err(|_| Error::OutOfRange("compound part count"))?;
+        if count < 2 {
+            return Err(Error::OutOfRange(
+                "compound blind index needs at least two columns",
+            ));
+        }
+        let mut fields = vec![
+            Field::Utf8("BLIND_INDEX_COMPOUND:v1"),
+            Field::opt_uuid(self.key.org_id),
+            Field::Utf8(self.key.key_label),
+            Field::U32(self.key.key_version),
+            Field::Utf8(self.table),
+            Field::U32(count),
+        ];
+        for (column, value) in self.parts {
+            fields.push(Field::Utf8(column));
+            fields.push(Field::Utf8(value));
+        }
+        canonical(&fields)
+    }
+}
+
 /// Wire channels of `WIRE:v1` (Section 9.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {

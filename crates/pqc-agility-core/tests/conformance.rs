@@ -25,7 +25,7 @@ use pqc_agility_core::ids::{
 };
 use pqc_agility_core::kem_dek::{KemDekContext, derive_dek, derive_dek_with_info};
 use pqc_agility_core::signed_inputs::{
-    BlindIndex, Channel, DbField, KeyBinding, LogField, Payload, Wire,
+    BlindIndex, BlindIndexCompound, Channel, DbField, KeyBinding, LogField, Payload, Wire,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
@@ -393,6 +393,38 @@ fn typed_blind_index_builder() {
     assert_eq!(
         hex::encode(input.input().unwrap()),
         expected_canonical(&doc, "blind-index-001")
+    );
+}
+
+#[test]
+fn typed_compound_blind_index_builder() {
+    let doc = load("canonical-v1.json");
+    let f = &vector(&doc, "blind-index-compound-001")["fields"];
+    let parts = [
+        (s(f, "column_1").unwrap(), s(f, "value_1").unwrap()),
+        (s(f, "column_2").unwrap(), s(f, "value_2").unwrap()),
+    ];
+    let input = BlindIndexCompound {
+        key: KeyBinding {
+            org_id: s(f, "org_id"),
+            key_label: s(f, "key_label").unwrap(),
+            key_version: u32_of(f, "key_version").unwrap(),
+        },
+        table: s(f, "table").unwrap(),
+        parts: &parts,
+    };
+    assert_eq!(
+        hex::encode(input.input().unwrap()),
+        expected_canonical(&doc, "blind-index-compound-001")
+    );
+    // A single column is not a compound index.
+    assert!(
+        BlindIndexCompound {
+            parts: &parts[..1],
+            ..input
+        }
+        .input()
+        .is_err()
     );
 }
 

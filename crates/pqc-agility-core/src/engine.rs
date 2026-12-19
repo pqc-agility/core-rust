@@ -114,6 +114,9 @@ pub struct FieldPolicy {
     pub blind_index: BlindIndexMode,
     /// `normalization_rule` (required for blind indexes).
     pub normalization_rule: Option<String>,
+    /// `compound_bi_columns_json`: ordered columns of a compound blind index (including this
+    /// column); empty otherwise.
+    pub compound_columns: Vec<String>,
     /// `status = active`.
     pub active: bool,
 }
@@ -797,10 +800,46 @@ impl Engine {
         if !p.active {
             return fail(Reason::PolicyNotFound);
         }
-        if p.data_subject_scope || p.blind_index == BlindIndexMode::Compound {
+        if p.data_subject_scope {
             return fail(Reason::PolicyNotSupported);
         }
+        if p.blind_index == BlindIndexMode::Compound {
+            let cols = &p.compound_columns;
+            let unique = cols
+                .iter()
+                .enumerate()
+                .all(|(i, c)| !cols.iter().skip(i.saturating_add(1)).any(|d| d == c));
+            if cols.len() < 2 || !unique || !cols.iter().any(|c| c == column) {
+                return fail(Reason::PolicyNotSupported);
+            }
+        }
         Ok(p)
+    }
+
+    /// Orders and normalizes the values of a compound blind index: every declared column exactly
+    /// once, no others.
+    fn compound_parts(
+        policy: &FieldPolicy,
+        values: &[(&str, &str)],
+    ) -> CoreResult<Vec<(String, String)>> {
+        let rule = policy
+            .normalization_rule
+            .as_deref()
+            .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
+        if values.len() != policy.compound_columns.len() {
+            return fail(Reason::InvalidInput);
+        }
+        policy
+            .compound_columns
+            .iter()
+            .map(|col| {
+                let mut found = values.iter().filter(|(c, _)| c == col);
+                match (found.next(), found.next()) {
+                    (Some((_, v)), None) => Ok((col.clone(), normalize(rule, v)?)),
+                    _ => fail(Reason::InvalidInput),
+                }
+            })
+            .collect()
     }
 
     fn current(&self, org_id: Option<&str>, key_label: &str) -> CoreResult<Binding> {
@@ -837,12 +876,87 @@ impl Engine {
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
         let policy = self.policy(&ctx.table, &ctx.column)?;
+        if policy.blind_index == BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
         let keys = self
             .resolver
             .resolve(&self.current(org_id, &policy.key_label)?)?;
         let normalized = Self::normalized(&policy, plaintext)?;
         self.core
             .protect_field(&keys, ctx, plaintext, normalized.as_deref())
+    }
+
+    /// Protects a field with a compound blind index. `others` holds the values of the other
+    /// columns listed in the policy; the field's own value is `plaintext`.
+    pub fn protect_field_compound(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        others: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        let policy = self.policy(&ctx.table, &ctx.column)?;
+        if policy.blind_index != BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let own =
+            std::str::from_utf8(plaintext).map_err(|_| CryptoError::new(Reason::InvalidInput))?;
+        let mut values: Vec<(&str, &str)> = vec![(ctx.column.as_str(), own)];
+        values.extend_from_slice(others);
+        let parts = Self::compound_parts(&policy, &values)?;
+        let keys = self
+            .resolver
+            .resolve(&self.current(org_id, &policy.key_label)?)?;
+        let key = keys
+            .blind_index
+            .first()
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        let borrowed: Vec<(&str, &str)> = parts
+            .iter()
+            .map(|(c, v)| (c.as_str(), v.as_str()))
+            .collect();
+        let index = self.core.compound_blind_index(key, &ctx.table, &borrowed)?;
+        let mut value = self.core.protect_field(&keys, ctx, plaintext, None)?;
+        value.blind_index = Some(index);
+        Ok(value)
+    }
+
+    /// Compound blind indexes of query values (one per listed column) for every usable key
+    /// version, for `_bi IN (...)`.
+    pub fn compound_blind_indexes_for_query(
+        &self,
+        table: &str,
+        column: &str,
+        values: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<Vec<u8>>> {
+        let policy = self.policy(table, column)?;
+        if policy.blind_index != BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let parts = Self::compound_parts(&policy, values)?;
+        let borrowed: Vec<(&str, &str)> = parts
+            .iter()
+            .map(|(c, v)| (c.as_str(), v.as_str()))
+            .collect();
+        let mut out = Vec::new();
+        for version in self
+            .metadata
+            .usable_versions(org_id, &policy.key_label)
+            .map_err(store)?
+        {
+            let keys = self.resolver.resolve(&Binding {
+                org_id: org_id.map(str::to_owned),
+                key_label: policy.key_label.clone(),
+                key_version: version,
+            })?;
+            out.extend(
+                self.core
+                    .compound_blind_indexes(&keys.blind_index, table, &borrowed)?,
+            );
+        }
+        Ok(out)
     }
 
     /// Opens a field with the key version its stored value names; the value must belong to the
@@ -869,6 +983,9 @@ impl Engine {
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
         let policy = self.policy(table, column)?;
+        if policy.blind_index == BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
         let normalized = Self::normalized(&policy, value.as_bytes())?
             .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
         let versions = self
