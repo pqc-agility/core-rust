@@ -149,3 +149,23 @@ jobs:
       - run: cargo test --locked -p pqc-agility-keywrap-awskms -- --nocapture
         env:
           PQCA_TEST_AWS_KMS_ENDPOINT: http://127.0.0.1:18080
+
+  s3:
+    name: S3 object reader (SeaweedFS, SigV4 verified)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start SeaweedFS with an S3 identity
+        run: |
+          docker run -d --name seaweed -p 18333:8333 -e AWS_ACCESS_KEY_ID=pqcatestaccess -e AWS_SECRET_ACCESS_KEY=pqca-test-only-secret \
+            chrislusf/seaweedfs:4.56 server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=64
+          # Ready when anonymous requests are refused (403).
+          for i in $(seq 1 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18333/)" = "403" ] && break; sleep 2; done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-objectstore-s3 -p pqc-agility-aws-sigv4 -- --nocapture
+        env:
+          PQCA_TEST_S3_ENDPOINT: http://127.0.0.1:18333
+          PQCA_TEST_S3_ACCESS_KEY: pqcatestaccess
+          PQCA_TEST_S3_SECRET_KEY: pqca-test-only-secret

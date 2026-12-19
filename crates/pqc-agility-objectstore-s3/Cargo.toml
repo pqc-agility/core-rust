@@ -1,0 +1,22 @@
+[package]
+name = "pqc-agility-objectstore-s3"
+description = "S3-compatible object storage reader (ranged reads) for PQC Agility FILE:v1 objects"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+pqc-agility-core = { path = "../pqc-agility-core" }
+pqc-agility-aws-sigv4 = { path = "../pqc-agility-aws-sigv4" }
+zeroize = "1"
+ureq = { version = "~3.5", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+
+[lints]
+workspace = true
