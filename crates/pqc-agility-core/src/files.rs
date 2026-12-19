@@ -395,8 +395,8 @@ impl FileOpener<'_> {
         Ok((first, last))
     }
 
-    /// Verifies chunk `index` against its hash in the signed footer, then decrypts it.
-    pub fn open_chunk(&self, index: u64, ciphertext: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    /// Verifies chunk `index` against its hash in the signed footer, releasing nothing.
+    pub fn verify_chunk(&self, index: u64, ciphertext: &[u8]) -> CoreResult<()> {
         if u64::try_from(ciphertext.len()).ok() != Some(self.chunk_len(index)?) {
             return fail(Reason::ValueMalformed);
         }
@@ -409,6 +409,12 @@ impl FileOpener<'_> {
         {
             return fail(Reason::SignatureInvalid);
         }
+        Ok(())
+    }
+
+    /// Verifies chunk `index` against its hash in the signed footer, then decrypts it.
+    pub fn open_chunk(&self, index: u64, ciphertext: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+        self.verify_chunk(index, ciphertext)?;
         let iv = chunk_iv(&self.header.base_iv, index, self.header.chunk_size)?;
         self.core.decrypt_with(
             &self.keys.encryption.cipher,

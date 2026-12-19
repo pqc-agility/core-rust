@@ -31,6 +31,12 @@ use crate::subject::{
 };
 use crate::wire::{Channel, WireEnvelope, WireHeader};
 
+mod files;
+pub use files::{
+    DEFAULT_CHUNK_SIZE, FileOpened, FileProtection, FileVerification, MAX_FOOTER_BYTES,
+    RangeReader, SeekableReader,
+};
+
 // ----------------------------------------------------------------------------- ports
 
 /// Failure of an adapter (database, secrets store). Mapped to the uniform error by the engine.

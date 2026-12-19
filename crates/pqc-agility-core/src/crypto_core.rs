@@ -84,6 +84,8 @@ pub enum Reason {
     PolicyNotFound,
     /// The policy uses a feature this release does not support.
     PolicyNotSupported,
+    /// Reading the input or writing the output stream failed.
+    IoFailed,
 }
 
 /// The uniform error of every core operation. Its `Display` form is always the public code.
