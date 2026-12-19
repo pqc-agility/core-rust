@@ -1,0 +1,1075 @@
+//! MySQL 8.4 adapter for the storage ports of `pqc-agility-core` (blocking).
+//!
+//! * **Prepared statements only** (engineering standards S13): every statement runs through the
+//!   binary protocol with bound parameters (`exec_*`); no SQL text is ever built from values.
+//!   Schema names are the only interpolated identifiers, validated at construction
+//!   (`[a-z0-9_]`). A unit test rejects text-protocol calls in this crate.
+//! * **Schemas** (Blueprint Section 8): `security_keys` (metadata, policies, counterparties),
+//!   `security_subject_keys` (Mode C), and an application schema for the wire replay tables
+//!   (`wire_replay_guard`, `wire_sequence_state`; `schema/mysql/07_application_templates.sql`).
+//! * **Least privilege:** the runtime role (`pqca_runtime`) reads metadata and inserts subject
+//!   keys; re-wrapping needs `pqca_provisioning`, erasure and legal holds `pqca_erasure_operator`.
+//!   Run those operations through a store connected with the corresponding role.
+//! * **Key material** is never stored in these tables: `*_key_ref` columns are references for the
+//!   [`SecretKeyStore`]. Public keys referenced by `public_key_ref` / `verification_key_ref` are
+//!   loaded through the same port and checked against `public_key_fingerprint` (SHA-256).
+//! * **Concurrency:** subject-key insertion and replay recording rely on primary keys (a
+//!   duplicate reports `false`); re-wrapping is a compare-and-set on `wrapping_key_version`;
+//!   sequence advancement locks the row (`SELECT … FOR UPDATE`) in a transaction.
+//! * **Errors** carry the MySQL error code only, never SQL text, values, or server messages.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use mysql::prelude::Queryable;
+use mysql::{OptsBuilder, Pool, PoolConstraints, PoolOpts, SslOpts, TxOpts};
+use pqc_agility_core::crypto_core::{Binding, KeyStatus};
+use pqc_agility_core::engine::{
+    BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
+    FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
+    SignatureKeyRecord, StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
+    WireDirection,
+};
+use pqc_agility_core::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
+use pqc_agility_core::wire::Channel;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+pub mod dev;
+mod time;
+
+/// Connection settings. [`MySqlConfig::from_env`] reads them from the environment.
+#[derive(Clone)]
+pub struct MySqlConfig {
+    /// Host name or address.
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// User (a member of `pqca_runtime`, or of the provisioning or erasure role).
+    pub user: String,
+    /// Password.
+    pub password: Zeroizing<String>,
+    /// Metadata schema.
+    pub keys_schema: String,
+    /// Mode C schema.
+    pub subject_schema: String,
+    /// Application schema holding the wire replay tables (optional).
+    pub app_schema: Option<String>,
+    /// `created_by_sm_memb_id` / `last_updated_by_sm_memb_id` for rows this service writes.
+    pub actor_id: String,
+    /// Require TLS (default). Disable only for local development.
+    pub require_tls: bool,
+    /// PEM file with the CA certificates to trust.
+    pub ca_file: Option<PathBuf>,
+    /// Largest pool size.
+    pub pool_max: usize,
+    /// Connect, read, and write timeout.
+    pub timeout: Duration,
+}
+
+impl std::fmt::Debug for MySqlConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MySqlConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("require_tls", &self.require_tls)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MySqlConfig {
+    /// Defaults: port 3306, the standard schema names, TLS required, pool of 10, 5-second timeouts.
+    pub fn new(
+        host: impl Into<String>,
+        user: impl Into<String>,
+        password: impl Into<String>,
+        actor_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port: 3306,
+            user: user.into(),
+            password: Zeroizing::new(password.into()),
+            keys_schema: "security_keys".into(),
+            subject_schema: "security_subject_keys".into(),
+            app_schema: None,
+            actor_id: actor_id.into(),
+            require_tls: true,
+            ca_file: None,
+            pool_max: 10,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Reads `{prefix}_HOST`, `{prefix}_PORT`, `{prefix}_USER`, `{prefix}_PASSWORD_FILE`
+    /// (preferred) or `{prefix}_PASSWORD`, `{prefix}_ACTOR_ID`, `{prefix}_APP_SCHEMA`,
+    /// `{prefix}_KEYS_SCHEMA`, `{prefix}_SUBJECT_SCHEMA`, `{prefix}_REQUIRE_TLS` (`false` to
+    /// disable), `{prefix}_CA_FILE`, `{prefix}_POOL_MAX`, `{prefix}_TIMEOUT_MS`.
+    pub fn from_env(prefix: &str) -> StoreResult<Self> {
+        let var = |name: &str| {
+            std::env::var(format!("{prefix}_{name}"))
+                .ok()
+                .filter(|v| !v.is_empty())
+        };
+        let need = |name: &'static str| var(name).ok_or(StoreError(format!("{name} is required")));
+        let password = match var("PASSWORD_FILE") {
+            Some(path) => {
+                let raw = Zeroizing::new(
+                    std::fs::read_to_string(path)
+                        .map_err(|_| StoreError("PASSWORD_FILE unreadable".into()))?,
+                );
+                raw.trim_end_matches(['\r', '\n']).to_owned()
+            }
+            None => need("PASSWORD")?,
+        };
+        let mut c = Self::new(need("HOST")?, need("USER")?, password, need("ACTOR_ID")?);
+        if let Some(p) = var("PORT") {
+            c.port = p.parse().map_err(|_| StoreError("PORT".into()))?;
+        }
+        c.app_schema = var("APP_SCHEMA");
+        if let Some(s) = var("KEYS_SCHEMA") {
+            c.keys_schema = s;
+        }
+        if let Some(s) = var("SUBJECT_SCHEMA") {
+            c.subject_schema = s;
+        }
+        c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
+        c.ca_file = var("CA_FILE").map(PathBuf::from);
+        if let Some(n) = var("POOL_MAX") {
+            c.pool_max = n.parse().map_err(|_| StoreError("POOL_MAX".into()))?;
+        }
+        if let Some(ms) = var("TIMEOUT_MS") {
+            c.timeout =
+                Duration::from_millis(ms.parse().map_err(|_| StoreError("TIMEOUT_MS".into()))?);
+        }
+        Ok(c)
+    }
+
+    /// Opens a connection pool with these settings.
+    pub fn pool(&self) -> StoreResult<Pool> {
+        for schema in [
+            Some(&self.keys_schema),
+            Some(&self.subject_schema),
+            self.app_schema.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ident(schema)?;
+        }
+        if !pqc_agility_core::ids::is_canonical_uuid(&self.actor_id) {
+            return Err(StoreError("ACTOR_ID must be a lowercase UUID".into()));
+        }
+        let constraints =
+            PoolConstraints::new(1, self.pool_max.max(1)).ok_or(StoreError("POOL_MAX".into()))?;
+        let ssl = if self.require_tls {
+            let mut ssl = SslOpts::default();
+            if let Some(ca) = &self.ca_file {
+                ssl = ssl.with_root_cert_path(Some(ca.clone()));
+            }
+            Some(ssl)
+        } else {
+            None
+        };
+        let opts = OptsBuilder::new()
+            .ip_or_hostname(Some(self.host.clone()))
+            .tcp_port(self.port)
+            .user(Some(self.user.clone()))
+            .pass(Some(self.password.as_str().to_owned()))
+            .prefer_socket(false)
+            .ssl_opts(ssl)
+            .tcp_connect_timeout(Some(self.timeout))
+            .read_timeout(Some(self.timeout))
+            .write_timeout(Some(self.timeout))
+            .pool_opts(PoolOpts::default().with_constraints(constraints));
+        Pool::new(opts).map_err(db)
+    }
+}
+
+/// Schema names are interpolated into statements, so only `[a-z0-9_]` is accepted.
+fn ident(name: &str) -> StoreResult<&str> {
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Ok(name)
+    } else {
+        Err(StoreError("invalid schema name".into()))
+    }
+}
+
+/// Maps a driver error to a store error carrying only the MySQL error code.
+fn db(e: mysql::Error) -> StoreError {
+    match e {
+        mysql::Error::MySqlError(e) => StoreError(format!("mysql error {}", e.code)),
+        _ => StoreError("mysql unavailable".into()),
+    }
+}
+
+const DUPLICATE_KEY: u16 = 1062;
+
+fn is_duplicate(e: &mysql::Error) -> bool {
+    matches!(e, mysql::Error::MySqlError(e) if e.code == DUPLICATE_KEY)
+}
+
+fn status(s: &str) -> StoreResult<KeyStatus> {
+    Ok(match s {
+        "active" => KeyStatus::Active,
+        "verify_decrypt_only" => KeyStatus::VerifyDecryptOnly,
+        "compromised_revoked" => KeyStatus::CompromisedRevoked,
+        "disabled" => KeyStatus::Disabled,
+        "destroyed" => KeyStatus::Destroyed,
+        _ => return Err(StoreError("unknown key status".into())),
+    })
+}
+
+/// Statements, built once with the validated schema names.
+struct Sql {
+    enc_self: String,
+    enc_cp: String,
+    sig_self: String,
+    sig_cp: String,
+    bi_self: String,
+    current_version: String,
+    usable_versions: String,
+    field_policy: String,
+    cp_by_partner: String,
+    cp_by_id: String,
+    cp_current_enc: String,
+    wire_policy: String,
+    replay_seen: String,
+    replay_record: String,
+    replay_purge: String,
+    seq_last: String,
+    seq_lock: String,
+    seq_insert: String,
+    seq_update: String,
+    dsk_find: String,
+    dsk_for_subject: String,
+    dsk_insert: String,
+    dsk_rewrap: String,
+    dsk_stale: String,
+    dsk_hold: String,
+    dsk_defer: String,
+    dsk_delete: String,
+}
+
+impl Sql {
+    fn new(k: &str, s: &str, a: &str) -> Self {
+        let enc = format!(
+            "SELECT e.key_version, e.is_active_status, ea.algorithm_name, ka.algorithm_name, e.secret_key_ref, \
+             e.public_key_ref, e.public_key_fingerprint, e.subject_kek_ref, {{org}} \
+             FROM {k}.message_encryption_keys e \
+             JOIN {k}.crypto_algorithm_registry ea ON ea.algorithm_id = e.encryption_algorithm_id \
+             LEFT JOIN {k}.crypto_algorithm_registry ka ON ka.algorithm_id = e.kem_algorithm_id {{join}} \
+             WHERE {{owner}} AND e.key_label = ? AND e.key_version = ?"
+        );
+        let sig = format!(
+            "SELECT d.key_version, d.is_active_status, da.algorithm_name, d.signing_key_ref, \
+             d.verification_key_ref, d.public_key_fingerprint, {{org}} \
+             FROM {k}.message_digital_signature_keys d \
+             JOIN {k}.crypto_algorithm_registry da ON da.algorithm_id = d.ds_algorithm_id {{join}} \
+             WHERE {{owner}} AND d.key_label = ? AND d.key_version = ?"
+        );
+        let own = |t: &str, x: &str| {
+            t.replace("{org}", &format!("{x}.org_id"))
+                .replace("{join}", "")
+                .replace(
+                    "{owner}",
+                    &format!("{x}.key_owner = 'self' AND {x}.org_id <=> ?"),
+                )
+        };
+        let partner = |t: &str, x: &str| {
+            t.replace("{org}", "c.partner_org_id")
+                .replace(
+                    "{join}",
+                    &format!(
+                        "JOIN {k}.counterparties c ON c.counterparty_id = {x}.counterparty_id"
+                    ),
+                )
+                .replace(
+                    "{owner}",
+                    &format!("{x}.key_owner = 'counterparty' AND {x}.counterparty_id = ?"),
+                )
+        };
+        let dsk_cols = "subject_key_id, org_id, data_subject_id, key_label, wrapping_key_version, \
+                        wrap_algorithm_name, wrapped_key, legal_hold, legal_hold_reason, status";
+        Self {
+            enc_self: own(&enc, "e"),
+            enc_cp: partner(&enc, "e"),
+            sig_self: own(&sig, "d"),
+            sig_cp: partner(&sig, "d"),
+            bi_self: format!(
+                "SELECT b.is_active_status, ba.algorithm_name, b.bi_key_ref FROM {k}.message_blind_index_keys b \
+                 JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
+                 WHERE b.org_id <=> ? AND b.key_label = ? AND b.key_version = ?"
+            ),
+            current_version: format!(
+                "SELECT MAX(key_version) FROM {k}.message_encryption_keys \
+                 WHERE key_owner = 'self' AND org_id <=> ? AND key_label = ? AND is_active_status = 'active'"
+            ),
+            usable_versions: format!(
+                "SELECT key_version FROM {k}.message_blind_index_keys WHERE org_id <=> ? AND key_label = ? \
+                 AND is_active_status IN ('active', 'verify_decrypt_only') ORDER BY key_version"
+            ),
+            field_policy: format!(
+                "SELECT classification, key_label, key_scope, blind_index_mode, compound_bi_columns_json, \
+                 normalization_rule, status FROM {k}.field_crypto_policies \
+                 WHERE service_name = ? AND table_name = ? AND column_name = ?"
+            ),
+            cp_by_partner: format!(
+                "SELECT counterparty_id, org_id, partner_org_id, status FROM {k}.counterparties \
+                 WHERE org_id <=> ? AND partner_org_id = ?"
+            ),
+            cp_by_id: format!(
+                "SELECT counterparty_id, org_id, partner_org_id, status FROM {k}.counterparties WHERE counterparty_id = ?"
+            ),
+            cp_current_enc: format!(
+                "SELECT MAX(key_version) FROM {k}.message_encryption_keys WHERE key_owner = 'counterparty' \
+                 AND counterparty_id = ? AND key_label = ? AND is_active_status = 'active'"
+            ),
+            wire_policy: format!(
+                "SELECT direction, signer_key_label, recipient_key_label, replay_window_seconds, enabled \
+                 FROM {k}.wire_channel_policies WHERE org_id <=> ? AND counterparty_id <=> ? AND channel = ?"
+            ),
+            replay_seen: format!(
+                "SELECT 1 FROM {a}.wire_replay_guard WHERE sender_org_id = ? AND channel = ? AND message_id = ?"
+            ),
+            replay_record: format!(
+                "INSERT INTO {a}.wire_replay_guard (sender_org_id, channel, message_id, expires_at, recorded_at) \
+                 VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))"
+            ),
+            replay_purge: format!("DELETE FROM {a}.wire_replay_guard WHERE expires_at < ?"),
+            seq_last: format!(
+                "SELECT last_sequence FROM {a}.wire_sequence_state \
+                 WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ?"
+            ),
+            seq_lock: format!(
+                "SELECT last_sequence FROM {a}.wire_sequence_state \
+                 WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ? FOR UPDATE"
+            ),
+            seq_insert: format!(
+                "INSERT INTO {a}.wire_sequence_state (sender_org_id, channel, session_id, stream_id, last_sequence, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))"
+            ),
+            seq_update: format!(
+                "UPDATE {a}.wire_sequence_state SET last_sequence = ?, updated_at = UTC_TIMESTAMP(6) \
+                 WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ?"
+            ),
+            dsk_find: format!(
+                "SELECT {dsk_cols} FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ?"
+            ),
+            dsk_for_subject: format!(
+                "SELECT {dsk_cols} FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ?"
+            ),
+            dsk_insert: format!(
+                "INSERT INTO {s}.data_subject_keys ({dsk_cols}, created_datetime, created_datetime_epoch, \
+                 created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
+            dsk_rewrap: format!(
+                "UPDATE {s}.data_subject_keys SET wrapping_key_version = ?, wrapped_key = ?, \
+                 last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
+                 WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? AND wrapping_key_version = ?"
+            ),
+            dsk_stale: format!(
+                "SELECT {dsk_cols} FROM {s}.data_subject_keys WHERE org_id <=> ? AND key_label = ? \
+                 AND wrapping_key_version <> ? ORDER BY subject_key_id LIMIT ?"
+            ),
+            dsk_hold: format!(
+                "UPDATE {s}.data_subject_keys SET legal_hold = ?, legal_hold_reason = ?, \
+                 last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
+                 WHERE org_id <=> ? AND data_subject_id = ?"
+            ),
+            dsk_defer: format!(
+                "UPDATE {s}.data_subject_keys SET status = 'erasure_deferred', \
+                 last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
+                 WHERE org_id <=> ? AND data_subject_id = ?"
+            ),
+            dsk_delete: format!(
+                "DELETE FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? \
+                 AND (? IS NULL OR key_label = ?)"
+            ),
+        }
+    }
+}
+
+/// The MySQL store: implements the metadata, policy, counterparty, wire, replay, and subject-key
+/// ports over one connection pool.
+pub struct MySqlStore {
+    pool: Pool,
+    material: Arc<dyn SecretKeyStore>,
+    actor_id: String,
+    has_app_schema: bool,
+    sql: Sql,
+}
+
+impl std::fmt::Debug for MySqlStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MySqlStore").finish_non_exhaustive()
+    }
+}
+
+type EncRow = (
+    u32,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type SigRow = (
+    u32,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type CpRow = (String, Option<String>, String, String);
+type DskRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    u32,
+    String,
+    String,
+    bool,
+    Option<String>,
+    String,
+);
+
+impl MySqlStore {
+    /// Connects. `material` loads public keys referenced by the key tables (the same store the
+    /// resolver uses for private keys, or a public-key store).
+    pub fn connect(config: &MySqlConfig, material: Arc<dyn SecretKeyStore>) -> StoreResult<Self> {
+        let pool = config.pool()?;
+        Ok(Self::with_pool(pool, config, material))
+    }
+
+    /// Uses an existing pool.
+    pub fn with_pool(pool: Pool, config: &MySqlConfig, material: Arc<dyn SecretKeyStore>) -> Self {
+        let app = config
+            .app_schema
+            .clone()
+            .unwrap_or_else(|| "app_schema_not_configured".into());
+        Self {
+            pool,
+            material,
+            actor_id: config.actor_id.clone(),
+            has_app_schema: config.app_schema.is_some(),
+            sql: Sql::new(&config.keys_schema, &config.subject_schema, &app),
+        }
+    }
+
+    fn conn(&self) -> StoreResult<mysql::PooledConn> {
+        self.pool.get_conn().map_err(db)
+    }
+
+    fn app(&self) -> StoreResult<()> {
+        if self.has_app_schema {
+            Ok(())
+        } else {
+            Err(StoreError(
+                "the application schema for wire replay state is not configured".into(),
+            ))
+        }
+    }
+
+    /// Loads a referenced public key and checks its registered SHA-256 fingerprint.
+    fn public_key(
+        &self,
+        reference: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        let key = self.material.load(reference)?.to_vec();
+        let actual: String = Sha256::digest(&key)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        match fingerprint {
+            Some(expected) if expected == actual => Ok(Some(key)),
+            _ => Err(StoreError(
+                "public key does not match its registered fingerprint".into(),
+            )),
+        }
+    }
+
+    fn enc_record(&self, r: EncRow, label: &str) -> StoreResult<EncryptionKeyRecord> {
+        let (version, st, cipher, kem, secret, pk_ref, fp, kek, org) = r;
+        Ok(EncryptionKeyRecord {
+            binding: Binding {
+                org_id: org,
+                key_label: label.to_owned(),
+                key_version: version,
+            },
+            status: status(&st)?,
+            cipher,
+            kem_algorithm: kem,
+            secret_key_ref: secret,
+            public_key: self.public_key(pk_ref.as_deref(), fp.as_deref())?,
+            subject_kek_ref: kek,
+        })
+    }
+
+    fn sig_record(&self, r: SigRow, label: &str) -> StoreResult<SignatureKeyRecord> {
+        let (version, st, algorithm, signing, verify_ref, fp, org) = r;
+        Ok(SignatureKeyRecord {
+            binding: Binding {
+                org_id: org,
+                key_label: label.to_owned(),
+                key_version: version,
+            },
+            status: status(&st)?,
+            algorithm,
+            signing_key_ref: signing,
+            public_key: self.public_key(verify_ref.as_deref(), fp.as_deref())?,
+        })
+    }
+
+    /// Deletes replay records that left their window (run periodically).
+    pub fn purge_expired_replay(&self, now_epoch_ms: u64) -> StoreResult<u64> {
+        self.app()?;
+        let mut c = self.conn()?;
+        c.exec_drop(&self.sql.replay_purge, (time::datetime(now_epoch_ms),))
+            .map_err(db)?;
+        Ok(c.affected_rows())
+    }
+
+    fn audit_now(&self) -> (String, i64, &str) {
+        let ms = time::now_ms();
+        (
+            time::datetime(ms),
+            i64::try_from(ms).unwrap_or(i64::MAX),
+            &self.actor_id,
+        )
+    }
+}
+
+fn counterparty(r: CpRow) -> Counterparty {
+    let (counterparty_id, org_id, partner_org_id, st) = r;
+    Counterparty {
+        counterparty_id,
+        org_id,
+        partner_org_id,
+        active: st == "active",
+    }
+}
+
+fn subject_key(r: DskRow) -> StoreResult<WrappedSubjectKey> {
+    let (
+        subject_key_id,
+        org_id,
+        data_subject_id,
+        key_label,
+        wrapping_key_version,
+        wrap_algorithm,
+        wrapped,
+        legal_hold,
+        legal_hold_reason,
+        st,
+    ) = r;
+    Ok(WrappedSubjectKey {
+        subject_key_id,
+        org_id,
+        data_subject_id,
+        key_label,
+        wrapping_key_version,
+        wrap_algorithm,
+        wrapped_key: B64
+            .decode(wrapped.as_bytes())
+            .map_err(|_| StoreError("wrapped_key is not Base64".into()))?,
+        legal_hold,
+        legal_hold_reason,
+        erasure_deferred: st == "erasure_deferred",
+    })
+}
+
+impl KeyMetadataRepository for MySqlStore {
+    fn current_version(&self, org_id: Option<&str>, key_label: &str) -> StoreResult<Option<u32>> {
+        let v: Option<Option<u32>> = self
+            .conn()?
+            .exec_first(&self.sql.current_version, (org_id, key_label))
+            .map_err(db)?;
+        Ok(v.flatten())
+    }
+
+    fn usable_versions(&self, org_id: Option<&str>, key_label: &str) -> StoreResult<Vec<u32>> {
+        self.conn()?
+            .exec(&self.sql.usable_versions, (org_id, key_label))
+            .map_err(db)
+    }
+
+    fn encryption_key(&self, b: &Binding) -> StoreResult<Option<EncryptionKeyRecord>> {
+        let row: Option<EncRow> = self
+            .conn()?
+            .exec_first(
+                &self.sql.enc_self,
+                (b.org_id.as_deref(), &b.key_label, b.key_version),
+            )
+            .map_err(db)?;
+        row.map(|r| self.enc_record(r, &b.key_label)).transpose()
+    }
+
+    fn signature_key(&self, b: &Binding) -> StoreResult<Option<SignatureKeyRecord>> {
+        let row: Option<SigRow> = self
+            .conn()?
+            .exec_first(
+                &self.sql.sig_self,
+                (b.org_id.as_deref(), &b.key_label, b.key_version),
+            )
+            .map_err(db)?;
+        row.map(|r| self.sig_record(r, &b.key_label)).transpose()
+    }
+
+    fn blind_index_key(&self, b: &Binding) -> StoreResult<Option<BlindIndexKeyRecord>> {
+        let row: Option<(String, String, String)> = self
+            .conn()?
+            .exec_first(
+                &self.sql.bi_self,
+                (b.org_id.as_deref(), &b.key_label, b.key_version),
+            )
+            .map_err(db)?;
+        row.map(|(st, algorithm, key_ref)| {
+            Ok(BlindIndexKeyRecord {
+                binding: b.clone(),
+                status: status(&st)?,
+                algorithm,
+                key_ref,
+            })
+        })
+        .transpose()
+    }
+}
+
+impl FieldPolicyRepository for MySqlStore {
+    fn find(
+        &self,
+        service_name: &str,
+        table: &str,
+        column: &str,
+    ) -> StoreResult<Option<FieldPolicy>> {
+        type Row = (
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let row: Option<Row> = self
+            .conn()?
+            .exec_first(&self.sql.field_policy, (service_name, table, column))
+            .map_err(db)?;
+        let Some((classification, key_label, scope, mode, compound, normalization_rule, st)) = row
+        else {
+            return Ok(None);
+        };
+        let Some(key_label) = key_label.filter(|_| classification != "not_sensitive") else {
+            return Ok(None);
+        };
+        let blind_index = match mode.as_str() {
+            "none" => BlindIndexMode::None,
+            "standalone" => BlindIndexMode::Standalone,
+            "compound" => BlindIndexMode::Compound,
+            _ => return Err(StoreError("unknown blind_index_mode".into())),
+        };
+        let compound_columns = match compound {
+            Some(json) => serde_json::from_str::<Vec<String>>(&json)
+                .map_err(|_| StoreError("compound_bi_columns_json".into()))?,
+            None => Vec::new(),
+        };
+        Ok(Some(FieldPolicy {
+            key_label,
+            data_subject_scope: scope == "data_subject",
+            blind_index,
+            normalization_rule,
+            compound_columns,
+            active: st == "active",
+        }))
+    }
+}
+
+impl CounterpartyRepository for MySqlStore {
+    fn find_by_partner_org(
+        &self,
+        org_id: Option<&str>,
+        partner_org_id: &str,
+    ) -> StoreResult<Option<Counterparty>> {
+        let row: Option<CpRow> = self
+            .conn()?
+            .exec_first(&self.sql.cp_by_partner, (org_id, partner_org_id))
+            .map_err(db)?;
+        Ok(row.map(counterparty))
+    }
+
+    fn find(&self, counterparty_id: &str) -> StoreResult<Option<Counterparty>> {
+        let row: Option<CpRow> = self
+            .conn()?
+            .exec_first(&self.sql.cp_by_id, (counterparty_id,))
+            .map_err(db)?;
+        Ok(row.map(counterparty))
+    }
+
+    fn current_encryption_version(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+    ) -> StoreResult<Option<u32>> {
+        let v: Option<Option<u32>> = self
+            .conn()?
+            .exec_first(&self.sql.cp_current_enc, (counterparty_id, key_label))
+            .map_err(db)?;
+        Ok(v.flatten())
+    }
+
+    fn encryption_key(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+        key_version: u32,
+    ) -> StoreResult<Option<EncryptionKeyRecord>> {
+        let row: Option<EncRow> = self
+            .conn()?
+            .exec_first(&self.sql.enc_cp, (counterparty_id, key_label, key_version))
+            .map_err(db)?;
+        row.map(|r| self.enc_record(r, key_label)).transpose()
+    }
+
+    fn signature_key(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+        key_version: u32,
+    ) -> StoreResult<Option<SignatureKeyRecord>> {
+        let row: Option<SigRow> = self
+            .conn()?
+            .exec_first(&self.sql.sig_cp, (counterparty_id, key_label, key_version))
+            .map_err(db)?;
+        row.map(|r| self.sig_record(r, key_label)).transpose()
+    }
+}
+
+impl WireChannelPolicyRepository for MySqlStore {
+    fn find(
+        &self,
+        org_id: Option<&str>,
+        counterparty_id: Option<&str>,
+        channel: Channel,
+    ) -> StoreResult<Option<WireChannelPolicy>> {
+        let row: Option<(String, String, String, u32, bool)> = self
+            .conn()?
+            .exec_first(
+                &self.sql.wire_policy,
+                (org_id, counterparty_id, channel.as_str()),
+            )
+            .map_err(db)?;
+        row.map(
+            |(direction, signer_key_label, recipient_key_label, replay_window_seconds, enabled)| {
+                let direction = match direction.as_str() {
+                    "inbound" => WireDirection::Inbound,
+                    "outbound" => WireDirection::Outbound,
+                    "both" => WireDirection::Both,
+                    _ => return Err(StoreError("unknown direction".into())),
+                };
+                Ok(WireChannelPolicy {
+                    direction,
+                    signer_key_label,
+                    recipient_key_label,
+                    replay_window_seconds,
+                    enabled,
+                })
+            },
+        )
+        .transpose()
+    }
+}
+
+impl ReplayGuardStore for MySqlStore {
+    fn seen(&self, sender_org_id: &str, channel: Channel, message_id: &str) -> StoreResult<bool> {
+        self.app()?;
+        let row: Option<u8> = self
+            .conn()?
+            .exec_first(
+                &self.sql.replay_seen,
+                (sender_org_id, channel.as_str(), message_id),
+            )
+            .map_err(db)?;
+        Ok(row.is_some())
+    }
+
+    fn record(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        message_id: &str,
+        expires_at_ms: u64,
+    ) -> StoreResult<bool> {
+        self.app()?;
+        let params = (
+            sender_org_id,
+            channel.as_str(),
+            message_id,
+            time::datetime(expires_at_ms),
+        );
+        match self.conn()?.exec_drop(&self.sql.replay_record, params) {
+            Ok(()) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(db(e)),
+        }
+    }
+
+    fn last_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+    ) -> StoreResult<Option<u64>> {
+        self.app()?;
+        self.conn()?
+            .exec_first(
+                &self.sql.seq_last,
+                (sender_org_id, channel.as_str(), session_id, stream_id),
+            )
+            .map_err(db)
+    }
+
+    fn advance_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+        sequence: u64,
+    ) -> StoreResult<bool> {
+        self.app()?;
+        let key = (sender_org_id, channel.as_str(), session_id, stream_id);
+        let mut conn = self.conn()?;
+        let mut tx = conn.start_transaction(TxOpts::default()).map_err(db)?;
+        // Pessimistic lock on the session's row; concurrent receivers serialize here.
+        let last: Option<u64> = tx.exec_first(&self.sql.seq_lock, key).map_err(db)?;
+        let advanced = match last {
+            Some(last) if sequence <= last => false,
+            Some(_) => {
+                tx.exec_drop(&self.sql.seq_update, (sequence, key.0, key.1, key.2, key.3))
+                    .map_err(db)?;
+                true
+            }
+            None => {
+                match tx.exec_drop(&self.sql.seq_insert, (key.0, key.1, key.2, key.3, sequence)) {
+                    Ok(()) => true,
+                    // A concurrent receiver created the row first.
+                    Err(e) if is_duplicate(&e) => false,
+                    Err(e) => return Err(db(e)),
+                }
+            }
+        };
+        if advanced {
+            tx.commit().map_err(db)?;
+        } else {
+            tx.rollback().map_err(db)?;
+        }
+        Ok(advanced)
+    }
+}
+
+impl DataSubjectKeyRepository for MySqlStore {
+    fn find(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<Option<WrappedSubjectKey>> {
+        let row: Option<DskRow> = self
+            .conn()?
+            .exec_first(&self.sql.dsk_find, (org_id, data_subject_id, key_label))
+            .map_err(db)?;
+        row.map(subject_key).transpose()
+    }
+
+    fn find_for_subject(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> StoreResult<Vec<WrappedSubjectKey>> {
+        let rows: Vec<DskRow> = self
+            .conn()?
+            .exec(&self.sql.dsk_for_subject, (org_id, data_subject_id))
+            .map_err(db)?;
+        rows.into_iter().map(subject_key).collect()
+    }
+
+    fn insert(&self, k: &WrappedSubjectKey) -> StoreResult<bool> {
+        let (now, epoch, actor) = self.audit_now();
+        let params: Vec<mysql::Value> = vec![
+            k.subject_key_id.as_str().into(),
+            k.org_id.as_deref().into(),
+            k.data_subject_id.as_str().into(),
+            k.key_label.as_str().into(),
+            k.wrapping_key_version.into(),
+            k.wrap_algorithm.as_str().into(),
+            B64.encode(&k.wrapped_key).into(),
+            k.legal_hold.into(),
+            k.legal_hold_reason.as_deref().into(),
+            if k.erasure_deferred {
+                "erasure_deferred"
+            } else {
+                "active"
+            }
+            .into(),
+            now.into(),
+            epoch.into(),
+            actor.into(),
+        ];
+        match self.conn()?.exec_drop(&self.sql.dsk_insert, params) {
+            Ok(()) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(db(e)),
+        }
+    }
+
+    fn rewrap(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+        expected_version: u32,
+        new_version: u32,
+        wrapped_key: &[u8],
+    ) -> StoreResult<bool> {
+        let (now, epoch, actor) = self.audit_now();
+        let params: Vec<mysql::Value> = vec![
+            new_version.into(),
+            B64.encode(wrapped_key).into(),
+            now.into(),
+            epoch.into(),
+            actor.into(),
+            org_id.into(),
+            data_subject_id.into(),
+            key_label.into(),
+            expected_version.into(),
+        ];
+        let mut c = self.conn()?;
+        c.exec_drop(&self.sql.dsk_rewrap, params).map_err(db)?;
+        Ok(c.affected_rows() == 1)
+    }
+
+    fn find_stale(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        current_version: u32,
+        limit: u32,
+    ) -> StoreResult<Vec<WrappedSubjectKey>> {
+        let rows: Vec<DskRow> = self
+            .conn()?
+            .exec(
+                &self.sql.dsk_stale,
+                (org_id, key_label, current_version, limit),
+            )
+            .map_err(db)?;
+        rows.into_iter().map(subject_key).collect()
+    }
+
+    fn set_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<u64> {
+        let (now, epoch, actor) = self.audit_now();
+        let mut c = self.conn()?;
+        c.exec_drop(
+            &self.sql.dsk_hold,
+            (
+                reason.is_some(),
+                reason,
+                now,
+                epoch,
+                actor,
+                org_id,
+                data_subject_id,
+            ),
+        )
+        .map_err(db)?;
+        Ok(c.affected_rows())
+    }
+
+    fn mark_erasure_deferred(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> StoreResult<u64> {
+        let (now, epoch, actor) = self.audit_now();
+        let mut c = self.conn()?;
+        c.exec_drop(
+            &self.sql.dsk_defer,
+            (now, epoch, actor, org_id, data_subject_id),
+        )
+        .map_err(db)?;
+        Ok(c.affected_rows())
+    }
+
+    fn delete(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: Option<&str>,
+    ) -> StoreResult<u64> {
+        let mut c = self.conn()?;
+        c.exec_drop(
+            &self.sql.dsk_delete,
+            (org_id, data_subject_id, key_label, key_label),
+        )
+        .map_err(db)?;
+        Ok(c.affected_rows())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+    /// S13: no text-protocol statements anywhere in this crate's library code.
+    #[test]
+    fn only_prepared_statements() {
+        for (name, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("dev.rs", include_str!("dev.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for forbidden in [
+                ".query(",
+                ".query_drop(",
+                ".query_first(",
+                ".query_map(",
+                ".query_iter(",
+                ".query_fold(",
+            ] {
+                assert!(!code.contains(forbidden), "{name} uses {forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn schema_names_are_validated() {
+        assert!(super::ident("security_keys").is_ok());
+        for bad in ["", "Security", "keys;drop", "a.b", "a`b", "a b"] {
+            assert!(super::ident(bad).is_err(), "{bad}");
+        }
+    }
+}

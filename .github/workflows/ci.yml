@@ -110,3 +110,26 @@ jobs:
       - run: cargo test --locked -p pqc-agility-keywrap-transit -- --nocapture
         env:
           PQCA_TEST_TRANSIT_ADDRS: http://127.0.0.1:18200,http://127.0.0.1:18201
+
+  mysql:
+    name: MySQL store adapter (MySQL 8.4, least-privilege roles)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start MySQL 8.4 and load the spec schema and test users
+        run: |
+          PW=$(openssl rand -hex 16)
+          echo "::add-mask::$PW"
+          docker run -d --name pqca-mysql -e MYSQL_ROOT_PASSWORD="$PW" -p 13306:3306 mysql:8.4
+          # Wait for the final server on TCP (the initialization server listens on the socket only).
+          for i in $(seq 1 90); do docker exec pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
+          for f in spec/schema/mysql/0*.sql ci/mysql-test-users.sql; do
+            docker exec -i pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" < "$f"
+          done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-store-mysql -- --nocapture
+        env:
+          PQCA_TEST_MYSQL_HOST: 127.0.0.1
+          PQCA_TEST_MYSQL_PORT: "13306"

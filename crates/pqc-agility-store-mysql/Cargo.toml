@@ -1,0 +1,24 @@
+[package]
+name = "pqc-agility-store-mysql"
+description = "MySQL 8.4 adapter for the PQC Agility storage ports (blocking, prepared statements only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+pqc-agility-core = { path = "../pqc-agility-core" }
+base64 = "0.22"
+serde_json = "1"
+sha2 = "0.10"
+zeroize = "1"
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls-ring"] }
+
+[dev-dependencies]
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+
+[lints]
+workspace = true

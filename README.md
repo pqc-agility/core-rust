@@ -28,6 +28,7 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 
 | Crate | Port | Notes |
 | :--- | :--- | :--- |
+| `pqc-agility-store-mysql` | Metadata, field and wire policies, counterparties, replay state, subject keys (MySQL 8.4) | Blocking (`mysql` 28, rustls), prepared statements only (a test rejects text-protocol calls), schema names validated, errors carry MySQL codes only; public keys loaded by reference and checked against their SHA-256 fingerprints; duplicate replay records and concurrent sequence advances are detected (`SELECT … FOR UPDATE`). TLS required by default. `dev` module: development secret store and provisioner. Tested in CI against MySQL 8.4 with one role per user (`pqca_runtime`, `pqca_provisioning`, `pqca_erasure_operator`; `ci/mysql-test-users.sql`). |
 | `pqc-agility-keywrap-transit` | `IKeyWrapper` (Mode C KEKs) | HashiCorp Vault / OpenBao Transit; the KEK never leaves Transit. Blocking I/O (`ureq`, rustls); HTTPS only, no redirects, bounded timeouts and retries, response size limit; token from a file (Vault Agent / OpenBao Agent sink) or static; settings from `PQCA_TRANSIT_*`. Tested against OpenBao 2.7.3 and Vault 2.2.2 in CI (`tests/transit.rs`: Mode C round trip, version binding, tampering, rotation and re-wrap, erasure, least-privilege token, unreachable server). |
 
 ## Backends

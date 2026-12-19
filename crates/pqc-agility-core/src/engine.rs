@@ -256,14 +256,15 @@ pub trait WireChannelPolicyRepository: Send + Sync {
 pub trait ReplayGuardStore: Send + Sync {
     /// Whether a `message_id` from a sender on a channel was already accepted.
     fn seen(&self, sender_org_id: &str, channel: Channel, message_id: &str) -> StoreResult<bool>;
-    /// Records an accepted `message_id` until it leaves the replay window.
+    /// Records an accepted `message_id` until it leaves the replay window; `false` if it was
+    /// already recorded (a concurrent receiver accepted it first).
     fn record(
         &self,
         sender_org_id: &str,
         channel: Channel,
         message_id: &str,
         expires_at_ms: u64,
-    ) -> StoreResult<()>;
+    ) -> StoreResult<bool>;
     /// The last accepted sequence of a session and stream (stream 0 on WebSockets).
     fn last_sequence(
         &self,
@@ -915,7 +916,8 @@ impl Engine {
             .open_wire(&ResolvedWireKeys { signer, recipient }, &env, &ctx)?;
         // Step 7: record only after success.
         if let Some(id) = &h.message_id {
-            ports
+            // A concurrent receiver that accepted the same message first wins.
+            if !ports
                 .replay
                 .record(
                     &h.sender_org_id,
@@ -923,7 +925,10 @@ impl Engine {
                     id,
                     now.saturating_add(window_ms),
                 )
-                .map_err(store)?;
+                .map_err(store)?
+            {
+                return fail(Reason::ReplayDetected);
+            }
         }
         if let (Some(session), Some(seq)) = (&h.session_id, h.sequence)
             && !ports

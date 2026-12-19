@@ -198,9 +198,9 @@ impl MemoryStore {
         );
 
         let (enc_material, public_key) = match &spec.kem {
-            None => (generate(chain, &spec.cipher)?.0, None),
+            None => (generate_key_material(chain, &spec.cipher)?.0, None),
             Some(kem) => {
-                let (material, public) = generate(chain, kem)?;
+                let (material, public) = generate_key_material(chain, kem)?;
                 (material, Some(public))
             }
         };
@@ -210,16 +210,19 @@ impl MemoryStore {
                 return Err(CryptoError::new(Reason::PolicyNotSupported));
             }
             let kek_ref = format!("{base}/kek");
-            self.put_secret(&kek_ref, &generate(chain, crate::subject::AES_256_KW)?.0);
+            self.put_secret(
+                &kek_ref,
+                &generate_key_material(chain, crate::subject::AES_256_KW)?.0,
+            );
             Some(kek_ref)
         } else {
             None
         };
-        let (ds_material, ds_public) = generate(chain, &spec.ds_algorithm)?;
+        let (ds_material, ds_public) = generate_key_material(chain, &spec.ds_algorithm)?;
         self.put_secret(&ds_ref, &ds_material);
         let bi = match &spec.blind_index {
             Some(alg) => {
-                self.put_secret(&bi_ref, &generate(chain, alg)?.0);
+                self.put_secret(&bi_ref, &generate_key_material(chain, alg)?.0);
                 Some(BlindIndexKeyRecord {
                     binding: binding.clone(),
                     status: KeyStatus::Active,
@@ -257,7 +260,12 @@ impl MemoryStore {
 }
 
 /// Generates a key with the provider(s) the chain selects; returns (stored form, public key).
-fn generate(chain: &ProviderChain, algorithm: &str) -> CoreResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+/// Generates key material in the stored format of Section 9.2 and the public key (empty for
+/// symmetric keys) through the provider chain. Development and test provisioning only.
+pub fn generate_key_material(
+    chain: &ProviderChain,
+    algorithm: &str,
+) -> CoreResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
     let at = |i: usize| {
         chain
             .provider(i)
@@ -452,8 +460,8 @@ impl ReplayGuardStore for MemoryStore {
         channel: Channel,
         message_id: &str,
         expires_at_ms: u64,
-    ) -> StoreResult<()> {
-        self.inner().replay_ids.insert(
+    ) -> StoreResult<bool> {
+        let previous = self.inner().replay_ids.insert(
             (
                 sender_org_id.to_owned(),
                 channel.as_str(),
@@ -461,7 +469,7 @@ impl ReplayGuardStore for MemoryStore {
             ),
             expires_at_ms,
         );
-        Ok(())
+        Ok(previous.is_none())
     }
 
     fn last_sequence(
