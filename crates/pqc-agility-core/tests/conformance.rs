@@ -542,3 +542,33 @@ fn identifiers_suite() {
         );
     }
 }
+
+#[test]
+fn wire_envelope_suite() {
+    use pqc_agility_core::wire::WireEnvelope;
+    let suite = load("wire-envelope-v1.json");
+    let canonical_doc = load("canonical-v1.json");
+    let cases = suite["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 10);
+    for c in cases {
+        let json = c["envelope"].to_string();
+        let parsed = WireEnvelope::parse(&json);
+        if c["valid"].as_bool().unwrap() {
+            let env = parsed.unwrap_or_else(|e| panic!("{}: {e:?}", c["description"]));
+            // The signed input is rebuilt from the decoded fields, independent of the JSON text.
+            let id = c["signed_input_vector"].as_str().unwrap();
+            assert_eq!(
+                hex::encode(env.signed_input().unwrap()),
+                expected_canonical(&canonical_doc, id)
+            );
+            // Serialization round-trips.
+            assert_eq!(WireEnvelope::parse(&env.to_json()).unwrap(), env);
+        } else {
+            assert!(
+                parsed.is_err(),
+                "accepted invalid envelope: {}",
+                c["description"]
+            );
+        }
+    }
+}

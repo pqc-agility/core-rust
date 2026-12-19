@@ -17,7 +17,12 @@
 //!
 //! Key modes: Mode A (per-purpose key) and Mode C (per-data-subject key, unwrapped by the resolver)
 //! use [`EncryptionMode::Symmetric`]; Mode B uses [`EncryptionMode::Kem`], with the data key
-//! derived per value through `KEM_DEK:v1`. Wire envelopes and files are added in a later release.
+//! derived per value through `KEM_DEK:v1`.
+//!
+//! Wire envelopes (`WIRE:v1`, Section 9.5) follow the receiver verification order of the
+//! specification. Replay state lives outside the core: the caller passes the last accepted sequence
+//! and whether the `message_id` was already seen, and records them only after a successful open.
+//! Files are added in a later release.
 
 use std::fmt;
 use std::sync::Arc;
@@ -30,6 +35,7 @@ use crate::hybrid;
 use crate::kem_dek::{KemDekContext, derive_dek_handle};
 use crate::provider::{CryptoProvider, KeyHandle, ProviderError};
 use crate::signed_inputs::{BlindIndex, DbField, KeyBinding, LogField, Payload};
+use crate::wire::{self, Channel, WireEnvelope, WireHeader};
 
 // ----------------------------------------------------------------------------- errors
 
@@ -56,6 +62,16 @@ pub enum Reason {
     InvalidInput,
     /// The provider reported a failure.
     ProviderFailure,
+    /// A wire envelope is malformed or does not fit the key's mode.
+    EnvelopeMalformed,
+    /// A wire envelope is for another receiver or channel.
+    ContextMismatch,
+    /// A wire envelope's timestamp is outside the replay window.
+    StaleTimestamp,
+    /// A wire envelope's sequence is not greater than the last accepted one.
+    SequenceNotIncreasing,
+    /// A wire envelope's `message_id` was already accepted.
+    ReplayDetected,
 }
 
 /// The uniform error of every core operation. Its `Display` form is always the public code.
@@ -268,6 +284,56 @@ pub struct ProtectedValue {
     pub row_version: Option<u32>,
 }
 
+/// Keys for a wire envelope: the sender's signature or MAC key and the key protecting the payload.
+#[derive(Debug)]
+pub struct ResolvedWireKeys {
+    /// Bound to (`sender_org_id`, `signer_key_label`, `signer_key_version`). For sealing: the
+    /// sender's signing key or shared MAC key. For opening: the counterparty's registered
+    /// verification key or the shared MAC key.
+    pub signer: AuthenticationKey,
+    /// Bound to (`receiver_org_id`, `recipient_key_label`, `recipient_key_version`). Mode B: the
+    /// recipient's KEM key (public to seal, private to open); Mode A: a shared symmetric key.
+    pub recipient: EncryptionKey,
+}
+
+/// What the receiver knows, passed in by the caller (receiver steps 2 and 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireOpenContext {
+    /// The receiving organization.
+    pub receiver_org_id: String,
+    /// The channel the envelope arrived on.
+    pub channel: Channel,
+    /// The receiver's clock, milliseconds since the Unix epoch.
+    pub now_epoch_ms: u64,
+    /// Replay window (`replay_window_seconds` in milliseconds); timestamps further away are rejected.
+    pub window_ms: u64,
+    /// The last accepted sequence for this session (and stream), if any (`ws`, `wt`).
+    pub last_sequence: Option<u64>,
+    /// Whether the envelope's `message_id` is already in the replay store (`b2b`, `webhook`).
+    pub message_id_seen: bool,
+}
+
+/// An opened envelope. The caller records `message_id` and `sequence` in its replay store only now.
+#[derive(Debug)]
+pub struct WireOpened {
+    /// The sending organization.
+    pub sender_org_id: String,
+    /// Idempotency key or webhook identifier.
+    pub message_id: Option<String>,
+    /// Sequence number.
+    pub sequence: Option<u64>,
+    /// The payload.
+    pub payload: Zeroizing<Vec<u8>>,
+}
+
+fn binding_of(org_id: &str, key_label: &str, key_version: u32) -> Binding {
+    Binding {
+        org_id: Some(org_id.to_owned()),
+        key_label: key_label.to_owned(),
+        key_version,
+    }
+}
+
 fn iv_len(cipher: &str) -> CoreResult<usize> {
     match cipher {
         "AES-256-CTR" => Ok(16),
@@ -420,6 +486,115 @@ impl CryptoCore {
         let input = log_input(&value.binding, ctx, &parts)?;
         self.verify(&keys.authentication, &input, &value.signature)?;
         self.decrypt(&keys.encryption, &parts)
+    }
+
+    /// Seals a wire envelope: encrypt to the recipient key, then sign or MAC `WIRE:v1`.
+    pub fn seal_wire(
+        &self,
+        keys: &ResolvedWireKeys,
+        header: &WireHeader,
+        payload: &[u8],
+    ) -> CoreResult<WireEnvelope> {
+        wire::validate_header(header).map_err(|_| CryptoError::new(Reason::EnvelopeMalformed))?;
+        let signer = binding_of(
+            &header.sender_org_id,
+            &header.signer_key_label,
+            header.signer_key_version,
+        );
+        let recipient = binding_of(
+            &header.receiver_org_id,
+            &header.recipient_key_label,
+            header.recipient_key_version,
+        );
+        if keys.signer.binding != signer || keys.recipient.binding != recipient {
+            return fail(Reason::BindingMismatch);
+        }
+        if !keys.signer.status.can_write() || !keys.recipient.status.can_write() {
+            return fail(Reason::KeyStatusNotUsable);
+        }
+        let parts = self.encrypt(&keys.recipient, payload)?;
+        let input = wire::signed_input(
+            header,
+            parts.kem_ciphertext.as_deref(),
+            &parts.iv,
+            &parts.ciphertext,
+        )?;
+        let signature = self.authenticate(&keys.signer, &input)?;
+        Ok(WireEnvelope {
+            header: header.clone(),
+            kem_ciphertext: parts.kem_ciphertext,
+            iv: parts.iv,
+            ciphertext: parts.ciphertext,
+            signature,
+        })
+    }
+
+    /// Opens a parsed wire envelope in the receiver verification order of Section 9.5: receiver
+    /// and channel, key bindings and status, freshness (timestamp window, sequence, `message_id`),
+    /// signature, and only then decapsulation and decryption.
+    pub fn open_wire(
+        &self,
+        keys: &ResolvedWireKeys,
+        env: &WireEnvelope,
+        ctx: &WireOpenContext,
+    ) -> CoreResult<WireOpened> {
+        let h = &env.header;
+        // Step 2: the envelope is for this receiver and channel.
+        if h.receiver_org_id != ctx.receiver_org_id || h.channel != ctx.channel {
+            return fail(Reason::ContextMismatch);
+        }
+        // Step 3: keys resolved for exactly the sender's and recipient's bindings, in a readable state.
+        let signer = binding_of(&h.sender_org_id, &h.signer_key_label, h.signer_key_version);
+        let recipient = binding_of(
+            &h.receiver_org_id,
+            &h.recipient_key_label,
+            h.recipient_key_version,
+        );
+        if keys.signer.binding != signer || keys.recipient.binding != recipient {
+            return fail(Reason::BindingMismatch);
+        }
+        if !keys.signer.status.can_read() || !keys.recipient.status.can_read() {
+            return fail(Reason::KeyStatusNotUsable);
+        }
+        // Step 4: freshness.
+        if ctx.now_epoch_ms.abs_diff(h.timestamp_epoch_ms) > ctx.window_ms {
+            return fail(Reason::StaleTimestamp);
+        }
+        if matches!(h.channel, Channel::Ws | Channel::Wt)
+            && let (Some(seq), Some(last)) = (h.sequence, ctx.last_sequence)
+            && seq <= last
+        {
+            return fail(Reason::SequenceNotIncreasing);
+        }
+        if ctx.message_id_seen {
+            return fail(Reason::ReplayDetected);
+        }
+        // The payload must fit the recipient key's mode before anything is computed on it.
+        let expected_kem = match &keys.recipient.mode {
+            EncryptionMode::Symmetric(_) => None,
+            EncryptionMode::Kem { algorithm, .. } => Some(kem_ciphertext_len(algorithm)?),
+        };
+        if env.kem_ciphertext.as_ref().map(Vec::len) != expected_kem
+            || env.iv.len() != iv_len(&keys.recipient.cipher)?
+        {
+            return fail(Reason::EnvelopeMalformed);
+        }
+        // Step 5: verify.
+        let input = env.signed_input()?;
+        self.verify(&keys.signer, &input, &env.signature)?;
+        // Step 6: decapsulate or resolve the shared key, then decrypt.
+        let parts = Parts {
+            kem_ciphertext: env.kem_ciphertext.clone(),
+            iv: env.iv.clone(),
+            ciphertext: env.ciphertext.clone(),
+        };
+        let payload = self.decrypt(&keys.recipient, &parts)?;
+        Ok(WireOpened {
+            sender_org_id: h.sender_org_id.clone(),
+            message_id: h.message_id.clone(),
+            sequence: h.sequence,
+            payload,
+        })
     }
 
     // ------------------------------------------------------------------------- checks

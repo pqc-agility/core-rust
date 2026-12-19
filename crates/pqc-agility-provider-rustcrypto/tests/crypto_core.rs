@@ -560,3 +560,313 @@ fn errors_are_uniform() {
         "CRYPTO_OPERATION_FAILED"
     );
 }
+
+// ----------------------------------------------------------------------------- wire envelopes
+
+mod wire_tests {
+    use super::*;
+    use pqc_agility_core::crypto_core::{ResolvedWireKeys, WireOpenContext};
+    use pqc_agility_core::wire::{self, Channel, WireEnvelope, WireHeader};
+
+    const SENDER: &str = "0190f1a2-7b3c-7d4e-8f50-123456789abc";
+    const RECEIVER: &str = "0190f1a2-7e00-7c44-9d55-0123456789ab";
+    const NOW: u64 = 1_765_000_000_000;
+
+    fn binding(org: &str, label: &str, version: u32) -> Binding {
+        Binding {
+            org_id: Some(org.into()),
+            key_label: label.into(),
+            key_version: version,
+        }
+    }
+
+    /// (sealing keys, opening keys). The receiver holds only the sender's public key when the
+    /// sender signs; a MAC key is shared.
+    fn wire_keys(
+        f: &Fixture,
+        signer_alg: &str,
+        kem: Option<&str>,
+    ) -> (ResolvedWireKeys, ResolvedWireKeys) {
+        let (w, mut r) = f.keys(1, signer_alg, kem);
+        let (signer, recipient) = (
+            binding(SENDER, "acme-sig", 2),
+            binding(RECEIVER, "acme-enc", 5),
+        );
+        if !signer_alg.starts_with("HMAC-") {
+            r.authentication.secret = None;
+        }
+        let rebind = |mut k: ResolvedFieldKeys| {
+            k.authentication.binding = signer.clone();
+            k.encryption.binding = recipient.clone();
+            ResolvedWireKeys {
+                signer: k.authentication,
+                recipient: k.encryption,
+            }
+        };
+        (rebind(w), rebind(r))
+    }
+
+    fn header(channel: Channel) -> WireHeader {
+        let (message_id, endpoint, session_id, stream_id, sequence) = match channel {
+            Channel::B2b | Channel::Webhook => (
+                Some("0190f1a2-7f00-7d66-ae77-0123456789ab".to_owned()),
+                Some("POST /v1/payments?mode=sync".to_owned()),
+                None,
+                None,
+                None,
+            ),
+            Channel::Ws => (None, None, Some("sess-42".to_owned()), None, Some(7)),
+            Channel::Wt => (None, None, Some("sess-42".to_owned()), Some(3), Some(7)),
+        };
+        WireHeader {
+            channel,
+            sender_org_id: SENDER.into(),
+            receiver_org_id: RECEIVER.into(),
+            signer_key_label: "acme-sig".into(),
+            signer_key_version: 2,
+            recipient_key_label: "acme-enc".into(),
+            recipient_key_version: 5,
+            message_id,
+            endpoint,
+            session_id,
+            stream_id,
+            sequence,
+            timestamp_epoch_ms: NOW,
+        }
+    }
+
+    fn ctx(channel: Channel) -> WireOpenContext {
+        WireOpenContext {
+            receiver_org_id: RECEIVER.into(),
+            channel,
+            now_epoch_ms: NOW + 1_000,
+            window_ms: 300_000,
+            last_sequence: Some(6),
+            message_id_seen: false,
+        }
+    }
+
+    #[test]
+    fn round_trips_on_every_channel() {
+        let f = Fixture::new();
+        for (channel, signer, kem) in [
+            (Channel::Webhook, "HMAC-SHA512", None),
+            (Channel::B2b, "ML-DSA-65", Some("ML-KEM-768")),
+            (Channel::Ws, "HMAC-SHA512", None),
+            (
+                Channel::Wt,
+                composite::MLDSA87_ED448_SHAKE256,
+                Some(hybrid::X25519_MLKEM768),
+            ),
+        ] {
+            let (seal, open) = wire_keys(&f, signer, kem);
+            let env = f
+                .core
+                .seal_wire(&seal, &header(channel), b"{\"amount\":\"10.00\"}")
+                .unwrap();
+            // Over the transport: JSON, framed with a length prefix on WebTransport streams.
+            let json = env.to_json();
+            let received = if channel == Channel::Wt {
+                let mut stream = wire::frame(&json).unwrap();
+                stream.extend_from_slice(&wire::frame("{}").unwrap());
+                let (first, rest) = wire::unframe(&stream).unwrap();
+                assert_eq!(wire::unframe(rest).unwrap().0, "{}");
+                first.to_owned()
+            } else {
+                json
+            };
+            let parsed = WireEnvelope::parse(&received).unwrap();
+            let opened = f.core.open_wire(&open, &parsed, &ctx(channel)).unwrap();
+            assert_eq!(*opened.payload, b"{\"amount\":\"10.00\"}", "{channel:?}");
+            assert_eq!(opened.sender_org_id, SENDER);
+            assert_eq!(opened.message_id, header(channel).message_id);
+            assert_eq!(opened.sequence, header(channel).sequence);
+        }
+    }
+
+    #[test]
+    fn receiver_checks_fail_before_any_decryption() {
+        let f = Fixture::new();
+        let (seal, open) = wire_keys(&f, "ML-DSA-65", Some("ML-KEM-768"));
+        let sealed = f
+            .core
+            .seal_wire(&seal, &header(Channel::B2b), b"payload")
+            .unwrap();
+        let env = WireEnvelope::parse(&sealed.to_json()).unwrap();
+        let ws_env = f
+            .core
+            .seal_wire(&seal, &header(Channel::Ws), b"frame")
+            .unwrap();
+        let before = f.counts();
+        let check = |what: &str, env: &WireEnvelope, c: &WireOpenContext, expected: Reason| {
+            assert_eq!(reason(f.core.open_wire(&open, env, c)), expected, "{what}");
+        };
+        let c = ctx(Channel::B2b);
+        check(
+            "other receiver",
+            &env,
+            &WireOpenContext {
+                receiver_org_id: SENDER.into(),
+                ..c.clone()
+            },
+            Reason::ContextMismatch,
+        );
+        check(
+            "other channel",
+            &env,
+            &WireOpenContext {
+                channel: Channel::Webhook,
+                ..c.clone()
+            },
+            Reason::ContextMismatch,
+        );
+        check(
+            "too old",
+            &env,
+            &WireOpenContext {
+                now_epoch_ms: NOW + 300_001,
+                ..c.clone()
+            },
+            Reason::StaleTimestamp,
+        );
+        check(
+            "from the future",
+            &env,
+            &WireOpenContext {
+                now_epoch_ms: NOW - 300_001,
+                ..c.clone()
+            },
+            Reason::StaleTimestamp,
+        );
+        check(
+            "replayed message_id",
+            &env,
+            &WireOpenContext {
+                message_id_seen: true,
+                ..c.clone()
+            },
+            Reason::ReplayDetected,
+        );
+        check(
+            "sequence not increasing",
+            &ws_env,
+            &WireOpenContext {
+                last_sequence: Some(7),
+                ..ctx(Channel::Ws)
+            },
+            Reason::SequenceNotIncreasing,
+        );
+        let mut t = env.clone();
+        t.header.endpoint = Some("POST /v1/refunds".into());
+        check("endpoint changed", &t, &c, Reason::SignatureInvalid);
+        let mut t = env.clone();
+        t.header.timestamp_epoch_ms += 1;
+        check("timestamp changed", &t, &c, Reason::SignatureInvalid);
+        let mut t = env.clone();
+        t.kem_ciphertext.as_mut().unwrap()[0] ^= 1;
+        check("KEM ciphertext changed", &t, &c, Reason::SignatureInvalid);
+        let mut t = env.clone();
+        t.ciphertext[0] ^= 1;
+        check("ciphertext changed", &t, &c, Reason::SignatureInvalid);
+        let mut t = env.clone();
+        t.header.sender_org_id = RECEIVER.into();
+        check("other sender", &t, &c, Reason::BindingMismatch);
+        let mut t = env.clone();
+        t.header.recipient_key_version = 6;
+        check(
+            "other recipient key version",
+            &t,
+            &c,
+            Reason::BindingMismatch,
+        );
+        let mut t = env.clone();
+        t.kem_ciphertext = None;
+        check("KEM ciphertext removed", &t, &c, Reason::EnvelopeMalformed);
+        assert_eq!(
+            f.counts(),
+            before,
+            "decrypted or decapsulated after a failed check"
+        );
+        // The same envelope still opens with the right context.
+        assert!(f.core.open_wire(&open, &env, &c).is_ok());
+        // The ws envelope opens with a lower last sequence.
+        assert!(f.core.open_wire(&open, &ws_env, &ctx(Channel::Ws)).is_ok());
+    }
+
+    #[test]
+    fn sealing_rejects_invalid_headers_and_mismatched_keys() {
+        let f = Fixture::new();
+        let (seal, _) = wire_keys(&f, "HMAC-SHA512", None);
+        let mut h = header(Channel::Webhook);
+        h.endpoint = None;
+        assert_eq!(
+            reason(f.core.seal_wire(&seal, &h, b"x")),
+            Reason::EnvelopeMalformed
+        );
+        let mut h = header(Channel::Webhook);
+        h.sender_org_id = h.sender_org_id.to_uppercase();
+        assert_eq!(
+            reason(f.core.seal_wire(&seal, &h, b"x")),
+            Reason::EnvelopeMalformed
+        );
+        let mut h = header(Channel::Webhook);
+        h.signer_key_version = 3;
+        assert_eq!(
+            reason(f.core.seal_wire(&seal, &h, b"x")),
+            Reason::BindingMismatch
+        );
+    }
+
+    #[test]
+    fn appendix_b5_envelope_verifies() {
+        let f = Fixture::new();
+        let dir = std::env::var_os("PQCA_SPEC_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec")
+            });
+        let read = |p: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join(p)).unwrap()).unwrap()
+        };
+        let suite = read("conformance/vectors/wire-envelope-v1.json");
+        let keys = read("conformance/vectors/canonical-v1.json")["keys"].clone();
+        let env = WireEnvelope::parse(&suite["cases"][0]["envelope"].to_string()).unwrap();
+        let ds_key = f
+            .aws
+            .import_key(
+                "HMAC-SHA512",
+                &hex::decode(keys["ds_key"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+        // The B.1 ciphertext is opaque test bytes; any AES key exercises decryption after verification.
+        let enc_key = f.aws.import_key("AES-256-CTR", &[7u8; 32]).unwrap();
+        let open = ResolvedWireKeys {
+            signer: AuthenticationKey {
+                binding: binding(SENDER, "acme-webhook-sig", 2),
+                status: KeyStatus::Active,
+                algorithm: "HMAC-SHA512".into(),
+                secret: Some(ds_key),
+                public_key: None,
+            },
+            recipient: EncryptionKey {
+                binding: binding(RECEIVER, "acme-webhook-enc", 5),
+                status: KeyStatus::Active,
+                cipher: "AES-256-CTR".into(),
+                mode: EncryptionMode::Symmetric(enc_key),
+            },
+        };
+        let c = WireOpenContext {
+            now_epoch_ms: NOW,
+            last_sequence: None,
+            ..ctx(Channel::Webhook)
+        };
+        let opened = f.core.open_wire(&open, &env, &c).unwrap();
+        assert_eq!(opened.payload.len(), env.ciphertext.len());
+        let mut bad = env.clone();
+        bad.signature[0] ^= 1;
+        assert_eq!(
+            reason(f.core.open_wire(&open, &bad, &c)),
+            Reason::MacInvalid
+        );
+    }
+}

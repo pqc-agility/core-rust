@@ -15,7 +15,9 @@
 //! * [`hybrid`]: the `X25519MLKEM768` hybrid KEM composed from provider components.
 //! * [`composite`]: RFC 10073 composite signatures (all three registry combinations).
 //! * [`crypto_core`]: the sans-I/O cryptographic core—database fields, blind indexes, and log fields
-//!   with encrypt-then-sign/MAC and verify-before-decrypt (interface contracts, Execution Model).
+//!   with encrypt-then-sign/MAC and verify-before-decrypt, and `WIRE:v1` envelopes (interface
+//!   contracts, Execution Model).
+//! * [`wire`]: the `WIRE:v1` JSON envelope: strict parsing, serialization, and stream framing.
 //!
 //! Backends live in separate crates (first: `pqc-agility-provider-aws-lc`). Runtime operations,
 //! the policy evaluator, and language bindings are added in later releases. Nothing in this crate
@@ -33,5 +35,6 @@ pub mod ids;
 pub mod kem_dek;
 pub mod provider;
 pub mod signed_inputs;
+pub mod wire;
 
 pub use error::Error;
