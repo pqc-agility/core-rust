@@ -13,7 +13,9 @@
 //! * [`provider`]: the backend-neutral cryptographic provider port.
 //! * [`chain`]: the provider chain and the startup capability check (Sections 6.1, 6.2, 6.4).
 //! * [`hybrid`]: the `X25519MLKEM768` hybrid KEM composed from provider components.
-//! * [`composite`]: RFC 10073 composite signatures (`MLDSA65-Ed25519-SHA512`).
+//! * [`composite`]: RFC 10073 composite signatures (all three registry combinations).
+//! * [`crypto_core`]: the sans-I/O cryptographic core—database fields, blind indexes, and log fields
+//!   with encrypt-then-sign/MAC and verify-before-decrypt (interface contracts, Execution Model).
 //!
 //! Backends live in separate crates (first: `pqc-agility-provider-aws-lc`). Runtime operations,
 //! the policy evaluator, and language bindings are added in later releases. Nothing in this crate
@@ -22,6 +24,7 @@
 pub mod audit;
 pub mod chain;
 pub mod composite;
+pub mod crypto_core;
 pub mod encoding;
 pub mod error;
 pub mod file_format;

@@ -46,16 +46,28 @@ impl CapabilityReport {
 /// Ordered list of providers.
 pub struct ProviderChain {
     providers: Vec<Arc<dyn CryptoProvider>>,
+    names: Vec<&'static str>,
     require_validated_module: bool,
 }
 
 impl ProviderChain {
     /// Builds a chain. `require_validated_module` comes from the policy profile (Section 6.2).
     pub fn new(providers: Vec<Arc<dyn CryptoProvider>>, require_validated_module: bool) -> Self {
+        let names = providers.iter().map(|p| p.info().name).collect();
         Self {
             providers,
+            names,
             require_validated_module,
         }
+    }
+
+    /// The provider with the given name (the owner named by a [`crate::provider::KeyHandle`]).
+    pub fn by_name(&self, name: &str) -> Option<&dyn CryptoProvider> {
+        self.names
+            .iter()
+            .position(|n| *n == name)
+            .and_then(|i| self.providers.get(i))
+            .map(|p| p.as_ref())
     }
 
     /// Descriptions of the providers, for the provider inventory.
