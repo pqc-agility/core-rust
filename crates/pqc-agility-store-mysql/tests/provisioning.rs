@@ -1,0 +1,587 @@
+//! Provisioning service against MySQL 8.4 (see `tests/mysql.rs` for the environment). Tests are
+//! serialized because one of them temporarily alters the audit chain.
+
+// Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
+// (workspace lints in Cargo.toml).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::print_stderr,
+    clippy::arithmetic_side_effects,
+    clippy::string_slice,
+    clippy::cast_possible_truncation
+)]
+
+use std::sync::{Arc, Mutex};
+
+use mysql::prelude::Queryable;
+use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::crypto_core::{Binding, FieldContext, KeyStatus};
+use pqc_agility_core::engine::{Engine, KeyMetadataRepository, SecretKeyStore, SystemClock};
+use pqc_agility_core::provider::CryptoProvider;
+use pqc_agility_provider_aws_lc::AwsLcProvider;
+use pqc_agility_store_mysql::dev::{DevSecretStore, DevSecretWriter};
+use pqc_agility_store_mysql::provisioning::{
+    ActorContext, CounterpartyKeyImport, FieldPolicySpec, KeyVersionRequest, MySqlProvisioning,
+    ProvisioningConfig, ProvisioningError,
+};
+use pqc_agility_store_mysql::{MySqlConfig, MySqlStore};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Env {
+    host: String,
+    port: u16,
+    chain: Arc<ProviderChain>,
+    rt: Arc<MySqlStore>,
+    rt_secrets: Arc<DevSecretStore>,
+    prov_pool: mysql::Pool,
+    prov_secrets: Arc<DevSecretStore>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn uuid() -> String {
+    let r: [u8; 10] = AwsLcProvider::new()
+        .unwrap()
+        .random_bytes(10)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    pqc_agility_core::ids::uuid_v7(now_ms(), &r)
+}
+
+fn config(host: &str, port: u16, user: &str, password: &str) -> MySqlConfig {
+    let mut c = MySqlConfig::new(host, user, password, "0190f1a2-0000-7000-8000-000000000001");
+    c.port = port;
+    c.app_schema = Some("app_service_example".into());
+    c.require_tls = false; // disposable test server
+    c
+}
+
+fn env() -> Option<Env> {
+    let host = std::env::var("PQCA_TEST_MYSQL_HOST").ok()?;
+    let port: u16 = std::env::var("PQCA_TEST_MYSQL_PORT").ok()?.parse().ok()?;
+    let chain = Arc::new(ProviderChain::new(
+        vec![Arc::new(AwsLcProvider::new().unwrap())],
+        false,
+    ));
+    let rt_cfg = config(&host, port, "pqca_rt", "rt-test-only");
+    let rt_pool = rt_cfg.pool().unwrap();
+    let rt_secrets = Arc::new(DevSecretStore::new(rt_pool.clone(), "security_keys_dev").unwrap());
+    let rt = Arc::new(MySqlStore::with_pool(rt_pool, &rt_cfg, rt_secrets.clone()));
+    let prov_pool = config(&host, port, "pqca_prov", "prov-test-only")
+        .pool()
+        .unwrap();
+    let prov_secrets =
+        Arc::new(DevSecretStore::new(prov_pool.clone(), "security_keys_dev").unwrap());
+    Some(Env {
+        host,
+        port,
+        chain,
+        rt,
+        rt_secrets,
+        prov_pool,
+        prov_secrets,
+    })
+}
+
+impl Env {
+    fn service(&self, config: ProvisioningConfig) -> MySqlProvisioning {
+        let writer = Arc::new(
+            DevSecretWriter::new(
+                self.prov_secrets.clone(),
+                self.chain.clone(),
+                "security_keys_dev",
+            )
+            .unwrap(),
+        );
+        MySqlProvisioning::new(
+            self.prov_pool.clone(),
+            "security_keys",
+            self.chain.clone(),
+            writer,
+            config,
+        )
+        .unwrap()
+    }
+
+    fn dev(&self) -> MySqlProvisioning {
+        self.service(ProvisioningConfig {
+            allow_key_destruction: false,
+            production: false,
+        })
+    }
+
+    fn engine(&self, service: &str) -> Engine {
+        Engine::new(
+            service,
+            self.chain.clone(),
+            self.rt.clone(),
+            self.rt_secrets.clone(),
+            self.rt.clone(),
+            Arc::new(SystemClock),
+            0,
+        )
+    }
+
+    fn count(&self, sql: &str, param: &str) -> u64 {
+        self.prov_pool
+            .get_conn()
+            .unwrap()
+            .exec_first::<u64, _, _>(sql, (param,))
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn actor() -> ActorContext {
+    ActorContext {
+        actor_id: uuid(),
+        request_ref: Some("CHG-1".into()),
+        correlation_id: uuid(),
+    }
+}
+
+fn request(org: &str, label: &str) -> KeyVersionRequest {
+    KeyVersionRequest {
+        org_id: Some(org.into()),
+        key_label: label.into(),
+        encryption_algorithm: "AES-256-CTR".into(),
+        kem_algorithm: None,
+        ds_algorithm: "ML-DSA-65".into(),
+        blind_index_algorithm: Some("HMAC-SHA512".into()),
+        subject_kek: false,
+    }
+}
+
+fn b(org: &str, label: &str, v: u32) -> Binding {
+    Binding {
+        org_id: Some(org.into()),
+        key_label: label.into(),
+        key_version: v,
+    }
+}
+
+macro_rules! require_env {
+    () => {
+        match env() {
+            Some(e) => e,
+            None => {
+                eprintln!("skipped: PQCA_TEST_MYSQL_HOST / PQCA_TEST_MYSQL_PORT not set");
+                return;
+            }
+        }
+    };
+}
+
+#[test]
+fn key_versions_history_audit_and_runtime_use() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let p = e.dev();
+    let (org, service, who) = (uuid(), format!("svc-{}", &uuid()[24..]), actor());
+    assert_eq!(
+        p.add_key_version(&request(&org, "customer-pii"), &who)
+            .unwrap(),
+        b(&org, "customer-pii", 1)
+    );
+    p.upsert_field_policy(
+        &FieldPolicySpec {
+            service_name: service.clone(),
+            table_name: "customers".into(),
+            column_name: "email".into(),
+            classification: "sensitive_searchable".into(),
+            key_label: "customer-pii".into(),
+            data_subject_scope: false,
+            blind_index_mode: "standalone".into(),
+            normalization_rule: Some("nfc_trim_lower".into()),
+            compound_columns: Vec::new(),
+            active: true,
+        },
+        &who,
+    )
+    .unwrap();
+
+    // The runtime role uses what provisioning wrote.
+    let ctx = FieldContext {
+        table: "customers".into(),
+        column: "email".into(),
+        record_pk: vec![uuid()],
+        row_version: None,
+    };
+    let v1 = e
+        .engine(&service)
+        .protect_field(&ctx, b"a@example.com", Some(&org))
+        .unwrap();
+
+    // Version 2: lock-step in all three tables; version 1 moves to verify_decrypt_only.
+    assert_eq!(
+        p.add_key_version(&request(&org, "customer-pii"), &who)
+            .unwrap()
+            .key_version,
+        2
+    );
+    assert_eq!(
+        e.rt.current_version(Some(&org), "customer-pii").unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        e.rt.encryption_key(&b(&org, "customer-pii", 1))
+            .unwrap()
+            .unwrap()
+            .status,
+        KeyStatus::VerifyDecryptOnly
+    );
+    assert_eq!(
+        e.rt.blind_index_key(&b(&org, "customer-pii", 1))
+            .unwrap()
+            .unwrap()
+            .status,
+        KeyStatus::VerifyDecryptOnly
+    );
+    let engine = e.engine(&service);
+    assert!(engine.open_field(&ctx, &v1).is_ok());
+    assert_eq!(
+        engine
+            .protect_field(&ctx, b"a@example.com", Some(&org))
+            .unwrap()
+            .binding
+            .key_version,
+        2
+    );
+
+    // History: per key table, two inserts plus the update of version 1; audit events link to it.
+    let hist = |table: &str| {
+        e.count(
+            &format!(
+                "SELECT COUNT(*) FROM security_keys.{table}_history h WHERE h.org_id = ? AND h.audit_event_id IS NOT NULL"
+            ),
+            &org,
+        )
+    };
+    for table in [
+        "message_encryption_keys",
+        "message_digital_signature_keys",
+        "message_blind_index_keys",
+    ] {
+        assert_eq!(hist(table), 3, "{table}");
+    }
+    assert_eq!(
+        e.count(
+            "SELECT COUNT(*) FROM security_keys.key_lifecycle_audit_log WHERE org_id = ?",
+            &org
+        ),
+        3,
+        "two key_version_added events and one status_changed event"
+    );
+    assert!(p.verify_audit_chain().unwrap() >= 4);
+}
+
+#[test]
+fn status_transitions_and_destruction() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, who) = (uuid(), actor());
+    let p = e.dev();
+    p.add_key_version(&request(&org, "docs"), &who).unwrap();
+    let v1 = b(&org, "docs", 1);
+    let refuse = |r: Result<(), ProvisioningError>| {
+        assert!(matches!(r, Err(ProvisioningError::Transition(_))), "{r:?}")
+    };
+    refuse(p.change_key_status(&v1, KeyStatus::Disabled, "skip", &who));
+    refuse(p.change_key_status(&v1, KeyStatus::Destroyed, "skip", &who));
+    assert_eq!(
+        p.change_key_status(&v1, KeyStatus::Active, "", &who),
+        Err(ProvisioningError::Invalid("reason"))
+    );
+    p.change_key_status(&v1, KeyStatus::VerifyDecryptOnly, "retire", &who)
+        .unwrap();
+    p.change_key_status(&v1, KeyStatus::Disabled, "retire", &who)
+        .unwrap();
+    // Destruction is off by default.
+    refuse(p.change_key_status(&v1, KeyStatus::Destroyed, "erase", &who));
+
+    // With allow_key_destruction, disabled -> destroyed removes the material from the secret store.
+    let secret_ref =
+        e.rt.encryption_key(&v1)
+            .unwrap()
+            .unwrap()
+            .secret_key_ref
+            .unwrap();
+    assert!(e.rt_secrets.load(&secret_ref).is_ok());
+    let destroyer = e.service(ProvisioningConfig {
+        allow_key_destruction: true,
+        production: false,
+    });
+    destroyer
+        .change_key_status(&v1, KeyStatus::Destroyed, "tenant offboarding", &who)
+        .unwrap();
+    assert_eq!(
+        e.rt.encryption_key(&v1).unwrap().unwrap().status,
+        KeyStatus::Destroyed
+    );
+    assert!(e.rt_secrets.load(&secret_ref).is_err(), "material deleted");
+    refuse(destroyer.change_key_status(&v1, KeyStatus::CompromisedRevoked, "late", &who));
+
+    // Compromise is allowed from any live state.
+    p.add_key_version(&request(&org, "docs"), &who).unwrap();
+    p.change_key_status(
+        &b(&org, "docs", 2),
+        KeyStatus::CompromisedRevoked,
+        "leaked",
+        &who,
+    )
+    .unwrap();
+    assert!(p.verify_audit_chain().is_ok());
+}
+
+#[test]
+fn requests_are_validated() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, who) = (uuid(), actor());
+    // The production profile refuses the development secret store.
+    let prod = e.service(ProvisioningConfig::default());
+    assert!(matches!(
+        prod.add_key_version(&request(&org, "x"), &who),
+        Err(ProvisioningError::Invalid(_))
+    ));
+    let p = e.dev();
+    let bad = |f: &dyn Fn(&mut KeyVersionRequest)| {
+        let mut r = request(&org, "y");
+        f(&mut r);
+        p.add_key_version(&r, &who)
+    };
+    assert!(matches!(
+        bad(&|r| r.encryption_algorithm = "HMAC-SHA512".into()),
+        Err(ProvisioningError::Algorithm(_))
+    ));
+    assert!(matches!(
+        bad(&|r| r.ds_algorithm = "NOT-AN-ALGORITHM".into()),
+        Err(ProvisioningError::Algorithm(_))
+    ));
+    assert!(
+        matches!(
+            bad(&|r| r.ds_algorithm = "Ed25519".into()),
+            Err(ProvisioningError::Algorithm(_))
+        ),
+        "classical alone"
+    );
+    assert!(matches!(
+        bad(&|r| r.key_label = "Bad Label".into()),
+        Err(ProvisioningError::Invalid(_))
+    ));
+    assert!(matches!(
+        bad(&|r| {
+            r.kem_algorithm = Some("ML-KEM-768".into());
+            r.subject_kek = true;
+        }),
+        Err(ProvisioningError::Invalid(_))
+    ));
+    let nobody = ActorContext {
+        actor_id: "admin".into(),
+        ..who.clone()
+    };
+    assert!(matches!(
+        p.add_key_version(&request(&org, "y"), &nobody),
+        Err(ProvisioningError::Invalid("actor_id"))
+    ));
+    // Nothing was written for the refused requests.
+    assert_eq!(e.rt.current_version(Some(&org), "y").unwrap(), None);
+}
+
+#[test]
+fn rotation_requires_a_second_person() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let p = e.dev();
+    let (org, planner, approver) = (uuid(), actor(), actor());
+    p.add_key_version(&request(&org, "ledger"), &planner)
+        .unwrap();
+    p.add_key_version(&request(&org, "ledger"), &planner)
+        .unwrap();
+    let job = p
+        .plan_rotation(
+            Some(&org),
+            "ledger",
+            1,
+            2,
+            "replica://ro-1",
+            "mysql://target",
+            &planner,
+        )
+        .unwrap();
+    assert_eq!(
+        p.start_rotation(&job, &approver),
+        Err(ProvisioningError::Transition(
+            "rotation job is not in a state that allows this step"
+        ))
+    );
+    assert_eq!(
+        p.approve_rotation(&job, &planner),
+        Err(ProvisioningError::SameActor)
+    );
+    p.approve_rotation(&job, &approver).unwrap();
+    p.start_rotation(&job, &planner).unwrap();
+    assert!(
+        p.cut_over(&job, "early", &planner).is_err(),
+        "no cutover before validation"
+    );
+    p.record_validation(
+        &job,
+        "row_count",
+        Some("customers"),
+        Some("1000"),
+        Some("1000"),
+        true,
+        &planner,
+    )
+    .unwrap();
+    p.record_validation(
+        &job,
+        "signature_verification",
+        Some("customers"),
+        None,
+        None,
+        true,
+        &planner,
+    )
+    .unwrap();
+    assert!(p.complete_validation(&job, &planner).unwrap());
+    p.cut_over(&job, "validated cutover", &planner).unwrap();
+    assert_eq!(
+        e.rt.encryption_key(&b(&org, "ledger", 1))
+            .unwrap()
+            .unwrap()
+            .status,
+        KeyStatus::Disabled
+    );
+    assert_eq!(
+        e.count("SELECT approved_by_sm_memb_id = triggered_by_sm_memb_id FROM security_keys.rotation_jobs WHERE rotation_job_id = ?", &job),
+        0
+    );
+    assert_eq!(
+        e.count(
+            "SELECT COUNT(*) FROM security_keys.rotation_jobs_history WHERE rotation_job_id = ?",
+            &job
+        ),
+        6
+    );
+
+    // A failed check fails the job.
+    p.add_key_version(&request(&org, "ledger"), &planner)
+        .unwrap();
+    let job2 = p
+        .plan_rotation(
+            Some(&org),
+            "ledger",
+            2,
+            3,
+            "replica://ro-1",
+            "mysql://target",
+            &planner,
+        )
+        .unwrap();
+    p.approve_rotation(&job2, &approver).unwrap();
+    p.start_rotation(&job2, &planner).unwrap();
+    p.record_validation(
+        &job2,
+        "plaintext_hash_comparison",
+        Some("customers"),
+        Some("abc"),
+        Some("abd"),
+        false,
+        &planner,
+    )
+    .unwrap();
+    assert!(!p.complete_validation(&job2, &planner).unwrap());
+    assert!(p.cut_over(&job2, "no", &planner).is_err());
+}
+
+#[test]
+fn counterparties_and_tampered_audit_chain() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let p = e.dev();
+    let (org, partner, who) = (uuid(), uuid(), actor());
+    let cp = p
+        .register_counterparty(Some(&org), &partner, "Partner Bank", &who)
+        .unwrap();
+    let kem = AwsLcProvider::new()
+        .unwrap()
+        .generate_key("ML-KEM-768")
+        .unwrap()
+        .public;
+    let sig = AwsLcProvider::new()
+        .unwrap()
+        .generate_key("ML-DSA-65")
+        .unwrap()
+        .public;
+    p.import_counterparty_keys(
+        &CounterpartyKeyImport {
+            counterparty_id: cp.clone(),
+            key_label: "partner-inbound".into(),
+            key_version: 1,
+            encryption: Some(("AES-256-CTR".into(), "ML-KEM-768".into(), kem.clone())),
+            signature: Some(("ML-DSA-65".into(), sig)),
+        },
+        &who,
+    )
+    .unwrap();
+    use pqc_agility_core::engine::CounterpartyRepository;
+    let rec = CounterpartyRepository::encryption_key(&*e.rt, &cp, "partner-inbound", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rec.public_key.unwrap(), rec.binding.org_id.unwrap()),
+        (kem, partner.clone())
+    );
+    p.set_counterparty_status(&cp, "offboarded", "contract ended", &who)
+        .unwrap();
+    assert!(matches!(
+        p.set_counterparty_status(&cp, "active", "undo", &who),
+        Err(ProvisioningError::Transition(_))
+    ));
+    assert_eq!(
+        e.count(
+            "SELECT COUNT(*) FROM security_keys.counterparties_history WHERE counterparty_id = ?",
+            &cp
+        ),
+        2
+    );
+
+    // Altering any stored event breaks verification; restoring it repairs the chain.
+    let before = p.verify_audit_chain().unwrap();
+    let tamper = config(&e.host, e.port, "pqca_tamper", "tamper-test-only")
+        .pool()
+        .unwrap();
+    let mut c = tamper.get_conn().unwrap();
+    let id: String = c
+        .exec_first("SELECT audit_event_id FROM security_keys.key_lifecycle_audit_log WHERE target_id = ? AND new_value = 'offboarded'", (&cp,))
+        .unwrap()
+        .unwrap();
+    c.exec_drop("UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'active' WHERE audit_event_id = ?", (&id,)).unwrap();
+    assert!(
+        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.contains("altered"))
+    );
+    c.exec_drop("UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'offboarded' WHERE audit_event_id = ?", (&id,)).unwrap();
+    assert_eq!(p.verify_audit_chain().unwrap(), before);
+}

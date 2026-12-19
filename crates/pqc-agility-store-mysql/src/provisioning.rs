@@ -1,0 +1,1807 @@
+//! Provisioning service (`ICryptoAgilityProvisioning`, contracts Section 2) for MySQL.
+//!
+//! Runs under the provisioning credential (`pqca_provisioning`). Every operation is one
+//! transaction that:
+//! 1. locks the audit chain head (`SELECT … FOR UPDATE`), which serializes provisioning writers;
+//! 2. locks and changes the target rows (incrementing `record_version`);
+//! 3. writes a full snapshot of every changed row to its `*_history` table (`INSERT … SELECT`,
+//!    column lists read from the catalog at start-up);
+//! 4. appends `AUDIT_EVENT:v1` events to `key_lifecycle_audit_log`, linking each `row_hash` to the
+//!    previous one, and advances the head.
+//!
+//! Callers enforce their own role checks; rotation jobs additionally require a second person to
+//! approve. Key material goes to the secret store through [`SecretKeyWriter`] before the
+//! transaction (secret stores cannot join it); destroyed versions have their material deleted
+//! after the status change commits.
+
+use std::sync::Arc;
+
+use mysql::prelude::Queryable;
+use mysql::{Pool, Transaction, TxOpts};
+use pqc_agility_core::audit::{AuditEvent, GENESIS};
+use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::crypto_core::{Binding, KeyStatus};
+use pqc_agility_core::engine::{SecretKeyWriter, StoreError};
+use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
+use pqc_agility_core::memory::generate_key_material;
+use sha2::{Digest, Sha256};
+
+use crate::{ident, time};
+
+const CHAIN: &str = "key_lifecycle_audit_log";
+const HISTORY_META: [&str; 6] = [
+    "history_id",
+    "change_type",
+    "changed_datetime",
+    "changed_datetime_epoch",
+    "changed_by_sm_memb_id",
+    "audit_event_id",
+];
+
+/// Provisioning failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProvisioningError {
+    /// Invalid request (the message names the field, never a secret).
+    Invalid(&'static str),
+    /// The record does not exist.
+    NotFound(&'static str),
+    /// The requested lifecycle or state transition is not allowed.
+    Transition(&'static str),
+    /// Two-person rule: the approver must differ from the requester.
+    SameActor,
+    /// The algorithm is not a supported registry entry of the required type.
+    Algorithm(String),
+    /// Database or secret-store failure.
+    Store(String),
+}
+
+impl std::fmt::Display for ProvisioningError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) => write!(f, "invalid request: {m}"),
+            Self::NotFound(m) => write!(f, "not found: {m}"),
+            Self::Transition(m) => write!(f, "transition not allowed: {m}"),
+            Self::SameActor => f.write_str("the approver must differ from the requester"),
+            Self::Algorithm(a) => write!(f, "algorithm not allowed: {a}"),
+            Self::Store(m) => write!(f, "store failure: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ProvisioningError {}
+
+impl From<StoreError> for ProvisioningError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e.0)
+    }
+}
+
+fn dbe(e: mysql::Error) -> ProvisioningError {
+    ProvisioningError::Store(crate::db(e).0)
+}
+
+/// Result type of provisioning operations.
+pub type ProvisioningResult<T> = Result<T, ProvisioningError>;
+
+/// Who is acting, for audit and approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorContext {
+    /// `sm_memb_id` of the person or service.
+    pub actor_id: String,
+    /// Change ticket or approval reference.
+    pub request_ref: Option<String>,
+    /// Correlation identifier for tracing.
+    pub correlation_id: String,
+}
+
+/// Settings (contracts Section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvisioningConfig {
+    /// `allow_key_destruction` (default `false`): permits `disabled -> destroyed`.
+    pub allow_key_destruction: bool,
+    /// `profile = production` (default): refuses the development secret store.
+    pub production: bool,
+}
+
+impl Default for ProvisioningConfig {
+    fn default() -> Self {
+        Self {
+            allow_key_destruction: false,
+            production: true,
+        }
+    }
+}
+
+/// A new lock-step key version set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyVersionRequest {
+    /// Tenant; `None` for application scope.
+    pub org_id: Option<String>,
+    /// Purpose label.
+    pub key_label: String,
+    /// Cipher (`AES-256-CTR`).
+    pub encryption_algorithm: String,
+    /// KEM for Mode B.
+    pub kem_algorithm: Option<String>,
+    /// Signature or MAC algorithm.
+    pub ds_algorithm: String,
+    /// Blind-index MAC, for labels that protect searchable fields.
+    pub blind_index_algorithm: Option<String>,
+    /// Mode C key-encryption key (Mode A labels only).
+    pub subject_kek: bool,
+}
+
+/// Field policy to insert or update (`field_crypto_policies`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldPolicySpec {
+    /// `service_name`.
+    pub service_name: String,
+    /// `table_name`.
+    pub table_name: String,
+    /// `column_name`.
+    pub column_name: String,
+    /// `classification`.
+    pub classification: String,
+    /// `key_label`.
+    pub key_label: String,
+    /// `key_scope = data_subject`.
+    pub data_subject_scope: bool,
+    /// `blind_index_mode`.
+    pub blind_index_mode: String,
+    /// `normalization_rule`.
+    pub normalization_rule: Option<String>,
+    /// `compound_bi_columns_json`.
+    pub compound_columns: Vec<String>,
+    /// `status = active` (otherwise `retired`).
+    pub active: bool,
+}
+
+/// Wire channel policy to insert or update (`wire_channel_policies`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WirePolicySpec {
+    /// Tenant.
+    pub org_id: Option<String>,
+    /// Counterparty; `None` for internal traffic.
+    pub counterparty_id: Option<String>,
+    /// `b2b`, `ws`, `wt`, `webhook`.
+    pub channel: String,
+    /// `inbound`, `outbound`, `both`.
+    pub direction: String,
+    /// Own signing key label.
+    pub signer_key_label: String,
+    /// Payload protection key label.
+    pub recipient_key_label: String,
+    /// Replay window.
+    pub replay_window_seconds: u32,
+    /// `enabled`.
+    pub enabled: bool,
+}
+
+/// A partner's public keys for one label and version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterpartyKeyImport {
+    /// The counterparty.
+    pub counterparty_id: String,
+    /// Label the partner uses in envelopes.
+    pub key_label: String,
+    /// Version the partner uses in envelopes.
+    pub key_version: u32,
+    /// KEM public key, with the cipher and KEM algorithm (to encrypt to the partner).
+    pub encryption: Option<(String, String, Vec<u8>)>,
+    /// Signature public key with its algorithm (to verify the partner).
+    pub signature: Option<(String, Vec<u8>)>,
+}
+
+/// One audit event to append.
+struct Event<'a> {
+    event_type: &'a str,
+    org_id: Option<&'a str>,
+    key_label: Option<&'a str>,
+    key_version: Option<u32>,
+    target_table: Option<&'a str>,
+    target_id: Option<&'a str>,
+    old_value: Option<&'a str>,
+    new_value: Option<&'a str>,
+    details: serde_json::Value,
+}
+
+impl<'a> Event<'a> {
+    fn new(event_type: &'a str) -> Self {
+        Self {
+            event_type,
+            org_id: None,
+            key_label: None,
+            key_version: None,
+            target_table: None,
+            target_id: None,
+            old_value: None,
+            new_value: None,
+            details: serde_json::Value::Null,
+        }
+    }
+}
+
+/// Tables with history (table, primary key column).
+const TRACKED: [(&str, &str); 7] = [
+    ("message_encryption_keys", "mek_id"),
+    ("message_digital_signature_keys", "mdsk_id"),
+    ("message_blind_index_keys", "mbik_id"),
+    ("counterparties", "counterparty_id"),
+    ("field_crypto_policies", "field_policy_id"),
+    ("wire_channel_policies", "wire_policy_id"),
+    ("rotation_jobs", "rotation_job_id"),
+];
+
+/// The provisioning service.
+pub struct MySqlProvisioning {
+    pool: Pool,
+    k: String,
+    chain: Arc<ProviderChain>,
+    secrets: Arc<dyn SecretKeyWriter>,
+    config: ProvisioningConfig,
+    /// `INSERT INTO t_history (...) SELECT ... FROM t WHERE pk = ?`, per tracked table.
+    snapshots: Vec<(&'static str, String)>,
+}
+
+impl std::fmt::Debug for MySqlProvisioning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MySqlProvisioning")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex32(s: &str) -> ProvisioningResult<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if s.len() != 64 {
+        return Err(ProvisioningError::Store("malformed row hash".into()));
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let at = i
+            .checked_mul(2)
+            .ok_or(ProvisioningError::Store("hash".into()))?;
+        let byte = s
+            .get(at..at.saturating_add(2))
+            .ok_or(ProvisioningError::Store("hash".into()))?;
+        *slot = u8::from_str_radix(byte, 16)
+            .map_err(|_| ProvisioningError::Store("malformed row hash".into()))?;
+    }
+    Ok(out)
+}
+
+fn status_str(s: KeyStatus) -> &'static str {
+    match s {
+        KeyStatus::Active => "active",
+        KeyStatus::VerifyDecryptOnly => "verify_decrypt_only",
+        KeyStatus::CompromisedRevoked => "compromised_revoked",
+        KeyStatus::Disabled => "disabled",
+        KeyStatus::Destroyed => "destroyed",
+    }
+}
+
+fn opt_uuid(v: Option<&str>, field: &'static str) -> ProvisioningResult<()> {
+    match v {
+        Some(id) if !is_canonical_uuid(id) => Err(ProvisioningError::Invalid(field)),
+        _ => Ok(()),
+    }
+}
+
+/// A transaction with its audit timestamp and actor.
+struct Tx<'c> {
+    tx: Transaction<'c>,
+    prev_hash: [u8; 32],
+    now_ms: u64,
+}
+
+impl MySqlProvisioning {
+    /// Connects the service. `pool` must use the provisioning credential; `keys_schema` is normally
+    /// `security_keys`.
+    pub fn new(
+        pool: Pool,
+        keys_schema: &str,
+        chain: Arc<ProviderChain>,
+        secrets: Arc<dyn SecretKeyWriter>,
+        config: ProvisioningConfig,
+    ) -> ProvisioningResult<Self> {
+        let k = ident(keys_schema)?.to_owned();
+        let mut conn = pool.get_conn().map_err(dbe)?;
+        let mut snapshots = Vec::new();
+        for (table, pk) in TRACKED {
+            let history = format!("{table}_history");
+            let cols: Vec<String> = conn
+                .exec(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                    (&k, &history),
+                )
+                .map_err(dbe)?;
+            let data: Vec<String> = cols
+                .into_iter()
+                .filter(|c| !HISTORY_META.contains(&c.as_str()))
+                .collect();
+            if data.is_empty() {
+                return Err(ProvisioningError::Store(format!("{history} not found")));
+            }
+            for c in &data {
+                ident(c)?;
+            }
+            let list = data.join(", ");
+            snapshots.push((
+                table,
+                format!(
+                    "INSERT INTO {k}.{history} ({}, {list}) SELECT ?, ?, ?, ?, ?, ?, {list} FROM {k}.{table} WHERE {pk} = ?",
+                    HISTORY_META.join(", ")
+                ),
+            ));
+        }
+        Ok(Self {
+            pool,
+            k,
+            chain,
+            secrets,
+            config,
+            snapshots,
+        })
+    }
+
+    fn uuid(&self) -> ProvisioningResult<String> {
+        let p = self
+            .chain
+            .provider(0)
+            .ok_or(ProvisioningError::Store("no provider".into()))?;
+        let r: [u8; 10] = p
+            .random_bytes(10)
+            .map_err(|_| ProvisioningError::Store("random".into()))?
+            .try_into()
+            .map_err(|_| ProvisioningError::Store("random".into()))?;
+        Ok(pqc_agility_core::ids::uuid_v7(time::now_ms(), &r))
+    }
+
+    /// Starts a transaction and locks the audit chain head (serializing provisioning writers).
+    fn open<'c>(&self, conn: &'c mut mysql::PooledConn) -> ProvisioningResult<Tx<'c>> {
+        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let head: Option<String> = tx
+            .exec_first(
+                format!(
+                    "SELECT last_row_hash FROM {}.audit_chain_head WHERE chain_name = ? FOR UPDATE",
+                    self.k
+                ),
+                (CHAIN,),
+            )
+            .map_err(dbe)?;
+        let prev_hash = unhex32(&head.ok_or(ProvisioningError::NotFound("audit_chain_head"))?)?;
+        Ok(Tx {
+            tx,
+            prev_hash,
+            now_ms: time::now_ms(),
+        })
+    }
+
+    /// Appends one audit event and returns its identifier.
+    fn audit(
+        &self,
+        t: &mut Tx<'_>,
+        actor: &ActorContext,
+        e: Event<'_>,
+    ) -> ProvisioningResult<String> {
+        let id = self.uuid()?;
+        let mut details = match e.details {
+            serde_json::Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        details.insert("correlation_id".into(), actor.correlation_id.clone().into());
+        // The hash covers the details exactly as MySQL stores a JSON value (normalized key order and
+        // spacing), so the chain verifies from the stored rows.
+        let stored: Option<String> =
+            t.tx.exec_first(
+                "SELECT CAST(CAST(? AS JSON) AS CHAR)",
+                (serde_json::Value::Object(details).to_string(),),
+            )
+            .map_err(dbe)?;
+        let details = stored.ok_or(ProvisioningError::Store("details normalization".into()))?;
+        let event = AuditEvent {
+            audit_event_id: &id,
+            event_type: e.event_type,
+            org_id: e.org_id,
+            key_label: e.key_label,
+            key_version: e.key_version,
+            target_table: e.target_table,
+            target_id: e.target_id,
+            old_value: e.old_value,
+            new_value: e.new_value,
+            request_ref: actor.request_ref.as_deref(),
+            details_json: Some(&details),
+            actor: &actor.actor_id,
+            event_datetime_epoch: t.now_ms,
+        };
+        let row_hash = event
+            .row_hash(&t.prev_hash)
+            .map_err(|_| ProvisioningError::Invalid("audit event field"))?;
+        let params: Vec<mysql::Value> = vec![
+            id.as_str().into(),
+            e.event_type.into(),
+            e.org_id.into(),
+            e.key_label.into(),
+            e.key_version.into(),
+            e.target_table.into(),
+            e.target_id.into(),
+            e.old_value.into(),
+            e.new_value.into(),
+            actor.request_ref.as_deref().into(),
+            details.as_str().into(),
+            actor.actor_id.as_str().into(),
+            time::datetime(t.now_ms).into(),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX).into(),
+            hex(&t.prev_hash).into(),
+            hex(&row_hash).into(),
+        ];
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {}.key_lifecycle_audit_log (audit_event_id, event_type, org_id, key_label, key_version, \
+                     target_table, target_id, old_value, new_value, request_ref, details_json, actor_sm_memb_id, \
+                     event_datetime, event_datetime_epoch, prev_row_hash, row_hash) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    self.k
+                ),
+                params,
+            )
+            .map_err(dbe)?;
+        t.tx
+            .exec_drop(
+                format!(
+                    "UPDATE {}.audit_chain_head SET last_audit_event_id = ?, last_row_hash = ?, updated_datetime = ? \
+                     WHERE chain_name = ?",
+                    self.k
+                ),
+                (&id, hex(&row_hash), time::datetime(t.now_ms), CHAIN),
+            )
+            .map_err(dbe)?;
+        t.prev_hash = row_hash;
+        Ok(id)
+    }
+
+    /// Writes the current state of a row to its history table.
+    fn snapshot(
+        &self,
+        t: &mut Tx<'_>,
+        table: &str,
+        row_id: &str,
+        change: &str,
+        audit_event_id: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        let sql = self
+            .snapshots
+            .iter()
+            .find(|(name, _)| *name == table)
+            .map(|(_, sql)| sql.clone())
+            .ok_or(ProvisioningError::Store("untracked table".into()))?;
+        let params: Vec<mysql::Value> = vec![
+            self.uuid()?.into(),
+            change.into(),
+            time::datetime(t.now_ms).into(),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX).into(),
+            actor.actor_id.as_str().into(),
+            audit_event_id.into(),
+            row_id.into(),
+        ];
+        t.tx.exec_drop(sql, params).map_err(dbe)?;
+        if t.tx.affected_rows() != 1 {
+            return Err(ProvisioningError::Store("history snapshot failed".into()));
+        }
+        Ok(())
+    }
+
+    fn check_actor(actor: &ActorContext) -> ProvisioningResult<()> {
+        if !is_canonical_uuid(&actor.actor_id) {
+            return Err(ProvisioningError::Invalid("actor_id"));
+        }
+        if !is_canonical_uuid(&actor.correlation_id) {
+            return Err(ProvisioningError::Invalid("correlation_id"));
+        }
+        Ok(())
+    }
+
+    /// The algorithm must be a supported, standalone-selectable registry entry of one of `types`
+    /// that is not verify-only (`legacy_verify_only`, e.g., standalone `Ed25519` or `RSA-4096`).
+    /// Checking the applicable policy profile is the policy evaluator's task.
+    fn algorithm_id(
+        &self,
+        conn: &mut impl Queryable,
+        name: &str,
+        types: &[&str],
+    ) -> ProvisioningResult<String> {
+        let row: Option<(String, String, String, bool, bool)> = conn
+            .exec_first(
+                format!(
+                    "SELECT algorithm_id, algorithm_type, registry_status, selectable_standalone, \
+                     legacy_verify_only FROM {}.crypto_algorithm_registry WHERE algorithm_name = ?",
+                    self.k
+                ),
+                (name,),
+            )
+            .map_err(dbe)?;
+        match row {
+            Some((id, ty, status, standalone, verify_only))
+                if types.contains(&ty.as_str())
+                    && status == "supported"
+                    && standalone
+                    && !verify_only =>
+            {
+                Ok(id)
+            }
+            _ => Err(ProvisioningError::Algorithm(name.to_owned())),
+        }
+    }
+
+    fn generate(
+        &self,
+        algorithm: &str,
+    ) -> ProvisioningResult<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>)> {
+        generate_key_material(&self.chain, algorithm)
+            .map_err(|_| ProvisioningError::Algorithm(algorithm.to_owned()))
+    }
+
+    // ------------------------------------------------------------------------- key versions
+
+    /// Adds `key_version = N + 1` to every key table of the label in one transaction (lock-step)
+    /// and moves `N` to `verify_decrypt_only`.
+    pub fn add_key_version(
+        &self,
+        req: &KeyVersionRequest,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<Binding> {
+        Self::check_actor(actor)?;
+        validate_key_label(&req.key_label).map_err(|_| ProvisioningError::Invalid("key_label"))?;
+        opt_uuid(req.org_id.as_deref(), "org_id")?;
+        if req.subject_kek && req.kem_algorithm.is_some() {
+            return Err(ProvisioningError::Invalid(
+                "a Mode C KEK requires a Mode A label",
+            ));
+        }
+        let provider = self.secrets.provider_id().to_owned();
+        if self.config.production && provider == crate::dev::PROVIDER_ID {
+            return Err(ProvisioningError::Invalid(
+                "the development secret store is refused in production",
+            ));
+        }
+        let org = req.org_id.as_deref();
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let cipher_id = self.algorithm_id(&mut conn, &req.encryption_algorithm, &["cipher"])?;
+        let kem_id = req
+            .kem_algorithm
+            .as_deref()
+            .map(|a| self.algorithm_id(&mut conn, a, &["kem"]))
+            .transpose()?;
+        let ds_id = self.algorithm_id(&mut conn, &req.ds_algorithm, &["signature", "mac"])?;
+        let bi_id = req
+            .blind_index_algorithm
+            .as_deref()
+            .map(|a| self.algorithm_id(&mut conn, a, &["mac"]))
+            .transpose()?;
+
+        // Key material first: secret stores cannot join the database transaction.
+        let (enc_secret, enc_public) = match &req.kem_algorithm {
+            None => (self.generate(&req.encryption_algorithm)?.0, None),
+            Some(kem) => {
+                let (s, p) = self.generate(kem)?;
+                (s, Some(p))
+            }
+        };
+        let enc_alg = req
+            .kem_algorithm
+            .as_deref()
+            .unwrap_or(&req.encryption_algorithm);
+        let enc_ref = self.secrets.store(
+            if req.kem_algorithm.is_some() {
+                "private_key"
+            } else {
+                "symmetric_key"
+            },
+            enc_alg,
+            &enc_secret,
+        )?;
+        let enc_pub_ref = enc_public
+            .as_deref()
+            .map(|p| self.secrets.store("public_key", enc_alg, p))
+            .transpose()?;
+        let kek_ref = if req.subject_kek {
+            Some(self.secrets.store(
+                "symmetric_key",
+                "AES-256-KW",
+                &self.generate("AES-256-KW")?.0,
+            )?)
+        } else {
+            None
+        };
+        let (ds_secret, ds_public) = self.generate(&req.ds_algorithm)?;
+        let ds_ref = self.secrets.store(
+            if ds_public.is_empty() {
+                "symmetric_key"
+            } else {
+                "private_key"
+            },
+            &req.ds_algorithm,
+            &ds_secret,
+        )?;
+        let ds_pub_ref = if ds_public.is_empty() {
+            None
+        } else {
+            Some(
+                self.secrets
+                    .store("public_key", &req.ds_algorithm, &ds_public)?,
+            )
+        };
+        let bi_ref = match &req.blind_index_algorithm {
+            Some(alg) => Some(
+                self.secrets
+                    .store("symmetric_key", alg, &self.generate(alg)?.0)?,
+            ),
+            None => None,
+        };
+
+        let mut t = self.open(&mut conn)?;
+        let k = self.k.clone();
+        let previous: Option<Option<u32>> = t
+            .tx
+            .exec_first(
+                format!(
+                    "SELECT MAX(key_version) FROM {k}.message_encryption_keys WHERE key_owner = 'self' AND org_id <=> ? AND key_label = ?"
+                ),
+                (org, &req.key_label),
+            )
+            .map_err(dbe)?;
+        let previous = previous.flatten();
+        let version = previous
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ProvisioningError::Invalid("key_version"))?;
+        let binding = Binding {
+            org_id: req.org_id.clone(),
+            key_label: req.key_label.clone(),
+            key_version: version,
+        };
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+
+        let mut ev = Event::new("key_version_added");
+        ev.org_id = org;
+        ev.key_label = Some(&req.key_label);
+        ev.key_version = Some(version);
+        ev.new_value = Some("active");
+        ev.details = serde_json::json!({
+            "encryption_algorithm": req.encryption_algorithm,
+            "kem_algorithm": req.kem_algorithm,
+            "ds_algorithm": req.ds_algorithm,
+            "blind_index_algorithm": req.blind_index_algorithm,
+            "subject_kek": req.subject_kek,
+            "secret_store_provider": provider,
+        });
+        let audit_id = self.audit(&mut t, actor, ev)?;
+
+        let mek_id = self.uuid()?;
+        let enc_params: Vec<mysql::Value> = vec![
+            mek_id.as_str().into(),
+            org.into(),
+            req.key_label.as_str().into(),
+            version.into(),
+            cipher_id.into(),
+            kem_id.into(),
+            provider.as_str().into(),
+            enc_ref.into(),
+            kek_ref.into(),
+            enc_pub_ref.into(),
+            enc_public
+                .as_deref()
+                .map(|p| hex(&Sha256::digest(p)))
+                .into(),
+            now.as_str().into(),
+            epoch.into(),
+            actor.actor_id.as_str().into(),
+        ];
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {k}.message_encryption_keys (mek_id, org_id, key_label, key_version, encryption_algorithm_id, \
+                     kem_algorithm_id, secret_store_provider, secret_key_ref, subject_kek_ref, public_key_ref, public_key_fingerprint, \
+                     created_datetime, created_datetime_epoch, created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                enc_params,
+            )
+            .map_err(dbe)?;
+        self.snapshot(
+            &mut t,
+            "message_encryption_keys",
+            &mek_id,
+            "insert",
+            &audit_id,
+            actor,
+        )?;
+
+        let mdsk_id = self.uuid()?;
+        let ds_params: Vec<mysql::Value> = vec![
+            mdsk_id.as_str().into(),
+            org.into(),
+            req.key_label.as_str().into(),
+            version.into(),
+            ds_id.into(),
+            provider.as_str().into(),
+            ds_ref.into(),
+            ds_pub_ref.clone().into(),
+            ds_pub_ref
+                .as_ref()
+                .map(|_| hex(&Sha256::digest(&ds_public)))
+                .into(),
+            now.as_str().into(),
+            epoch.into(),
+            actor.actor_id.as_str().into(),
+        ];
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {k}.message_digital_signature_keys (mdsk_id, org_id, key_label, key_version, ds_algorithm_id, \
+                     secret_store_provider, signing_key_ref, verification_key_ref, public_key_fingerprint, created_datetime, \
+                     created_datetime_epoch, created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                ds_params,
+            )
+            .map_err(dbe)?;
+        self.snapshot(
+            &mut t,
+            "message_digital_signature_keys",
+            &mdsk_id,
+            "insert",
+            &audit_id,
+            actor,
+        )?;
+
+        if let (Some(bi_id), Some(bi_ref)) = (bi_id, bi_ref) {
+            let mbik_id = self.uuid()?;
+            let bi_params: Vec<mysql::Value> = vec![
+                mbik_id.as_str().into(),
+                org.into(),
+                req.key_label.as_str().into(),
+                version.into(),
+                bi_id.into(),
+                provider.as_str().into(),
+                bi_ref.into(),
+                now.as_str().into(),
+                epoch.into(),
+                actor.actor_id.as_str().into(),
+            ];
+            t.tx
+                .exec_drop(
+                    format!(
+                        "INSERT INTO {k}.message_blind_index_keys (mbik_id, org_id, key_label, key_version, blind_index_algorithm_id, \
+                         secret_store_provider, bi_key_ref, created_datetime, created_datetime_epoch, created_by_sm_memb_id) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    bi_params,
+                )
+                .map_err(dbe)?;
+            self.snapshot(
+                &mut t,
+                "message_blind_index_keys",
+                &mbik_id,
+                "insert",
+                &audit_id,
+                actor,
+            )?;
+        }
+
+        // The previous version stays readable but no longer writes.
+        if let Some(prev) = previous {
+            let prev_binding = Binding {
+                org_id: req.org_id.clone(),
+                key_label: req.key_label.clone(),
+                key_version: prev,
+            };
+            let current = self.lock_status(&mut t, &prev_binding)?;
+            if current == "active" {
+                self.set_status(
+                    &mut t,
+                    &prev_binding,
+                    "active",
+                    "verify_decrypt_only",
+                    "superseded by a new key version",
+                    actor,
+                )?;
+            }
+        }
+        t.tx.commit().map_err(dbe)?;
+        Ok(binding)
+    }
+
+    /// Locks the version's rows and returns its current status (from the encryption table).
+    fn lock_status(&self, t: &mut Tx<'_>, b: &Binding) -> ProvisioningResult<String> {
+        let k = &self.k;
+        for table in ["message_digital_signature_keys", "message_blind_index_keys"] {
+            t.tx
+                .exec_drop(
+                    format!("SELECT 1 FROM {k}.{table} WHERE org_id <=> ? AND key_label = ? AND key_version = ? FOR UPDATE"),
+                    (b.org_id.as_deref(), &b.key_label, b.key_version),
+                )
+                .map_err(dbe)?;
+        }
+        let s: Option<String> = t
+            .tx
+            .exec_first(
+                format!(
+                    "SELECT is_active_status FROM {k}.message_encryption_keys WHERE key_owner = 'self' AND org_id <=> ? \
+                     AND key_label = ? AND key_version = ? FOR UPDATE"
+                ),
+                (b.org_id.as_deref(), &b.key_label, b.key_version),
+            )
+            .map_err(dbe)?;
+        s.ok_or(ProvisioningError::NotFound("key version"))
+    }
+
+    /// Updates the status in all key tables, with history and one audit event.
+    fn set_status(
+        &self,
+        t: &mut Tx<'_>,
+        b: &Binding,
+        from: &str,
+        to: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        let mut ev = Event::new(if to == "destroyed" {
+            "key_destroyed"
+        } else {
+            "status_changed"
+        });
+        ev.org_id = b.org_id.as_deref();
+        ev.key_label = Some(&b.key_label);
+        ev.key_version = Some(b.key_version);
+        ev.old_value = Some(from);
+        ev.new_value = Some(to);
+        ev.details = serde_json::json!({ "reason": reason });
+        let audit_id = self.audit(t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        for (table, pk) in [
+            ("message_encryption_keys", "mek_id"),
+            ("message_digital_signature_keys", "mdsk_id"),
+            ("message_blind_index_keys", "mbik_id"),
+        ] {
+            let k = &self.k;
+            // Blind-index keys exist for this deployment's own labels only.
+            let owner = if table == "message_blind_index_keys" {
+                ""
+            } else {
+                " AND key_owner = 'self'"
+            };
+            let ids: Vec<String> = t
+                .tx
+                .exec(
+                    format!("SELECT {pk} FROM {k}.{table} WHERE org_id <=> ? AND key_label = ? AND key_version = ?{owner}"),
+                    (b.org_id.as_deref(), &b.key_label, b.key_version),
+                )
+                .map_err(dbe)?;
+            for id in ids {
+                t.tx
+                    .exec_drop(
+                        format!(
+                            "UPDATE {k}.{table} SET is_active_status = ?, record_version = record_version + 1, \
+                             last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? WHERE {pk} = ?"
+                        ),
+                        (to, &now, epoch, &actor.actor_id, &id),
+                    )
+                    .map_err(dbe)?;
+                self.snapshot(t, table, &id, "update", &audit_id, actor)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes a key version's lifecycle status. Allowed: `active -> verify_decrypt_only ->
+    /// disabled`; any (except `destroyed`) `-> compromised_revoked`; `disabled -> destroyed` only
+    /// with `allow_key_destruction`, after which the key material is deleted from the secret store.
+    pub fn change_key_status(
+        &self,
+        b: &Binding,
+        new_status: KeyStatus,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        if reason.trim().is_empty() {
+            return Err(ProvisioningError::Invalid("reason"));
+        }
+        let to = status_str(new_status);
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let from = self.lock_status(&mut t, b)?;
+        let allowed = match (from.as_str(), to) {
+            ("active", "verify_decrypt_only") | ("verify_decrypt_only", "disabled") => true,
+            ("destroyed", _) => false,
+            (_, "compromised_revoked") => from != "compromised_revoked",
+            ("disabled", "destroyed") => {
+                if !self.config.allow_key_destruction {
+                    return Err(ProvisioningError::Transition(
+                        "key destruction is disabled (allow_key_destruction = false)",
+                    ));
+                }
+                true
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(ProvisioningError::Transition(
+                "not an allowed key status transition",
+            ));
+        }
+        let refs = if to == "destroyed" {
+            self.material_refs(&mut t, b)?
+        } else {
+            Vec::new()
+        };
+        self.set_status(&mut t, b, &from, to, reason, actor)?;
+        t.tx.commit().map_err(dbe)?;
+        // The version can no longer be used; now remove its material.
+        for r in refs {
+            self.secrets.destroy(&r)?;
+        }
+        Ok(())
+    }
+
+    fn material_refs(&self, t: &mut Tx<'_>, b: &Binding) -> ProvisioningResult<Vec<String>> {
+        let k = &self.k;
+        let key = (b.org_id.as_deref(), &b.key_label, b.key_version);
+        let mut refs = Vec::new();
+        let enc: Option<(Option<String>, Option<String>)> = t
+            .tx
+            .exec_first(
+                format!("SELECT secret_key_ref, subject_kek_ref FROM {k}.message_encryption_keys WHERE org_id <=> ? AND key_label = ? AND key_version = ?"),
+                key,
+            )
+            .map_err(dbe)?;
+        if let Some((a, b2)) = enc {
+            refs.extend(a);
+            refs.extend(b2);
+        }
+        let sig: Option<Option<String>> = t
+            .tx
+            .exec_first(
+                format!("SELECT signing_key_ref FROM {k}.message_digital_signature_keys WHERE org_id <=> ? AND key_label = ? AND key_version = ?"),
+                key,
+            )
+            .map_err(dbe)?;
+        refs.extend(sig.flatten());
+        let bi: Option<String> = t
+            .tx
+            .exec_first(
+                format!("SELECT bi_key_ref FROM {k}.message_blind_index_keys WHERE org_id <=> ? AND key_label = ? AND key_version = ?"),
+                key,
+            )
+            .map_err(dbe)?;
+        refs.extend(bi);
+        Ok(refs)
+    }
+
+    // ------------------------------------------------------------------------- counterparties
+
+    /// Registers a counterparty held by `org_id`; returns its identifier.
+    pub fn register_counterparty(
+        &self,
+        org_id: Option<&str>,
+        partner_org_id: &str,
+        display_name: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<String> {
+        Self::check_actor(actor)?;
+        opt_uuid(org_id, "org_id")?;
+        opt_uuid(Some(partner_org_id), "partner_org_id")?;
+        if display_name.trim().is_empty() {
+            return Err(ProvisioningError::Invalid("display_name"));
+        }
+        let id = self.uuid()?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let mut ev = Event::new("counterparty_registered");
+        ev.org_id = org_id;
+        ev.target_table = Some("counterparties");
+        ev.target_id = Some(&id);
+        ev.new_value = Some(partner_org_id);
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {}.counterparties (counterparty_id, org_id, partner_org_id, display_name, created_datetime, \
+                     created_datetime_epoch, created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    self.k
+                ),
+                (&id, org_id, partner_org_id, display_name, now, epoch, &actor.actor_id),
+            )
+            .map_err(dbe)?;
+        self.snapshot(&mut t, "counterparties", &id, "insert", &audit_id, actor)?;
+        t.tx.commit().map_err(dbe)?;
+        Ok(id)
+    }
+
+    /// Sets a counterparty's status (`active`, `suspended`, `offboarded`).
+    pub fn set_counterparty_status(
+        &self,
+        counterparty_id: &str,
+        status: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        if !["active", "suspended", "offboarded"].contains(&status) || reason.trim().is_empty() {
+            return Err(ProvisioningError::Invalid("status or reason"));
+        }
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let k = &self.k;
+        let row: Option<(Option<String>, String)> = t
+            .tx
+            .exec_first(format!("SELECT org_id, status FROM {k}.counterparties WHERE counterparty_id = ? FOR UPDATE"), (counterparty_id,))
+            .map_err(dbe)?;
+        let (org, from) = row.ok_or(ProvisioningError::NotFound("counterparty"))?;
+        if from == "offboarded" {
+            return Err(ProvisioningError::Transition(
+                "an offboarded counterparty cannot change status",
+            ));
+        }
+        let mut ev = Event::new("counterparty_status_changed");
+        ev.org_id = org.as_deref();
+        ev.target_table = Some("counterparties");
+        ev.target_id = Some(counterparty_id);
+        ev.old_value = Some(&from);
+        ev.new_value = Some(status);
+        ev.details = serde_json::json!({ "reason": reason });
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        t.tx
+            .exec_drop(
+                format!(
+                    "UPDATE {k}.counterparties SET status = ?, record_version = record_version + 1, last_updated_datetime = ?, \
+                     last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? WHERE counterparty_id = ?"
+                ),
+                (status, now, epoch, &actor.actor_id, counterparty_id),
+            )
+            .map_err(dbe)?;
+        self.snapshot(
+            &mut t,
+            "counterparties",
+            counterparty_id,
+            "update",
+            &audit_id,
+            actor,
+        )?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    /// Registers a partner's public keys (`key_owner = 'counterparty'`).
+    pub fn import_counterparty_keys(
+        &self,
+        req: &CounterpartyKeyImport,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        validate_key_label(&req.key_label).map_err(|_| ProvisioningError::Invalid("key_label"))?;
+        if req.key_version == 0 || (req.encryption.is_none() && req.signature.is_none()) {
+            return Err(ProvisioningError::Invalid("key_version or keys"));
+        }
+        let provider = self.secrets.provider_id().to_owned();
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let enc = match &req.encryption {
+            Some((cipher, kem, public)) => Some((
+                self.algorithm_id(&mut conn, cipher, &["cipher"])?,
+                self.algorithm_id(&mut conn, kem, &["kem"])?,
+                self.secrets.store("public_key", kem, public)?,
+                hex(&Sha256::digest(public)),
+            )),
+            None => None,
+        };
+        let sig = match &req.signature {
+            Some((alg, public)) => Some((
+                self.algorithm_id(&mut conn, alg, &["signature"])?,
+                self.secrets.store("public_key", alg, public)?,
+                hex(&Sha256::digest(public)),
+            )),
+            None => None,
+        };
+        let mut t = self.open(&mut conn)?;
+        let k = self.k.clone();
+        let org: Option<Option<String>> =
+            t.tx.exec_first(
+                format!(
+                    "SELECT org_id FROM {k}.counterparties WHERE counterparty_id = ? FOR UPDATE"
+                ),
+                (&req.counterparty_id,),
+            )
+            .map_err(dbe)?;
+        let org = org.ok_or(ProvisioningError::NotFound("counterparty"))?;
+        let mut ev = Event::new("counterparty_key_imported");
+        ev.org_id = org.as_deref();
+        ev.key_label = Some(&req.key_label);
+        ev.key_version = Some(req.key_version);
+        ev.target_table = Some("counterparties");
+        ev.target_id = Some(&req.counterparty_id);
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        if let Some((cipher_id, kem_id, pub_ref, fp)) = enc {
+            let id = self.uuid()?;
+            let params: Vec<mysql::Value> = vec![
+                id.as_str().into(),
+                org.as_deref().into(),
+                req.key_label.as_str().into(),
+                req.key_version.into(),
+                req.counterparty_id.as_str().into(),
+                cipher_id.into(),
+                kem_id.into(),
+                provider.as_str().into(),
+                pub_ref.into(),
+                fp.into(),
+                now.as_str().into(),
+                epoch.into(),
+                actor.actor_id.as_str().into(),
+            ];
+            t.tx
+                .exec_drop(
+                    format!(
+                        "INSERT INTO {k}.message_encryption_keys (mek_id, org_id, key_label, key_version, key_owner, counterparty_id, \
+                         encryption_algorithm_id, kem_algorithm_id, secret_store_provider, public_key_ref, public_key_fingerprint, \
+                         created_datetime, created_datetime_epoch, created_by_sm_memb_id) \
+                         VALUES (?, ?, ?, ?, 'counterparty', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    params,
+                )
+                .map_err(dbe)?;
+            self.snapshot(
+                &mut t,
+                "message_encryption_keys",
+                &id,
+                "insert",
+                &audit_id,
+                actor,
+            )?;
+        }
+        if let Some((alg_id, pub_ref, fp)) = sig {
+            let id = self.uuid()?;
+            let params: Vec<mysql::Value> = vec![
+                id.as_str().into(),
+                org.as_deref().into(),
+                req.key_label.as_str().into(),
+                req.key_version.into(),
+                req.counterparty_id.as_str().into(),
+                alg_id.into(),
+                provider.as_str().into(),
+                pub_ref.into(),
+                fp.into(),
+                now.as_str().into(),
+                epoch.into(),
+                actor.actor_id.as_str().into(),
+            ];
+            t.tx
+                .exec_drop(
+                    format!(
+                        "INSERT INTO {k}.message_digital_signature_keys (mdsk_id, org_id, key_label, key_version, key_owner, \
+                         counterparty_id, ds_algorithm_id, secret_store_provider, verification_key_ref, public_key_fingerprint, \
+                         created_datetime, created_datetime_epoch, created_by_sm_memb_id) \
+                         VALUES (?, ?, ?, ?, 'counterparty', ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    params,
+                )
+                .map_err(dbe)?;
+            self.snapshot(
+                &mut t,
+                "message_digital_signature_keys",
+                &id,
+                "insert",
+                &audit_id,
+                actor,
+            )?;
+        }
+        t.tx.commit().map_err(dbe)
+    }
+
+    // ------------------------------------------------------------------------- policies
+
+    /// Inserts or updates a field policy.
+    pub fn upsert_field_policy(
+        &self,
+        p: &FieldPolicySpec,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        validate_key_label(&p.key_label).map_err(|_| ProvisioningError::Invalid("key_label"))?;
+        let compound = if p.compound_columns.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&p.compound_columns)
+                    .map_err(|_| ProvisioningError::Invalid("compound_columns"))?,
+            )
+        };
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let k = self.k.clone();
+        let existing: Option<String> = t
+            .tx
+            .exec_first(
+                format!("SELECT field_policy_id FROM {k}.field_crypto_policies WHERE service_name = ? AND table_name = ? AND column_name = ? FOR UPDATE"),
+                (&p.service_name, &p.table_name, &p.column_name),
+            )
+            .map_err(dbe)?;
+        let id = match &existing {
+            Some(id) => id.clone(),
+            None => self.uuid()?,
+        };
+        let mut ev = Event::new("field_policy_changed");
+        ev.key_label = Some(&p.key_label);
+        ev.target_table = Some("field_crypto_policies");
+        ev.target_id = Some(&id);
+        ev.new_value = Some(&p.classification);
+        ev.details = serde_json::json!({
+            "service_name": p.service_name, "table_name": p.table_name, "column_name": p.column_name,
+            "blind_index_mode": p.blind_index_mode, "data_subject_scope": p.data_subject_scope, "active": p.active,
+        });
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        let scope = if p.data_subject_scope {
+            "data_subject"
+        } else {
+            "purpose"
+        };
+        let status = if p.active { "active" } else { "retired" };
+        let (sql, change) = if existing.is_some() {
+            (
+                format!(
+                    "UPDATE {k}.field_crypto_policies SET classification = ?, key_label = ?, key_scope = ?, blind_index_mode = ?, \
+                     compound_bi_columns_json = ?, normalization_rule = ?, status = ?, record_version = record_version + 1, \
+                     last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? WHERE field_policy_id = ?"
+                ),
+                "update",
+            )
+        } else {
+            (
+                format!(
+                    "INSERT INTO {k}.field_crypto_policies (classification, key_label, key_scope, blind_index_mode, compound_bi_columns_json, \
+                     normalization_rule, status, created_datetime, created_datetime_epoch, created_by_sm_memb_id, field_policy_id, \
+                     service_name, table_name, column_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                "insert",
+            )
+        };
+        let mut params: Vec<mysql::Value> = vec![
+            p.classification.as_str().into(),
+            p.key_label.as_str().into(),
+            scope.into(),
+            p.blind_index_mode.as_str().into(),
+            compound.into(),
+            p.normalization_rule.as_deref().into(),
+            status.into(),
+            now.into(),
+            epoch.into(),
+            actor.actor_id.as_str().into(),
+            id.as_str().into(),
+        ];
+        if existing.is_none() {
+            params.extend([
+                p.service_name.as_str().into(),
+                p.table_name.as_str().into(),
+                p.column_name.as_str().into(),
+            ]);
+        }
+        t.tx.exec_drop(sql, params).map_err(dbe)?;
+        self.snapshot(
+            &mut t,
+            "field_crypto_policies",
+            &id,
+            change,
+            &audit_id,
+            actor,
+        )?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    /// Inserts or updates a wire channel policy.
+    pub fn upsert_wire_channel_policy(
+        &self,
+        p: &WirePolicySpec,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        opt_uuid(p.org_id.as_deref(), "org_id")?;
+        opt_uuid(p.counterparty_id.as_deref(), "counterparty_id")?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let k = self.k.clone();
+        let existing: Option<String> = t
+            .tx
+            .exec_first(
+                format!("SELECT wire_policy_id FROM {k}.wire_channel_policies WHERE org_id <=> ? AND counterparty_id <=> ? AND channel = ? FOR UPDATE"),
+                (p.org_id.as_deref(), p.counterparty_id.as_deref(), &p.channel),
+            )
+            .map_err(dbe)?;
+        let id = match &existing {
+            Some(id) => id.clone(),
+            None => self.uuid()?,
+        };
+        let mut ev = Event::new("wire_policy_changed");
+        ev.org_id = p.org_id.as_deref();
+        ev.target_table = Some("wire_channel_policies");
+        ev.target_id = Some(&id);
+        ev.new_value = Some(&p.direction);
+        ev.details = serde_json::json!({
+            "channel": p.channel, "counterparty_id": p.counterparty_id, "signer_key_label": p.signer_key_label,
+            "recipient_key_label": p.recipient_key_label, "replay_window_seconds": p.replay_window_seconds, "enabled": p.enabled,
+        });
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        let mut params: Vec<mysql::Value> = vec![
+            p.direction.as_str().into(),
+            p.signer_key_label.as_str().into(),
+            p.recipient_key_label.as_str().into(),
+            p.replay_window_seconds.into(),
+            p.enabled.into(),
+            now.into(),
+            epoch.into(),
+            actor.actor_id.as_str().into(),
+            id.as_str().into(),
+        ];
+        let (sql, change) = if existing.is_some() {
+            (
+                format!(
+                    "UPDATE {k}.wire_channel_policies SET direction = ?, signer_key_label = ?, recipient_key_label = ?, \
+                     replay_window_seconds = ?, enabled = ?, record_version = record_version + 1, last_updated_datetime = ?, \
+                     last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? WHERE wire_policy_id = ?"
+                ),
+                "update",
+            )
+        } else {
+            params.extend([
+                p.org_id.as_deref().into(),
+                p.counterparty_id.as_deref().into(),
+                p.channel.as_str().into(),
+            ]);
+            (
+                format!(
+                    "INSERT INTO {k}.wire_channel_policies (direction, signer_key_label, recipient_key_label, replay_window_seconds, \
+                     enabled, created_datetime, created_datetime_epoch, created_by_sm_memb_id, wire_policy_id, org_id, counterparty_id, \
+                     channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                "insert",
+            )
+        };
+        t.tx.exec_drop(sql, params).map_err(dbe)?;
+        self.snapshot(
+            &mut t,
+            "wire_channel_policies",
+            &id,
+            change,
+            &audit_id,
+            actor,
+        )?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    // ------------------------------------------------------------------------- rotation jobs
+
+    /// Plans a rotation from `from_version` to `to_version` (both must exist; the target must be
+    /// active). Returns the `rotation_job_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_rotation(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        from_version: u32,
+        to_version: u32,
+        source_replica_ref: &str,
+        target_database_ref: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<String> {
+        Self::check_actor(actor)?;
+        if to_version <= from_version
+            || source_replica_ref.trim().is_empty()
+            || target_database_ref.trim().is_empty()
+        {
+            return Err(ProvisioningError::Invalid("versions or references"));
+        }
+        let id = self.uuid()?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let target = Binding {
+            org_id: org_id.map(Into::into),
+            key_label: key_label.into(),
+            key_version: to_version,
+        };
+        let from = Binding {
+            key_version: from_version,
+            ..target.clone()
+        };
+        if self.lock_status(&mut t, &target)? != "active" {
+            return Err(ProvisioningError::Transition(
+                "the target version must be active",
+            ));
+        }
+        self.lock_status(&mut t, &from)?;
+        let mut ev = Event::new("rotation_planned");
+        ev.org_id = org_id;
+        ev.key_label = Some(key_label);
+        ev.key_version = Some(to_version);
+        ev.target_table = Some("rotation_jobs");
+        ev.target_id = Some(&id);
+        ev.new_value = Some("planned");
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        let params: Vec<mysql::Value> = vec![
+            id.as_str().into(),
+            org_id.into(),
+            key_label.into(),
+            from_version.into(),
+            to_version.into(),
+            source_replica_ref.into(),
+            target_database_ref.into(),
+            actor.actor_id.as_str().into(),
+            now.into(),
+            epoch.into(),
+        ];
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {}.rotation_jobs (rotation_job_id, org_id, key_label, from_key_version, to_key_version, \
+                     source_replica_ref, target_database_ref, triggered_by_sm_memb_id, created_datetime, created_datetime_epoch) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    self.k
+                ),
+                params,
+            )
+            .map_err(dbe)?;
+        self.snapshot(&mut t, "rotation_jobs", &id, "insert", &audit_id, actor)?;
+        t.tx.commit().map_err(dbe)?;
+        Ok(id)
+    }
+
+    /// Moves a rotation job between states, enforcing the allowed order; returns the job's
+    /// (org, label, from, to, triggered_by).
+    fn move_job(
+        &self,
+        t: &mut Tx<'_>,
+        job_id: &str,
+        from_states: &[&str],
+        to: &str,
+        actor: &ActorContext,
+        approve: bool,
+    ) -> ProvisioningResult<(Option<String>, String, u32, u32)> {
+        let k = self.k.clone();
+        let row: Option<(Option<String>, String, u32, u32, String, String)> = t
+            .tx
+            .exec_first(
+                format!(
+                    "SELECT org_id, key_label, from_key_version, to_key_version, state, triggered_by_sm_memb_id \
+                     FROM {k}.rotation_jobs WHERE rotation_job_id = ? FOR UPDATE"
+                ),
+                (job_id,),
+            )
+            .map_err(dbe)?;
+        let (org, label, from_v, to_v, state, triggered_by) =
+            row.ok_or(ProvisioningError::NotFound("rotation job"))?;
+        if !from_states.contains(&state.as_str()) {
+            return Err(ProvisioningError::Transition(
+                "rotation job is not in a state that allows this step",
+            ));
+        }
+        if approve && triggered_by == actor.actor_id {
+            return Err(ProvisioningError::SameActor);
+        }
+        let mut ev = Event::new("rotation_state_changed");
+        ev.org_id = org.as_deref();
+        ev.key_label = Some(&label);
+        ev.key_version = Some(to_v);
+        ev.target_table = Some("rotation_jobs");
+        ev.target_id = Some(job_id);
+        ev.old_value = Some(&state);
+        ev.new_value = Some(to);
+        let audit_id = self.audit(t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        let approver = if approve {
+            Some(actor.actor_id.as_str())
+        } else {
+            None
+        };
+        let started = (to == "running").then(|| now.clone());
+        let finished = matches!(to, "cut_over" | "failed" | "cancelled").then(|| now.clone());
+        t.tx
+            .exec_drop(
+                format!(
+                    "UPDATE {k}.rotation_jobs SET state = ?, approved_by_sm_memb_id = COALESCE(?, approved_by_sm_memb_id), \
+                     started_datetime = COALESCE(?, started_datetime), finished_datetime = COALESCE(?, finished_datetime), \
+                     record_version = record_version + 1, last_updated_datetime = ?, last_updated_datetime_epoch = ? \
+                     WHERE rotation_job_id = ?"
+                ),
+                (to, approver, started, finished, &now, epoch, job_id),
+            )
+            .map_err(dbe)?;
+        self.snapshot(t, "rotation_jobs", job_id, "update", &audit_id, actor)?;
+        Ok((org, label, from_v, to_v))
+    }
+
+    fn job_step(
+        &self,
+        job_id: &str,
+        from_states: &[&str],
+        to: &str,
+        actor: &ActorContext,
+        approve: bool,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        self.move_job(&mut t, job_id, from_states, to, actor, approve)?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    /// Approves a planned rotation. The approver must differ from the person who planned it.
+    pub fn approve_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
+        self.job_step(job_id, &["planned"], "approved", actor, true)
+    }
+
+    /// Marks an approved rotation as running (the re-encryption from replica to target starts).
+    pub fn start_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
+        self.job_step(job_id, &["approved"], "running", actor, false)
+    }
+
+    /// Cancels a rotation that has not been cut over.
+    pub fn cancel_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
+        self.job_step(
+            job_id,
+            &[
+                "planned",
+                "approved",
+                "running",
+                "validating",
+                "ready_for_cutover",
+                "failed",
+            ],
+            "cancelled",
+            actor,
+            false,
+        )
+    }
+
+    /// Records one validation check (never plaintext in `details`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_validation(
+        &self,
+        job_id: &str,
+        check_type: &str,
+        table_name: Option<&str>,
+        expected: Option<&str>,
+        actual: Option<&str>,
+        passed: bool,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let state: Option<String> =
+            t.tx.exec_first(
+                format!(
+                    "SELECT state FROM {}.rotation_jobs WHERE rotation_job_id = ? FOR UPDATE",
+                    self.k
+                ),
+                (job_id,),
+            )
+            .map_err(dbe)?;
+        match state.as_deref() {
+            Some("running") => {
+                self.move_job(&mut t, job_id, &["running"], "validating", actor, false)?;
+            }
+            Some("validating") => {}
+            Some(_) => {
+                return Err(ProvisioningError::Transition(
+                    "validation is recorded while running or validating",
+                ));
+            }
+            None => return Err(ProvisioningError::NotFound("rotation job")),
+        }
+        let params: Vec<mysql::Value> = vec![
+            self.uuid()?.into(),
+            job_id.into(),
+            check_type.into(),
+            table_name.into(),
+            expected.into(),
+            actual.into(),
+            passed.into(),
+            time::datetime(t.now_ms).into(),
+            actor.actor_id.as_str().into(),
+        ];
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {}.rotation_validation_results (validation_result_id, rotation_job_id, check_type, table_name, \
+                     expected_value, actual_value, passed, checked_datetime, checked_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    self.k
+                ),
+                params,
+            )
+            .map_err(dbe)?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    /// Concludes validation: `ready_for_cutover` if at least one check was recorded and all
+    /// passed, otherwise `failed`. Returns whether the job is ready.
+    pub fn complete_validation(
+        &self,
+        job_id: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<bool> {
+        Self::check_actor(actor)?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let counts: Option<(u64, Option<u64>)> = t
+            .tx
+            .exec_first(
+                format!("SELECT COUNT(*), SUM(passed = 0) FROM {}.rotation_validation_results WHERE rotation_job_id = ?", self.k),
+                (job_id,),
+            )
+            .map_err(dbe)?;
+        let (total, failed) = counts.unwrap_or((0, None));
+        let ready = total > 0 && failed.unwrap_or(0) == 0;
+        self.move_job(
+            &mut t,
+            job_id,
+            &["validating"],
+            if ready { "ready_for_cutover" } else { "failed" },
+            actor,
+            false,
+        )?;
+        t.tx.commit().map_err(dbe)?;
+        Ok(ready)
+    }
+
+    /// Cuts over after validation passed: the job becomes `cut_over` and the old version
+    /// `disabled`, in one transaction.
+    pub fn cut_over(
+        &self,
+        job_id: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let (org, label, from_v, _) = self.move_job(
+            &mut t,
+            job_id,
+            &["ready_for_cutover"],
+            "cut_over",
+            actor,
+            false,
+        )?;
+        let old = Binding {
+            org_id: org,
+            key_label: label,
+            key_version: from_v,
+        };
+        let status = self.lock_status(&mut t, &old)?;
+        if status == "verify_decrypt_only" {
+            self.set_status(&mut t, &old, &status, "disabled", reason, actor)?;
+        }
+        t.tx.commit().map_err(dbe)
+    }
+
+    // ------------------------------------------------------------------------- audit chain
+
+    /// Verifies the whole audit chain from its first event: every `row_hash` is recomputed from
+    /// the stored fields, each event links to the previous one, the last event matches the head,
+    /// and no event is missing. Returns the number of events.
+    pub fn verify_audit_chain(&self) -> ProvisioningResult<u64> {
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<u32>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let k = &self.k;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let head: Option<String> = conn
+            .exec_first(
+                format!("SELECT last_row_hash FROM {k}.audit_chain_head WHERE chain_name = ?"),
+                (CHAIN,),
+            )
+            .map_err(dbe)?;
+        let head = unhex32(&head.ok_or(ProvisioningError::NotFound("audit_chain_head"))?)?;
+        let total: Option<u64> = conn
+            .exec_first(
+                format!("SELECT COUNT(*) FROM {k}.key_lifecycle_audit_log"),
+                (),
+            )
+            .map_err(dbe)?;
+        let sql = format!(
+            "SELECT audit_event_id, event_type, org_id, key_label, key_version, target_table, target_id, old_value, new_value, \
+             request_ref, CAST(details_json AS CHAR), actor_sm_memb_id FROM {k}.key_lifecycle_audit_log WHERE prev_row_hash = ?"
+        );
+        let mut prev = GENESIS;
+        let mut count: u64 = 0;
+        loop {
+            let row: Option<Row> = conn.exec_first(&sql, (hex(&prev),)).map_err(dbe)?;
+            let Some(r) = row else { break };
+            let extra: Option<(i64, String)> = conn
+                .exec_first(format!("SELECT event_datetime_epoch, row_hash FROM {k}.key_lifecycle_audit_log WHERE audit_event_id = ?"), (&r.0,))
+                .map_err(dbe)?;
+            let (epoch, stored) =
+                extra.ok_or(ProvisioningError::Store("audit row vanished".into()))?;
+            let event = AuditEvent {
+                audit_event_id: &r.0,
+                event_type: &r.1,
+                org_id: r.2.as_deref(),
+                key_label: r.3.as_deref(),
+                key_version: r.4,
+                target_table: r.5.as_deref(),
+                target_id: r.6.as_deref(),
+                old_value: r.7.as_deref(),
+                new_value: r.8.as_deref(),
+                request_ref: r.9.as_deref(),
+                details_json: r.10.as_deref(),
+                actor: &r.11,
+                event_datetime_epoch: u64::try_from(epoch)
+                    .map_err(|_| ProvisioningError::Store("epoch".into()))?,
+            };
+            let computed = event
+                .row_hash(&prev)
+                .map_err(|_| ProvisioningError::Store("audit event encoding".into()))?;
+            if hex(&computed) != stored {
+                return Err(ProvisioningError::Store(format!(
+                    "audit event {} was altered",
+                    r.0
+                )));
+            }
+            prev = computed;
+            count = count.saturating_add(1);
+        }
+        if prev != head {
+            return Err(ProvisioningError::Store(
+                "the chain does not end at the recorded head".into(),
+            ));
+        }
+        if Some(count) != total {
+            return Err(ProvisioningError::Store("events outside the chain".into()));
+        }
+        Ok(count)
+    }
+}

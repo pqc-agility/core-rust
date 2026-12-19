@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub mod dev;
+pub mod provisioning;
 mod time;
 
 /// Connection settings. [`MySqlConfig::from_env`] reads them from the environment.
@@ -1061,6 +1062,7 @@ mod tests {
         for (name, src) in [
             ("lib.rs", include_str!("lib.rs")),
             ("dev.rs", include_str!("dev.rs")),
+            ("provisioning.rs", include_str!("provisioning.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

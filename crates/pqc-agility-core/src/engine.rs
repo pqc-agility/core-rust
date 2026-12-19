@@ -122,6 +122,16 @@ pub trait SecretKeyStore: Send + Sync {
     fn load(&self, reference: &str) -> StoreResult<Zeroizing<Vec<u8>>>;
 }
 
+/// Provisioning side of `ISecretKeyStore` (separate credential): stores and destroys material.
+pub trait SecretKeyWriter: Send + Sync {
+    /// The adapter id recorded in `secret_store_provider` (e.g., `hashicorp_vault`).
+    fn provider_id(&self) -> &str;
+    /// Stores material (`kind`: `symmetric_key`, `private_key`, `public_key`) and returns its reference.
+    fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String>;
+    /// Destroys the material behind a reference (key destruction); succeeds if already absent.
+    fn destroy(&self, reference: &str) -> StoreResult<()>;
+}
+
 /// `field_crypto_policies` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldPolicy {

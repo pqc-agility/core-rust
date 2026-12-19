@@ -12,14 +12,15 @@ use mysql::prelude::Queryable;
 use mysql::{Pool, TxOpts};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
-use pqc_agility_core::engine::{SecretKeyStore, StoreError, StoreResult};
+use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
 use pqc_agility_core::memory::{KeySetSpec, generate_key_material};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{db, ident, time};
 
-const PROVIDER_ID: &str = "dev_database_table";
+/// `secret_store_provider` of the development store (refused by the production profile).
+pub const PROVIDER_ID: &str = "dev_database_table";
 
 /// Key material in `dev_secret_store`; the reference is the `secret_id`.
 pub struct DevSecretStore {
@@ -76,6 +77,69 @@ impl DevSecretStore {
             )
             .map_err(db)?;
         Ok(id)
+    }
+}
+
+/// [`SecretKeyWriter`] over the development store (identifiers are UUIDv7 from the chain's
+/// random generator).
+pub struct DevSecretWriter {
+    store: Arc<DevSecretStore>,
+    chain: Arc<ProviderChain>,
+    delete: String,
+}
+
+impl std::fmt::Debug for DevSecretWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DevSecretWriter")
+    }
+}
+
+impl DevSecretWriter {
+    /// Writes to `store`; `schema` is the store's schema (normally `security_keys_dev`).
+    pub fn new(
+        store: Arc<DevSecretStore>,
+        chain: Arc<ProviderChain>,
+        schema: &str,
+    ) -> StoreResult<Self> {
+        let s = ident(schema)?;
+        Ok(Self {
+            store,
+            chain,
+            delete: format!("DELETE FROM {s}.dev_secret_store WHERE secret_id = ?"),
+        })
+    }
+}
+
+impl SecretKeyWriter for DevSecretWriter {
+    fn provider_id(&self) -> &str {
+        PROVIDER_ID
+    }
+
+    fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
+        let p = self
+            .chain
+            .provider(0)
+            .ok_or(StoreError("no provider".into()))?;
+        let r: [u8; 10] = p
+            .random_bytes(10)
+            .map_err(|_| StoreError("random".into()))?
+            .try_into()
+            .map_err(|_| StoreError("random".into()))?;
+        self.store.put(
+            kind,
+            algorithm,
+            material,
+            pqc_agility_core::ids::uuid_v7(time::now_ms(), &r),
+        )
+    }
+
+    fn destroy(&self, reference: &str) -> StoreResult<()> {
+        self.store
+            .pool
+            .get_conn()
+            .map_err(db)?
+            .exec_drop(&self.delete, (reference,))
+            .map_err(db)
     }
 }
 

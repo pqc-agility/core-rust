@@ -1,7 +1,7 @@
 -- Test users for crates/pqc-agility-store-mysql/tests (DISPOSABLE databases only; fixed test passwords).
 -- Each user holds exactly one of the roles defined in spec/schema/mysql/09_roles_and_grants.sql,
 -- plus the application-schema and development-store grants a deployment adds for itself.
-DROP USER IF EXISTS 'pqca_rt'@'%', 'pqca_prov'@'%', 'pqca_erase'@'%';
+DROP USER IF EXISTS 'pqca_rt'@'%', 'pqca_prov'@'%', 'pqca_erase'@'%', 'pqca_tamper'@'%';
 CREATE USER 'pqca_rt'@'%' IDENTIFIED BY 'rt-test-only';
 CREATE USER 'pqca_prov'@'%' IDENTIFIED BY 'prov-test-only';
 CREATE USER 'pqca_erase'@'%' IDENTIFIED BY 'erase-test-only';
@@ -16,4 +16,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `app_service_example`.`wire_replay_guard
 GRANT SELECT, INSERT, UPDATE ON `app_service_example`.`wire_sequence_state` TO 'pqca_rt'@'%';
 -- Development secret store: read by every service, written by the provisioner.
 GRANT SELECT ON `security_keys_dev`.`dev_secret_store` TO 'pqca_rt'@'%';
-GRANT SELECT, INSERT ON `security_keys_dev`.`dev_secret_store` TO 'pqca_prov'@'%';
+GRANT SELECT, INSERT, DELETE ON `security_keys_dev`.`dev_secret_store` TO 'pqca_prov'@'%';
+-- Test-only attacker with write access to the audit log, used to prove that chain verification
+-- detects an altered event (no role in 09_roles_and_grants.sql may modify the log).
+CREATE USER 'pqca_tamper'@'%' IDENTIFIED BY 'tamper-test-only';
+GRANT SELECT, UPDATE ON `security_keys`.`key_lifecycle_audit_log` TO 'pqca_tamper'@'%';
