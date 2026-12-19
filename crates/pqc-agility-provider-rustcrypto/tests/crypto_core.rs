@@ -643,6 +643,7 @@ mod wire_tests {
             window_ms: 300_000,
             last_sequence: Some(6),
             message_id_seen: false,
+            endpoint: None,
         }
     }
 

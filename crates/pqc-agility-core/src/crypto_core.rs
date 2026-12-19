@@ -321,6 +321,9 @@ pub struct WireOpenContext {
     pub last_sequence: Option<u64>,
     /// Whether the envelope's `message_id` is already in the replay store (`b2b`, `webhook`).
     pub message_id_seen: bool,
+    /// The endpoint the request actually arrived on (`b2b`, `webhook`); when given, it must equal
+    /// the signed `endpoint`, so an envelope cannot be replayed to another API operation.
+    pub endpoint: Option<String>,
 }
 
 /// An opened envelope. The caller records `message_id` and `sequence` in its replay store only now.
@@ -566,6 +569,9 @@ impl CryptoCore {
         let h = &env.header;
         // Step 2: the envelope is for this receiver and channel.
         if h.receiver_org_id != ctx.receiver_org_id || h.channel != ctx.channel {
+            return fail(Reason::ContextMismatch);
+        }
+        if ctx.endpoint.is_some() && ctx.endpoint != h.endpoint {
             return fail(Reason::ContextMismatch);
         }
         // Step 3: keys resolved for exactly the sender's and recipient's bindings, in a readable state.

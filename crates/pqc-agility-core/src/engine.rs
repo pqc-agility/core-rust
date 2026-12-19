@@ -8,8 +8,8 @@
 //!
 //! The ports are synchronous; asynchronous variants for Rust hosts follow the same contract.
 //! Covered in this release: database fields (Modes A and B; `purpose` key scope), standalone blind
-//! indexes, and log fields. Wire channel policies, data-subject keys (Mode C), and compound blind
-//! indexes are added next.
+//! indexes, log fields, and wire envelopes with channel policies, counterparty keys, and a replay
+//! store. Data-subject keys (Mode C), compound blind indexes, and engine-level files are added next.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,10 +22,11 @@ use crate::composite;
 use crate::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CoreResult, CryptoCore, CryptoError, EncryptionKey,
     EncryptionMode, FieldContext, KeyStatus, LogContext, ProtectedValue, Reason, ResolvedFieldKeys,
-    fail,
+    ResolvedWireKeys, WireOpenContext, WireOpened, fail,
 };
 use crate::hybrid;
 use crate::provider::KeyHandle;
+use crate::wire::{Channel, WireEnvelope, WireHeader};
 
 // ----------------------------------------------------------------------------- ports
 
@@ -152,6 +153,156 @@ impl Clock for SystemClock {
     }
 }
 
+/// A registered partner (`counterparties`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counterparty {
+    /// `counterparty_id`.
+    pub counterparty_id: String,
+    /// Holding tenant (`org_id`); `None` for application scope.
+    pub org_id: Option<String>,
+    /// The organization identifier the partner uses in `WIRE:v1` envelopes.
+    pub partner_org_id: String,
+    /// `status = active`.
+    pub active: bool,
+}
+
+/// Counterparty lookup and the partner's registered keys. Key records carry the binding
+/// (`partner_org_id`, `key_label`, `key_version`) that appears in envelopes.
+pub trait CounterpartyRepository: Send + Sync {
+    /// The counterparty a holding tenant registered for a partner organization identifier.
+    fn find_by_partner_org(
+        &self,
+        org_id: Option<&str>,
+        partner_org_id: &str,
+    ) -> StoreResult<Option<Counterparty>>;
+    /// A counterparty by identifier.
+    fn find(&self, counterparty_id: &str) -> StoreResult<Option<Counterparty>>;
+    /// The partner's `active` encryption key version for a label (outbound payload protection).
+    fn current_encryption_version(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+    ) -> StoreResult<Option<u32>>;
+    /// The partner's encryption key (KEM public key, or a shared symmetric key reference).
+    fn encryption_key(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+        key_version: u32,
+    ) -> StoreResult<Option<EncryptionKeyRecord>>;
+    /// The partner's signature public key (or a shared MAC key reference).
+    fn signature_key(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+        key_version: u32,
+    ) -> StoreResult<Option<SignatureKeyRecord>>;
+}
+
+/// `direction` of a wire channel policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDirection {
+    /// Receiving only.
+    Inbound,
+    /// Sending only.
+    Outbound,
+    /// Both.
+    Both,
+}
+
+/// `wire_channel_policies` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireChannelPolicy {
+    /// Direction.
+    pub direction: WireDirection,
+    /// Outbound: the own signing (or shared MAC) key label.
+    pub signer_key_label: String,
+    /// Outbound: the key protecting the payload (partner KEM key or shared key). Inbound: the own
+    /// key the envelope must name.
+    pub recipient_key_label: String,
+    /// Replay window.
+    pub replay_window_seconds: u32,
+    /// `enabled`.
+    pub enabled: bool,
+}
+
+/// `IWireChannelPolicyRepository`.
+pub trait WireChannelPolicyRepository: Send + Sync {
+    /// The policy for a tenant, counterparty (`None` = internal traffic), and channel.
+    fn find(
+        &self,
+        org_id: Option<&str>,
+        counterparty_id: Option<&str>,
+        channel: Channel,
+    ) -> StoreResult<Option<WireChannelPolicy>>;
+}
+
+/// `IReplayGuardStore`.
+pub trait ReplayGuardStore: Send + Sync {
+    /// Whether a `message_id` from a sender on a channel was already accepted.
+    fn seen(&self, sender_org_id: &str, channel: Channel, message_id: &str) -> StoreResult<bool>;
+    /// Records an accepted `message_id` until it leaves the replay window.
+    fn record(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        message_id: &str,
+        expires_at_ms: u64,
+    ) -> StoreResult<()>;
+    /// The last accepted sequence of a session and stream (stream 0 on WebSockets).
+    fn last_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+    ) -> StoreResult<Option<u64>>;
+    /// Atomically advances the sequence; returns `false` if `sequence` is not greater than the
+    /// stored value (a concurrent receiver accepted it or a later one first).
+    fn advance_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+        sequence: u64,
+    ) -> StoreResult<bool>;
+}
+
+/// An outbound message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireSendRequest {
+    /// Channel.
+    pub channel: Channel,
+    /// The sending organization (this tenant).
+    pub org_id: String,
+    /// The partner; `None` for internal server-to-server traffic.
+    pub counterparty_id: Option<String>,
+    /// Internal traffic only: the receiving organization (defaults to `org_id`).
+    pub internal_receiver_org_id: Option<String>,
+    /// Idempotency key or webhook identifier (`b2b`, `webhook`).
+    pub message_id: Option<String>,
+    /// `METHOD /path?query` (`b2b`, `webhook`).
+    pub endpoint: Option<String>,
+    /// Session (`ws`, `wt`).
+    pub session_id: Option<String>,
+    /// Stream (`wt`).
+    pub stream_id: Option<u64>,
+    /// Sequence (`ws`, `wt`).
+    pub sequence: Option<u64>,
+}
+
+/// How an inbound message arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireReceiveContext {
+    /// The channel it arrived on.
+    pub channel: Channel,
+    /// The receiving organization (this tenant).
+    pub org_id: String,
+    /// The endpoint it arrived on (`b2b`, `webhook`), as `METHOD /path?query`.
+    pub endpoint: Option<String>,
+}
+
 fn store(_: StoreError) -> CryptoError {
     CryptoError::new(Reason::StoreUnavailable)
 }
@@ -250,41 +401,7 @@ impl KeyResolver {
     }
 
     fn load(&self, binding: &Binding) -> CoreResult<ResolvedFieldKeys> {
-        let not_found = || CryptoError::new(Reason::KeyNotFound);
-        let enc = self
-            .metadata
-            .encryption_key(binding)
-            .map_err(store)?
-            .ok_or_else(not_found)?;
-        let sig = self
-            .metadata
-            .signature_key(binding)
-            .map_err(store)?
-            .ok_or_else(not_found)?;
         let bi = self.metadata.blind_index_key(binding).map_err(store)?;
-
-        let mode = match &enc.kem_algorithm {
-            None => {
-                let r = enc.secret_key_ref.as_deref().ok_or_else(not_found)?;
-                EncryptionMode::Symmetric(self.import(&enc.cipher, r, None)?)
-            }
-            Some(kem) => {
-                let public_key = enc.public_key.clone().ok_or_else(not_found)?;
-                let private_key = match enc.secret_key_ref.as_deref() {
-                    Some(r) => Some(self.import(kem, r, Some(&public_key))?),
-                    None => None,
-                };
-                EncryptionMode::Kem {
-                    algorithm: kem.clone(),
-                    public_key,
-                    private_key,
-                }
-            }
-        };
-        let secret = match sig.signing_key_ref.as_deref() {
-            Some(r) => Some(self.import(&sig.algorithm, r, sig.public_key.as_deref())?),
-            None => None,
-        };
         let blind_index = match bi {
             Some(b) => vec![BlindIndexKey {
                 key: self.import(&b.algorithm, &b.key_ref, None)?,
@@ -295,20 +412,73 @@ impl KeyResolver {
             None => Vec::new(),
         };
         Ok(ResolvedFieldKeys {
-            encryption: EncryptionKey {
-                binding: enc.binding,
-                status: enc.status,
-                cipher: enc.cipher,
-                mode,
-            },
-            authentication: AuthenticationKey {
-                binding: sig.binding,
-                status: sig.status,
-                algorithm: sig.algorithm,
-                secret,
-                public_key: sig.public_key,
-            },
+            encryption: self.own_encryption(binding)?,
+            authentication: self.own_authentication(binding)?,
             blind_index,
+        })
+    }
+
+    /// This deployment's encryption key for a binding (uncached).
+    pub fn own_encryption(&self, binding: &Binding) -> CoreResult<EncryptionKey> {
+        let rec = self
+            .metadata
+            .encryption_key(binding)
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        self.encryption_from(rec)
+    }
+
+    /// This deployment's signature or MAC key for a binding (uncached).
+    pub fn own_authentication(&self, binding: &Binding) -> CoreResult<AuthenticationKey> {
+        let rec = self
+            .metadata
+            .signature_key(binding)
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        self.authentication_from(rec)
+    }
+
+    /// Builds an encryption key from its metadata record (own or counterparty).
+    pub fn encryption_from(&self, rec: EncryptionKeyRecord) -> CoreResult<EncryptionKey> {
+        let not_found = || CryptoError::new(Reason::KeyNotFound);
+        let mode = match &rec.kem_algorithm {
+            None => {
+                let r = rec.secret_key_ref.as_deref().ok_or_else(not_found)?;
+                EncryptionMode::Symmetric(self.import(&rec.cipher, r, None)?)
+            }
+            Some(kem) => {
+                let public_key = rec.public_key.clone().ok_or_else(not_found)?;
+                let private_key = match rec.secret_key_ref.as_deref() {
+                    Some(r) => Some(self.import(kem, r, Some(&public_key))?),
+                    None => None,
+                };
+                EncryptionMode::Kem {
+                    algorithm: kem.clone(),
+                    public_key,
+                    private_key,
+                }
+            }
+        };
+        Ok(EncryptionKey {
+            binding: rec.binding,
+            status: rec.status,
+            cipher: rec.cipher,
+            mode,
+        })
+    }
+
+    /// Builds a signature or MAC key from its metadata record (own or counterparty).
+    pub fn authentication_from(&self, rec: SignatureKeyRecord) -> CoreResult<AuthenticationKey> {
+        let secret = match rec.signing_key_ref.as_deref() {
+            Some(r) => Some(self.import(&rec.algorithm, r, rec.public_key.as_deref())?),
+            None => None,
+        };
+        Ok(AuthenticationKey {
+            binding: rec.binding,
+            status: rec.status,
+            algorithm: rec.algorithm,
+            secret,
+            public_key: rec.public_key,
         })
     }
 
@@ -366,6 +536,19 @@ pub struct Engine {
     resolver: KeyResolver,
     metadata: Arc<dyn KeyMetadataRepository>,
     policies: Arc<dyn FieldPolicyRepository>,
+    clock: Arc<dyn Clock>,
+    wire: Option<WirePorts>,
+}
+
+/// Ports needed for wire envelopes.
+#[derive(Clone)]
+pub struct WirePorts {
+    /// Counterparties and their keys.
+    pub counterparties: Arc<dyn CounterpartyRepository>,
+    /// Wire channel policies.
+    pub policies: Arc<dyn WireChannelPolicyRepository>,
+    /// Replay store.
+    pub replay: Arc<dyn ReplayGuardStore>,
 }
 
 impl Engine {
@@ -386,12 +569,218 @@ impl Engine {
                 chain,
                 metadata.clone(),
                 secrets,
-                clock,
+                clock.clone(),
                 key_cache_ttl_seconds,
             ),
             metadata,
             policies,
+            clock,
+            wire: None,
         }
+    }
+
+    /// Enables wire envelopes.
+    pub fn with_wire(mut self, ports: WirePorts) -> Self {
+        self.wire = Some(ports);
+        self
+    }
+
+    fn wire_ports(&self) -> CoreResult<&WirePorts> {
+        self.wire
+            .as_ref()
+            .ok_or(CryptoError::new(Reason::PolicyNotSupported))
+    }
+
+    fn wire_policy(
+        &self,
+        org_id: &str,
+        counterparty_id: Option<&str>,
+        channel: Channel,
+        outbound: bool,
+    ) -> CoreResult<WireChannelPolicy> {
+        let p = self
+            .wire_ports()?
+            .policies
+            .find(Some(org_id), counterparty_id, channel)
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
+        let direction_ok = match p.direction {
+            WireDirection::Both => true,
+            WireDirection::Outbound => outbound,
+            WireDirection::Inbound => !outbound,
+        };
+        if !p.enabled || !direction_ok {
+            return fail(Reason::PolicyNotFound);
+        }
+        Ok(p)
+    }
+
+    /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
+    pub fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
+        let ports = self.wire_ports()?;
+        let policy = self.wire_policy(
+            &req.org_id,
+            req.counterparty_id.as_deref(),
+            req.channel,
+            true,
+        )?;
+        let signer = self
+            .resolver
+            .own_authentication(&self.current(Some(&req.org_id), &policy.signer_key_label)?)?;
+        let (receiver_org_id, recipient) = match &req.counterparty_id {
+            Some(cp_id) => {
+                let cp = ports
+                    .counterparties
+                    .find(cp_id)
+                    .map_err(store)?
+                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                if !cp.active || cp.org_id.as_deref() != Some(req.org_id.as_str()) {
+                    return fail(Reason::KeyStatusNotUsable);
+                }
+                let version = ports
+                    .counterparties
+                    .current_encryption_version(cp_id, &policy.recipient_key_label)
+                    .map_err(store)?
+                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                let rec = ports
+                    .counterparties
+                    .encryption_key(cp_id, &policy.recipient_key_label, version)
+                    .map_err(store)?
+                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                (cp.partner_org_id, self.resolver.encryption_from(rec)?)
+            }
+            None => {
+                let receiver = req
+                    .internal_receiver_org_id
+                    .clone()
+                    .unwrap_or_else(|| req.org_id.clone());
+                let key = self
+                    .resolver
+                    .own_encryption(&self.current(Some(&receiver), &policy.recipient_key_label)?)?;
+                (receiver, key)
+            }
+        };
+        let header = WireHeader {
+            channel: req.channel,
+            sender_org_id: req.org_id.clone(),
+            receiver_org_id,
+            signer_key_label: signer.binding.key_label.clone(),
+            signer_key_version: signer.binding.key_version,
+            recipient_key_label: recipient.binding.key_label.clone(),
+            recipient_key_version: recipient.binding.key_version,
+            message_id: req.message_id.clone(),
+            endpoint: req.endpoint.clone(),
+            session_id: req.session_id.clone(),
+            stream_id: req.stream_id,
+            sequence: req.sequence,
+            timestamp_epoch_ms: self.clock.now_epoch_ms(),
+        };
+        let keys = ResolvedWireKeys { signer, recipient };
+        Ok(self.core.seal_wire(&keys, &header, payload)?.to_json())
+    }
+
+    /// Opens an inbound envelope in the receiver order of Section 9.5. `message_id` and the new
+    /// `sequence` are recorded in the replay store only after verification and decryption succeed.
+    pub fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
+        let ports = self.wire_ports()?;
+        // Step 1: parse.
+        let env =
+            WireEnvelope::parse(json).map_err(|_| CryptoError::new(Reason::EnvelopeMalformed))?;
+        let h = &env.header;
+        if h.receiver_org_id != rx.org_id || h.channel != rx.channel {
+            return fail(Reason::ContextMismatch);
+        }
+        // Step 3: the sender is a registered counterparty (or this organization, for internal traffic).
+        let counterparty = if h.sender_org_id == rx.org_id {
+            None
+        } else {
+            let cp = ports
+                .counterparties
+                .find_by_partner_org(Some(&rx.org_id), &h.sender_org_id)
+                .map_err(store)?
+                .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+            if !cp.active {
+                return fail(Reason::KeyStatusNotUsable);
+            }
+            Some(cp)
+        };
+        let cp_id = counterparty.as_ref().map(|c| c.counterparty_id.as_str());
+        let policy = self.wire_policy(&rx.org_id, cp_id, rx.channel, false)?;
+        if h.recipient_key_label != policy.recipient_key_label {
+            return fail(Reason::BindingMismatch);
+        }
+        let signer = match cp_id {
+            Some(id) => {
+                let rec = ports
+                    .counterparties
+                    .signature_key(id, &h.signer_key_label, h.signer_key_version)
+                    .map_err(store)?
+                    .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                self.resolver.authentication_from(rec)?
+            }
+            None => self.resolver.own_authentication(&Binding {
+                org_id: Some(h.sender_org_id.clone()),
+                key_label: h.signer_key_label.clone(),
+                key_version: h.signer_key_version,
+            })?,
+        };
+        let recipient = self.resolver.own_encryption(&Binding {
+            org_id: Some(h.receiver_org_id.clone()),
+            key_label: h.recipient_key_label.clone(),
+            key_version: h.recipient_key_version,
+        })?;
+        // Step 4: replay state.
+        let message_id_seen = match &h.message_id {
+            Some(id) => ports
+                .replay
+                .seen(&h.sender_org_id, h.channel, id)
+                .map_err(store)?,
+            None => false,
+        };
+        let stream = h.stream_id.unwrap_or(0);
+        let last_sequence = match &h.session_id {
+            Some(session) => ports
+                .replay
+                .last_sequence(&h.sender_org_id, h.channel, session, stream)
+                .map_err(store)?,
+            None => None,
+        };
+        let now = self.clock.now_epoch_ms();
+        let window_ms = u64::from(policy.replay_window_seconds).saturating_mul(1000);
+        let ctx = WireOpenContext {
+            receiver_org_id: rx.org_id.clone(),
+            channel: rx.channel,
+            now_epoch_ms: now,
+            window_ms,
+            last_sequence,
+            message_id_seen,
+            endpoint: rx.endpoint.clone(),
+        };
+        // Steps 2 and 5-6 (receiver, channel, bindings, freshness, signature, decryption).
+        let opened = self
+            .core
+            .open_wire(&ResolvedWireKeys { signer, recipient }, &env, &ctx)?;
+        // Step 7: record only after success.
+        if let Some(id) = &h.message_id {
+            ports
+                .replay
+                .record(
+                    &h.sender_org_id,
+                    h.channel,
+                    id,
+                    now.saturating_add(window_ms),
+                )
+                .map_err(store)?;
+        }
+        if let (Some(session), Some(seq)) = (&h.session_id, h.sequence)
+            && !ports
+                .replay
+                .advance_sequence(&h.sender_org_id, h.channel, session, stream, seq)
+                .map_err(store)?
+        {
+            return fail(Reason::SequenceNotIncreasing);
+        }
+        Ok(opened)
     }
 
     /// The key resolver (for cache invalidation after rotation or status changes).

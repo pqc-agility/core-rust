@@ -14,11 +14,13 @@ use crate::chain::{ProviderChain, Resolution};
 use crate::composite;
 use crate::crypto_core::{Binding, CoreResult, CryptoError, KeyStatus, Reason};
 use crate::engine::{
-    BlindIndexKeyRecord, EncryptionKeyRecord, FieldPolicy, FieldPolicyRepository,
-    KeyMetadataRepository, SecretKeyStore, SignatureKeyRecord, StoreError, StoreResult,
+    BlindIndexKeyRecord, Counterparty, CounterpartyRepository, EncryptionKeyRecord, FieldPolicy,
+    FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
+    SignatureKeyRecord, StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
 };
 use crate::hybrid;
 use crate::provider::{CryptoProvider, GeneratedKey};
+use crate::wire::Channel;
 
 #[derive(Default)]
 struct Inner {
@@ -27,6 +29,12 @@ struct Inner {
     blind_index: HashMap<Binding, BlindIndexKeyRecord>,
     secrets: HashMap<String, Zeroizing<Vec<u8>>>,
     policies: HashMap<(String, String, String), FieldPolicy>,
+    counterparties: HashMap<String, Counterparty>,
+    cp_encryption: HashMap<(String, String, u32), EncryptionKeyRecord>,
+    cp_signature: HashMap<(String, String, u32), SignatureKeyRecord>,
+    wire_policies: HashMap<(Option<String>, Option<String>, &'static str), WireChannelPolicy>,
+    replay_ids: HashMap<(String, &'static str, String), u64>,
+    sequences: HashMap<(String, &'static str, String, u64), u64>,
 }
 
 /// In-memory store implementing [`KeyMetadataRepository`], [`SecretKeyStore`], and [`FieldPolicyRepository`].
@@ -110,6 +118,59 @@ impl MemoryStore {
         if let Some(b) = blind_index {
             i.blind_index.insert(b.binding.clone(), b);
         }
+    }
+
+    /// Registers a counterparty.
+    pub fn put_counterparty(&self, counterparty: Counterparty) {
+        self.inner()
+            .counterparties
+            .insert(counterparty.counterparty_id.clone(), counterparty);
+    }
+
+    /// Registers a partner's encryption key (KEM public key, or a shared symmetric key reference).
+    pub fn put_counterparty_encryption_key(
+        &self,
+        counterparty_id: &str,
+        record: EncryptionKeyRecord,
+    ) {
+        let k = (
+            counterparty_id.to_owned(),
+            record.binding.key_label.clone(),
+            record.binding.key_version,
+        );
+        self.inner().cp_encryption.insert(k, record);
+    }
+
+    /// Registers a partner's signature public key (or a shared MAC key reference).
+    pub fn put_counterparty_signature_key(
+        &self,
+        counterparty_id: &str,
+        record: SignatureKeyRecord,
+    ) {
+        let k = (
+            counterparty_id.to_owned(),
+            record.binding.key_label.clone(),
+            record.binding.key_version,
+        );
+        self.inner().cp_signature.insert(k, record);
+    }
+
+    /// Adds or replaces a wire channel policy.
+    pub fn put_wire_policy(
+        &self,
+        org_id: Option<&str>,
+        counterparty_id: Option<&str>,
+        channel: Channel,
+        policy: WireChannelPolicy,
+    ) {
+        self.inner().wire_policies.insert(
+            (
+                org_id.map(Into::into),
+                counterparty_id.map(Into::into),
+                channel.as_str(),
+            ),
+            policy,
+        );
     }
 
     /// Generates and stores a lock-step key version set through the provider chain (development only).
@@ -270,5 +331,163 @@ impl FieldPolicyRepository for MemoryStore {
             .policies
             .get(&(service.into(), table.into(), column.into()))
             .cloned())
+    }
+}
+
+impl CounterpartyRepository for MemoryStore {
+    fn find_by_partner_org(
+        &self,
+        org_id: Option<&str>,
+        partner_org_id: &str,
+    ) -> StoreResult<Option<Counterparty>> {
+        Ok(self
+            .inner()
+            .counterparties
+            .values()
+            .find(|c| c.org_id.as_deref() == org_id && c.partner_org_id == partner_org_id)
+            .cloned())
+    }
+
+    fn find(&self, counterparty_id: &str) -> StoreResult<Option<Counterparty>> {
+        Ok(self.inner().counterparties.get(counterparty_id).cloned())
+    }
+
+    fn current_encryption_version(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+    ) -> StoreResult<Option<u32>> {
+        Ok(self
+            .inner()
+            .cp_encryption
+            .iter()
+            .filter(|((cp, label, _), r)| {
+                cp == counterparty_id && label == key_label && r.status == KeyStatus::Active
+            })
+            .map(|((_, _, v), _)| *v)
+            .max())
+    }
+
+    fn encryption_key(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+        key_version: u32,
+    ) -> StoreResult<Option<EncryptionKeyRecord>> {
+        Ok(self
+            .inner()
+            .cp_encryption
+            .get(&(
+                counterparty_id.to_owned(),
+                key_label.to_owned(),
+                key_version,
+            ))
+            .cloned())
+    }
+
+    fn signature_key(
+        &self,
+        counterparty_id: &str,
+        key_label: &str,
+        key_version: u32,
+    ) -> StoreResult<Option<SignatureKeyRecord>> {
+        Ok(self
+            .inner()
+            .cp_signature
+            .get(&(
+                counterparty_id.to_owned(),
+                key_label.to_owned(),
+                key_version,
+            ))
+            .cloned())
+    }
+}
+
+impl WireChannelPolicyRepository for MemoryStore {
+    fn find(
+        &self,
+        org_id: Option<&str>,
+        counterparty_id: Option<&str>,
+        channel: Channel,
+    ) -> StoreResult<Option<WireChannelPolicy>> {
+        Ok(self
+            .inner()
+            .wire_policies
+            .get(&(
+                org_id.map(Into::into),
+                counterparty_id.map(Into::into),
+                channel.as_str(),
+            ))
+            .cloned())
+    }
+}
+
+impl ReplayGuardStore for MemoryStore {
+    fn seen(&self, sender_org_id: &str, channel: Channel, message_id: &str) -> StoreResult<bool> {
+        Ok(self.inner().replay_ids.contains_key(&(
+            sender_org_id.to_owned(),
+            channel.as_str(),
+            message_id.to_owned(),
+        )))
+    }
+
+    fn record(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        message_id: &str,
+        expires_at_ms: u64,
+    ) -> StoreResult<()> {
+        self.inner().replay_ids.insert(
+            (
+                sender_org_id.to_owned(),
+                channel.as_str(),
+                message_id.to_owned(),
+            ),
+            expires_at_ms,
+        );
+        Ok(())
+    }
+
+    fn last_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+    ) -> StoreResult<Option<u64>> {
+        Ok(self
+            .inner()
+            .sequences
+            .get(&(
+                sender_org_id.to_owned(),
+                channel.as_str(),
+                session_id.to_owned(),
+                stream_id,
+            ))
+            .copied())
+    }
+
+    fn advance_sequence(
+        &self,
+        sender_org_id: &str,
+        channel: Channel,
+        session_id: &str,
+        stream_id: u64,
+        sequence: u64,
+    ) -> StoreResult<bool> {
+        let key = (
+            sender_org_id.to_owned(),
+            channel.as_str(),
+            session_id.to_owned(),
+            stream_id,
+        );
+        let mut i = self.inner();
+        // Compare-and-set under the lock: only a strictly greater sequence advances.
+        if i.sequences.get(&key).is_some_and(|last| sequence <= *last) {
+            return Ok(false);
+        }
+        i.sequences.insert(key, sequence);
+        Ok(true)
     }
 }
