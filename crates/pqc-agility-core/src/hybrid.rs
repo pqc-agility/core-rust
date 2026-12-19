@@ -39,6 +39,13 @@ struct HybridPrivateKey {
     classical: KeyHandle,
 }
 
+/// Names of the providers holding the post-quantum and classical private-key components.
+/// Private-key operations must use these providers; public-key operations may use any.
+pub fn component_providers(key: &KeyHandle) -> ProviderResult<(&'static str, &'static str)> {
+    let k = parts(key)?;
+    Ok((k.pq.provider(), k.classical.provider()))
+}
+
 fn parts(key: &KeyHandle) -> ProviderResult<&HybridPrivateKey> {
     key.material_for::<HybridPrivateKey>(CORE_PROVIDER, X25519_MLKEM768)
 }

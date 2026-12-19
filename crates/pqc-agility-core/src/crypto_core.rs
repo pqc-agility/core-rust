@@ -84,7 +84,7 @@ impl CryptoError {
     /// The only code callers see.
     pub const PUBLIC_CODE: &'static str = "CRYPTO_OPERATION_FAILED";
 
-    fn new(reason: Reason) -> Self {
+    pub(crate) fn new(reason: Reason) -> Self {
         Self { reason }
     }
 
@@ -120,9 +120,9 @@ impl From<crate::Error> for CryptoError {
     }
 }
 
-type CoreResult<T> = Result<T, CryptoError>;
+pub(crate) type CoreResult<T> = Result<T, CryptoError>;
 
-fn fail<T>(reason: Reason) -> CoreResult<T> {
+pub(crate) fn fail<T>(reason: Reason) -> CoreResult<T> {
     Err(CryptoError::new(reason))
 }
 
@@ -334,7 +334,22 @@ fn binding_of(org_id: &str, key_label: &str, key_version: u32) -> Binding {
     }
 }
 
-fn iv_len(cipher: &str) -> CoreResult<usize> {
+/// A data key: the stored symmetric key, or a per-value key derived through `KEM_DEK:v1`.
+pub(crate) enum DataKey<'k> {
+    Borrowed(&'k KeyHandle),
+    Owned(KeyHandle),
+}
+
+impl DataKey<'_> {
+    fn handle(&self) -> &KeyHandle {
+        match self {
+            DataKey::Borrowed(h) => h,
+            DataKey::Owned(h) => h,
+        }
+    }
+}
+
+pub(crate) fn iv_len(cipher: &str) -> CoreResult<usize> {
     match cipher {
         "AES-256-CTR" => Ok(16),
         "XCHACHA20" => Ok(24),
@@ -342,7 +357,7 @@ fn iv_len(cipher: &str) -> CoreResult<usize> {
     }
 }
 
-fn kem_ciphertext_len(kem: &str) -> CoreResult<usize> {
+pub(crate) fn kem_ciphertext_len(kem: &str) -> CoreResult<usize> {
     match kem {
         "ML-KEM-768" => Ok(1088),
         "ML-KEM-1024" => Ok(1568),
@@ -627,6 +642,12 @@ impl CryptoCore {
             .ok_or(CryptoError::new(Reason::ProviderUnavailable))
     }
 
+    fn named(&self, name: &str) -> CoreResult<&dyn CryptoProvider> {
+        self.chain
+            .by_name(name)
+            .ok_or(CryptoError::new(Reason::ProviderUnavailable))
+    }
+
     fn at(&self, index: usize) -> CoreResult<&dyn CryptoProvider> {
         self.chain
             .provider(index)
@@ -635,19 +656,14 @@ impl CryptoCore {
 
     // ------------------------------------------------------------------------- encryption
 
-    fn encrypt(&self, key: &EncryptionKey, plaintext: &[u8]) -> CoreResult<Parts> {
-        let iv_len = iv_len(&key.cipher)?;
+    /// The data key for writing: the symmetric key itself (Modes A, C), or a fresh `KEM_DEK:v1`
+    /// key from an encapsulation to the recipient public key (Mode B), with its KEM ciphertext.
+    pub(crate) fn data_key_for_write<'k>(
+        &self,
+        key: &'k EncryptionKey,
+    ) -> CoreResult<(Option<Vec<u8>>, DataKey<'k>)> {
         match &key.mode {
-            EncryptionMode::Symmetric(handle) => {
-                let p = self.owner(handle)?;
-                let iv = p.random_bytes(iv_len)?;
-                let ciphertext = p.encrypt(&key.cipher, handle, &iv, plaintext)?;
-                Ok(Parts {
-                    kem_ciphertext: None,
-                    iv,
-                    ciphertext,
-                })
-            }
+            EncryptionMode::Symmetric(handle) => Ok((None, DataKey::Borrowed(handle))),
             EncryptionMode::Kem {
                 algorithm,
                 public_key,
@@ -669,24 +685,24 @@ impl CryptoCore {
                         (e.ciphertext, dek)
                     }
                 };
-                let p = self.owner(&dek)?;
-                let iv = p.random_bytes(iv_len)?;
-                let ciphertext = p.encrypt(&key.cipher, &dek, &iv, plaintext)?;
-                Ok(Parts {
-                    kem_ciphertext: Some(kem_ciphertext),
-                    iv,
-                    ciphertext,
-                })
+                Ok((Some(kem_ciphertext), DataKey::Owned(dek)))
             }
         }
     }
 
-    /// Called only after the signature or MAC has verified.
-    fn decrypt(&self, key: &EncryptionKey, parts: &Parts) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let result = match &key.mode {
+    /// The data key for reading. Callers invoke this only after the signature or MAC has
+    /// verified, because Mode B decapsulates here.
+    pub(crate) fn data_key_for_read<'k>(
+        &self,
+        key: &'k EncryptionKey,
+        kem_ciphertext: Option<&[u8]>,
+    ) -> CoreResult<DataKey<'k>> {
+        match &key.mode {
             EncryptionMode::Symmetric(handle) => {
-                self.owner(handle)?
-                    .decrypt(&key.cipher, handle, &parts.iv, &parts.ciphertext)
+                if kem_ciphertext.is_some() {
+                    return fail(Reason::ValueMalformed);
+                }
+                Ok(DataKey::Borrowed(handle))
             }
             EncryptionMode::Kem {
                 algorithm,
@@ -696,33 +712,82 @@ impl CryptoCore {
                 let private_key = private_key
                     .as_ref()
                     .ok_or(CryptoError::new(Reason::AlgorithmMismatch))?;
-                let kem_ciphertext = parts
-                    .kem_ciphertext
-                    .as_deref()
-                    .ok_or(CryptoError::new(Reason::ValueMalformed))?;
+                let kem_ciphertext =
+                    kem_ciphertext.ok_or(CryptoError::new(Reason::ValueMalformed))?;
                 let ctx = kem_ctx(&key.binding, algorithm, public_key, kem_ciphertext);
-                let dek = match self.chain.resolve(algorithm)? {
+                let decapsulated = match self.chain.resolve(algorithm)? {
                     Resolution::Direct(_) => {
                         let p = self.owner(private_key)?;
-                        let z = p.kem_decapsulate(algorithm, private_key, kem_ciphertext)?;
-                        derive_dek_handle(p, &[&z], &ctx, &key.cipher)?
+                        p.kem_decapsulate(algorithm, private_key, kem_ciphertext)
+                            .and_then(|z| derive_dek_handle(p, &[&z], &ctx, &key.cipher))
                     }
-                    Resolution::Composed { pq, classical } => {
-                        let (pq, classical) = (self.at(pq)?, self.at(classical)?);
-                        let z = hybrid::decapsulate(pq, classical, private_key, kem_ciphertext)?;
-                        derive_dek_handle(pq, &z.ikm(), &ctx, &key.cipher)?
+                    Resolution::Composed { .. } => {
+                        // Private-key components are used by the providers that hold them.
+                        let (pq, classical) = hybrid::component_providers(private_key)?;
+                        let (pq, classical) = (self.named(pq)?, self.named(classical)?);
+                        hybrid::decapsulate(pq, classical, private_key, kem_ciphertext)
+                            .and_then(|z| derive_dek_handle(pq, &z.ikm(), &ctx, &key.cipher))
                     }
                 };
-                self.owner(&dek)?
-                    .decrypt(&key.cipher, &dek, &parts.iv, &parts.ciphertext)
+                decapsulated
+                    .map(DataKey::Owned)
+                    .map_err(|_| CryptoError::new(Reason::DecryptionFailed))
             }
-        };
-        result.map_err(|_| CryptoError::new(Reason::DecryptionFailed))
+        }
+    }
+
+    pub(crate) fn encrypt_with(
+        &self,
+        cipher: &str,
+        key: &DataKey<'_>,
+        iv: &[u8],
+        plaintext: &[u8],
+    ) -> CoreResult<Vec<u8>> {
+        let handle = key.handle();
+        Ok(self.owner(handle)?.encrypt(cipher, handle, iv, plaintext)?)
+    }
+
+    pub(crate) fn decrypt_with(
+        &self,
+        cipher: &str,
+        key: &DataKey<'_>,
+        iv: &[u8],
+        ciphertext: &[u8],
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let handle = key.handle();
+        self.owner(handle)?
+            .decrypt(cipher, handle, iv, ciphertext)
+            .map_err(|_| CryptoError::new(Reason::DecryptionFailed))
+    }
+
+    pub(crate) fn random(&self, key: &DataKey<'_>, length: usize) -> CoreResult<Vec<u8>> {
+        Ok(self.owner(key.handle())?.random_bytes(length)?)
+    }
+
+    fn encrypt(&self, key: &EncryptionKey, plaintext: &[u8]) -> CoreResult<Parts> {
+        let (kem_ciphertext, data_key) = self.data_key_for_write(key)?;
+        let iv = self.random(&data_key, iv_len(&key.cipher)?)?;
+        let ciphertext = self.encrypt_with(&key.cipher, &data_key, &iv, plaintext)?;
+        Ok(Parts {
+            kem_ciphertext,
+            iv,
+            ciphertext,
+        })
+    }
+
+    /// Called only after the signature or MAC has verified.
+    fn decrypt(&self, key: &EncryptionKey, parts: &Parts) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let data_key = self.data_key_for_read(key, parts.kem_ciphertext.as_deref())?;
+        self.decrypt_with(&key.cipher, &data_key, &parts.iv, &parts.ciphertext)
     }
 
     // ------------------------------------------------------------------------- authentication
 
-    fn authenticate(&self, key: &AuthenticationKey, input: &[u8]) -> CoreResult<Vec<u8>> {
+    pub(crate) fn authenticate(
+        &self,
+        key: &AuthenticationKey,
+        input: &[u8],
+    ) -> CoreResult<Vec<u8>> {
         let secret = key
             .secret
             .as_ref()
@@ -736,18 +801,27 @@ impl CryptoCore {
                     .owner(secret)?
                     .sign(&key.algorithm, secret, input, &[])?)
             }
-            Resolution::Composed { pq, classical } => Ok(composite::sign(
-                &key.algorithm,
-                self.at(pq)?,
-                self.at(classical)?,
-                secret,
-                input,
-                &[],
-            )?),
+            Resolution::Composed { .. } => {
+                // Private-key components are used by the providers that hold them.
+                let (pq, classical) = composite::component_providers(&key.algorithm, secret)?;
+                Ok(composite::sign(
+                    &key.algorithm,
+                    self.named(pq)?,
+                    self.named(classical)?,
+                    secret,
+                    input,
+                    &[],
+                )?)
+            }
         }
     }
 
-    fn verify(&self, key: &AuthenticationKey, input: &[u8], tag: &[u8]) -> CoreResult<()> {
+    pub(crate) fn verify(
+        &self,
+        key: &AuthenticationKey,
+        input: &[u8],
+        tag: &[u8],
+    ) -> CoreResult<()> {
         if is_mac(&key.algorithm) {
             let secret = key
                 .secret

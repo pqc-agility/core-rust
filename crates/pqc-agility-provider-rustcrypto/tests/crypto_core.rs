@@ -870,3 +870,314 @@ mod wire_tests {
         );
     }
 }
+
+// ----------------------------------------------------------------------------- files
+
+mod file_tests {
+    use super::*;
+    use pqc_agility_core::files::{self, SealedFile};
+
+    const FILE_ID: &str = "0190f1a2-7e10-7a11-9b22-0123456789ab";
+
+    fn data(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    /// Seals `plaintext` into a complete object.
+    fn seal(
+        f: &Fixture,
+        keys: &ResolvedFieldKeys,
+        plaintext: &[u8],
+        chunk_size: u32,
+    ) -> (Vec<u8>, SealedFile) {
+        let mut sealer = f.core.seal_file(keys, FILE_ID, chunk_size).unwrap();
+        let mut object = sealer.prefix().unwrap();
+        let chunks: Vec<&[u8]> = plaintext.chunks(chunk_size as usize).collect();
+        for (i, c) in chunks.iter().enumerate() {
+            object.extend_from_slice(&sealer.seal_chunk(c, i + 1 == chunks.len()).unwrap());
+        }
+        let sealed = sealer.finish().unwrap();
+        object.extend_from_slice(&sealed.suffix);
+        (object, sealed)
+    }
+
+    /// (prefix, body, footer) of an object, located the way a reader with ranged reads would.
+    fn split(object: &[u8]) -> (&[u8], &[u8], &[u8]) {
+        let prefix_len = files::prefix_len(&object[..8]).unwrap();
+        let footer_len = files::footer_len(&object[object.len() - 8..]).unwrap() as usize;
+        let footer_start = object.len() - 8 - footer_len;
+        (
+            &object[..prefix_len],
+            &object[prefix_len..footer_start],
+            &object[footer_start..object.len() - 8],
+        )
+    }
+
+    fn open_all(
+        f: &Fixture,
+        keys: &ResolvedFieldKeys,
+        object: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let (prefix, body, footer) = split(object);
+        let opener = f.core.open_file(keys, prefix, footer)?;
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for i in 0..opener.chunk_count() {
+            let (_, len) = opener.chunk_location(i)?;
+            let chunk = &body[offset..offset + len as usize];
+            out.extend_from_slice(&opener.open_chunk(i, chunk)?);
+            offset += len as usize;
+        }
+        Ok(out)
+    }
+
+    fn stream_verify(
+        f: &Fixture,
+        keys: &ResolvedFieldKeys,
+        object: &[u8],
+    ) -> Result<(), CryptoError> {
+        let (prefix, body, footer) = split(object);
+        let mut v = f.core.verify_file_stream(keys, prefix)?;
+        let size = v.chunk_size() as usize;
+        let chunks: Vec<&[u8]> = if body.is_empty() {
+            vec![&[][..]]
+        } else {
+            body.chunks(size).collect()
+        };
+        for (i, c) in chunks.iter().enumerate() {
+            v.update(c, i + 1 == chunks.len())?;
+        }
+        v.finish(footer)
+    }
+
+    #[test]
+    fn round_trips_at_chunk_boundaries() {
+        let f = Fixture::new();
+        let (w, r) = f.keys(1, "HMAC-SHA512", None);
+        for n in [0usize, 1, 63, 64, 65, 128, 1000] {
+            let plaintext = data(n);
+            let (object, sealed) = seal(&f, &w, &plaintext, 64);
+            assert_eq!(sealed.plaintext_length, n as u64);
+            assert_eq!(
+                sealed.chunk_count,
+                (n.max(1)).div_ceil(64) as u64,
+                "size {n}"
+            );
+            assert_eq!(open_all(&f, &r, &object).unwrap(), plaintext, "size {n}");
+            stream_verify(&f, &r, &object).unwrap();
+        }
+    }
+
+    #[test]
+    fn chunk_counters_continue_the_stream() {
+        let f = Fixture::new();
+        let (w, r) = f.keys(1, "HMAC-SHA512", None);
+        let plaintext = data(1000);
+        let (object, _) = seal(&f, &w, &plaintext, 64);
+        let (prefix, body, _) = split(&object);
+        let header = files::parse_prefix(prefix).unwrap();
+        // The concatenated chunks equal one AES-256-CTR pass over the whole file from the base IV.
+        let EncryptionMode::Symmetric(key) = &r.encryption.mode else {
+            panic!("Mode A expected")
+        };
+        let one_shot = f
+            .aws
+            .encrypt("AES-256-CTR", key, &header.base_iv, &plaintext)
+            .unwrap();
+        assert_eq!(body, one_shot.as_slice());
+    }
+
+    #[test]
+    fn mode_b_and_hybrid_files() {
+        let f = Fixture::new();
+        for (sig, kem) in [
+            ("ML-DSA-65", "ML-KEM-768"),
+            (composite::MLDSA65_ED25519_SHA512, hybrid::X25519_MLKEM768),
+        ] {
+            let (w, r) = f.keys(1, sig, Some(kem));
+            let plaintext = data(300);
+            let (object, _) = seal(&f, &w, &plaintext, 128);
+            assert_eq!(open_all(&f, &r, &object).unwrap(), plaintext, "{kem}");
+            // The writer holds only the public key and cannot open the file.
+            let (prefix, _, footer) = split(&object);
+            assert!(f.core.open_file(&w, prefix, footer).is_err());
+        }
+    }
+
+    #[test]
+    fn ranged_reads_open_only_the_covering_chunks() {
+        let f = Fixture::new();
+        let (w, r) = f.keys(1, "ML-DSA-65", None);
+        let plaintext = data(1000);
+        let (object, _) = seal(&f, &w, &plaintext, 64);
+        let (prefix, _, footer) = split(&object);
+        let opener = f.core.open_file(&r, prefix, footer).unwrap();
+        let (offset, length) = (100u64, 300u64);
+        let (first, last) = opener.chunks_for_range(offset, length).unwrap();
+        assert_eq!((first, last), (1, 6));
+        let mut out = Vec::new();
+        for i in first..=last {
+            let (pos, len) = opener.chunk_location(i).unwrap();
+            out.extend_from_slice(
+                &opener
+                    .open_chunk(i, &object[pos as usize..(pos + len) as usize])
+                    .unwrap(),
+            );
+        }
+        let start = (offset - first * 64) as usize;
+        assert_eq!(&out[start..start + length as usize], &plaintext[100..400]);
+        assert!(opener.chunks_for_range(900, 101).is_err(), "past the end");
+    }
+
+    #[test]
+    fn tampering_is_rejected_before_release() {
+        let f = Fixture::new();
+        let (w, r) = f.keys(1, "ML-DSA-65", Some("ML-KEM-768"));
+        let plaintext = data(500);
+        let (object, _) = seal(&f, &w, &plaintext, 64);
+        let (prefix, body, footer) = split(&object);
+        let before = f.counts();
+
+        // A changed header (base IV, cross-checked fields) fails the file signature before decapsulation.
+        let mut p = prefix.to_vec();
+        let n = p.len();
+        p[n - 1] ^= 1;
+        assert!(f.core.open_file(&r, &p, footer).is_err(), "header byte");
+        // A changed footer (signature, chunk hash, totals) fails before decapsulation.
+        for i in [footer.len() - 1, 40, 20] {
+            let mut ft = footer.to_vec();
+            ft[i] ^= 1;
+            assert!(
+                f.core.open_file(&r, prefix, &ft).is_err(),
+                "footer byte {i}"
+            );
+        }
+        assert_eq!(
+            f.counts(),
+            before,
+            "decapsulated or decrypted after a failed file signature"
+        );
+
+        let opener = f.core.open_file(&r, prefix, footer).unwrap();
+        let chunk = |i: usize| &body[i * 64..(i + 1) * 64];
+        let decrypts = f.counts().0;
+        assert_eq!(
+            reason(opener.open_chunk(0, chunk(1))),
+            Reason::SignatureInvalid,
+            "reordered"
+        );
+        let mut c = chunk(2).to_vec();
+        c[5] ^= 1;
+        assert_eq!(
+            reason(opener.open_chunk(2, &c)),
+            Reason::SignatureInvalid,
+            "modified"
+        );
+        assert_eq!(
+            reason(opener.open_chunk(1, &chunk(1)[..63])),
+            Reason::ValueMalformed,
+            "truncated"
+        );
+        assert!(opener.open_chunk(99, chunk(1)).is_err(), "out of range");
+        assert_eq!(
+            f.counts().0,
+            decrypts,
+            "decrypted a chunk that failed its hash"
+        );
+
+        // Whole-file verification catches a modified chunk and a dropped final chunk.
+        let mut tampered = object.clone();
+        tampered[prefix.len() + 70] ^= 1;
+        assert!(stream_verify(&f, &r, &tampered).is_err());
+        let mut v = f.core.verify_file_stream(&r, prefix).unwrap();
+        for i in 0..7 {
+            v.update(chunk(i), false).unwrap();
+        }
+        assert!(v.finish(footer).is_err(), "final chunk missing");
+    }
+
+    #[test]
+    fn header_is_cross_checked_against_the_resolved_keys() {
+        let f = Fixture::new();
+        let (w, mut r) = f.keys(1, "HMAC-SHA512", None);
+        let (object, _) = seal(&f, &w, &data(100), 64);
+        let (prefix, _, footer) = split(&object);
+        r.authentication.algorithm = "HMAC-SHA256".into();
+        assert_eq!(
+            reason(f.core.open_file(&r, prefix, footer)),
+            Reason::AlgorithmMismatch
+        );
+        let (_, other) = f.keys(2, "HMAC-SHA512", None);
+        assert_eq!(
+            reason(f.core.open_file(&other, prefix, footer)),
+            Reason::BindingMismatch
+        );
+    }
+
+    #[test]
+    fn sealer_rejects_misuse() {
+        let f = Fixture::new();
+        let (w, _) = f.keys(1, "HMAC-SHA512", None);
+        assert!(
+            f.core.seal_file(&w, FILE_ID, 100).is_err(),
+            "chunk size not a multiple of 16"
+        );
+        assert!(f.core.seal_file(&w, FILE_ID, 0).is_err());
+        assert!(
+            f.core
+                .seal_file(&w, "0190F1A2-7E10-7A11-9B22-0123456789AB", 64)
+                .is_err(),
+            "uppercase file_id"
+        );
+        let mut s = f.core.seal_file(&w, FILE_ID, 64).unwrap();
+        assert!(
+            s.seal_chunk(&data(10), false).is_err(),
+            "short non-final chunk"
+        );
+        s.seal_chunk(&data(10), true).unwrap();
+        assert!(
+            s.seal_chunk(&data(10), true).is_err(),
+            "chunk after the final one"
+        );
+        let mut s = f.core.seal_file(&w, FILE_ID, 64).unwrap();
+        s.seal_chunk(&data(64), false).unwrap();
+        assert!(s.finish().is_err(), "no final chunk");
+    }
+}
+
+// ----------------------------------------------------------------------------- regressions
+
+/// Composite private-key components held by different providers: signing must use the providers
+/// that hold them, even when the chain prefers another provider for a component algorithm.
+/// (Ed25519 is preferred from aws-lc-rs, but this key's Ed25519 half was generated by RustCrypto.)
+#[test]
+fn composite_components_held_by_different_providers() {
+    round_trip_and_tamper(composite::MLDSA65_ED25519_SHA512, None);
+}
+
+/// The same for a hybrid KEM private key: decapsulation uses the providers holding its components.
+#[test]
+fn hybrid_components_held_by_different_providers() {
+    let f = Fixture::new();
+    let (mut w, mut r) = f.keys(1, "HMAC-SHA512", None);
+    // ML-KEM from aws-lc-rs, X25519 from RustCrypto (aws-lc-rs is preferred for X25519 in the chain).
+    let g = hybrid::generate(f.aws.as_ref(), f.rc.as_ref()).unwrap();
+    w.encryption.mode = EncryptionMode::Kem {
+        algorithm: hybrid::X25519_MLKEM768.into(),
+        public_key: g.public.clone(),
+        private_key: None,
+    };
+    r.encryption.mode = EncryptionMode::Kem {
+        algorithm: hybrid::X25519_MLKEM768.into(),
+        public_key: g.public,
+        private_key: Some(g.handle),
+    };
+    let v = f
+        .core
+        .protect_field(&w, &ctx(), b"split-provider hybrid", None)
+        .unwrap();
+    assert_eq!(
+        *f.core.open_field(&r, &ctx(), &v).unwrap(),
+        b"split-provider hybrid"
+    );
+}

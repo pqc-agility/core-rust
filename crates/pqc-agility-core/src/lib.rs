@@ -17,6 +17,8 @@
 //! * [`crypto_core`]: the sans-I/O cryptographic core—database fields, blind indexes, and log fields
 //!   with encrypt-then-sign/MAC and verify-before-decrypt, and `WIRE:v1` envelopes (interface
 //!   contracts, Execution Model).
+//! * [`files`]: `FILE:v1` objects in the core—constant-memory sealing, progressive and ranged
+//!   opening with verification before release, and whole-file stream verification.
 //! * [`wire`]: the `WIRE:v1` JSON envelope: strict parsing, serialization, and stream framing.
 //!
 //! Backends live in separate crates (first: `pqc-agility-provider-aws-lc`). Runtime operations,
@@ -30,6 +32,7 @@ pub mod crypto_core;
 pub mod encoding;
 pub mod error;
 pub mod file_format;
+pub mod files;
 pub mod hybrid;
 pub mod ids;
 pub mod kem_dek;

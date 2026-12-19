@@ -115,6 +115,17 @@ struct CompositePrivateKey {
     classical: KeyHandle,
 }
 
+/// Names of the providers holding the ML-DSA and classical private-key components. Signing must
+/// use these providers; verification may use any provider that supports the components.
+pub fn component_providers(
+    algorithm: &str,
+    key: &KeyHandle,
+) -> ProviderResult<(&'static str, &'static str)> {
+    let c = lookup(algorithm)?;
+    let k = parts(c, key)?;
+    Ok((k.pq.provider(), k.classical.provider()))
+}
+
 fn parts<'a>(c: &Combination, key: &'a KeyHandle) -> ProviderResult<&'a CompositePrivateKey> {
     key.material_for::<CompositePrivateKey>(CORE_PROVIDER, c.name)
 }

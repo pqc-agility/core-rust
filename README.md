@@ -2,7 +2,7 @@
 
 The shared, memory-safe Rust core of the PQC Agility library, implementing the normative specification in [`pqc-agility/spec`](https://github.com/pqc-agility/spec) (Blueprint v8.2, Part II). Language bindings for Node.js, .NET, JVM languages, Python, Go, PHP, Ruby, and others will call this core through FFI, alongside native implementations that pass the same conformance vectors (Blueprint Sections 6.3 and 6.4).
 
-> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and two cryptographic backends (`aws-lc-rs` and RustCrypto) that together cover every algorithm in the NIST profile. The sans-I/O core now protects and opens database fields, blind indexes, log fields, and wire envelopes; files, key resolution, and the runtime engine are next.
+> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and two cryptographic backends (`aws-lc-rs` and RustCrypto) that together cover every algorithm in the NIST profile. The sans-I/O core now protects and opens database fields, blind indexes, log fields, wire envelopes, and files; key resolution and the runtime engine are next.
 
 ## What Is Implemented
 
@@ -20,6 +20,7 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512`, `MLDSA87-Ed448-SHAKE256`, and opt-in `MLDSA87-ECDSA-P384-SHA512` (Section 9.2) | RFC 10073 published test vectors (all three combinations, with and without context, private-key round trip); round trips, component-stripping and cross-provider tests |
 | `crypto_core` | Sans-I/O core (contracts, Execution Model): database fields, blind indexes, log fields, and `WIRE:v1` envelopes (receiver verification order of Section 9.5, replay state passed in); Modes A, B (KEM envelope, writer cannot read), and C; encrypt-then-sign/MAC, verify-before-decrypt, lock-step bindings, key-status rules, uniform `CryptoError` (Sections 9.2, 9.3, 9.7) | `tests/crypto_core.rs` (RustCrypto crate): every tamper case over a two-provider chain, with a spy proving nothing is decrypted after a failed verification |
 | `wire` | `WIRE:v1` JSON envelope: schema-strict parsing (unknown fields and versions, `uint64` as JSON numbers, non-canonical UUIDs, and channel-required fields are rejected), serialization, WebTransport length-prefix framing | `wire-envelope-v1.json` (all 10 cases); seal/open on all four channels |
+| `files` | `FILE:v1` objects in the core: constant-memory sealing; progressive and ranged opening that verifies the file signature over the chunk-hash list before anything else (including Mode B decapsulation) and each chunk's hash before releasing its plaintext; whole-file stream verification (Section 9.4) | Chunk-boundary sizes, counter continuity, Mode B and hybrid, ranged reads, reordered/modified/truncated chunks, altered headers and footers, algorithm cross-checks |
 
 ## Backends
 
