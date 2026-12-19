@@ -58,7 +58,7 @@ Updating the pinned specification is an explicit, reviewed change: `git submodul
 
 ## Requirements
 * Rust 1.89 or later (edition 2024).
-* Unsafe code is forbidden across the workspace (`unsafe_code = "forbid"` workspace lint); the future C ABI will live in a separate crate.
+* Unsafe code is forbidden across the workspace (`unsafe_code = "forbid"` workspace lint). The only planned exceptions are the OpenSSL provider and the C ABI crate, each confined to one reviewed `ffi.rs` module under the rules in the [engineering standards](https://github.com/pqc-agility/spec/blob/main/docs/engineering-standards.md#32-unsafe-code).
 * **No panics in library code.** `unwrap`, `expect`, `panic!`, `unreachable!`, unchecked indexing and slicing, and unchecked arithmetic are denied by workspace Clippy lints; every failure is returned as an error. Tests may panic (a failed assertion is a test failure).
 
 ## Continuous Integration
