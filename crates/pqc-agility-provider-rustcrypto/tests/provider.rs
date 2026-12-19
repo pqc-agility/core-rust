@@ -1,6 +1,17 @@
 //! Tests for the RustCrypto provider: published known-answer tests, the specification's
 //! conformance vectors, round trips with registry sizes, and the provider chain with aws-lc-rs.
 
+// Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
+// (workspace lints in Cargo.toml).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn
+)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,7 +97,7 @@ fn kmac256_sp800_185_samples() {
     let data_200: Vec<u8> = (0u8..=0xC7).collect();
     // Sample #4
     assert_eq!(
-        kmac256(&k, &h("00010203"), 64, b"My Tagged Application"),
+        kmac256(&k, &h("00010203"), 64, b"My Tagged Application").unwrap(),
         h(
             "20C570C31346F703C9AC36C61C03CB64C3970D0CFC787E9B79599D273A68D2F7F69D4CC3DE9D104A351689F27CF6F5951F0103F33F4F24871024D9C27773A8DD"
         )
@@ -95,10 +106,10 @@ fn kmac256_sp800_185_samples() {
     let s5 = h(
         "75358CF39E41494E949707927CEE0AF20A3FF553904C86B08F21CC414BCFD691589D27CF5E15369CBBFF8B9A4C2EB17800855D0235FF635DA82533EC6B759B69",
     );
-    assert_eq!(kmac256(&k, &data_200, 64, b""), s5);
+    assert_eq!(kmac256(&k, &data_200, 64, b"").unwrap(), s5);
     // Sample #6
     assert_eq!(
-        kmac256(&k, &data_200, 64, b"My Tagged Application"),
+        kmac256(&k, &data_200, 64, b"My Tagged Application").unwrap(),
         h(
             "B58618F71F92E1D56C1B8C55DDD7CD188B97B4CA4D99831EB2699A837DA2E4D970FBACFDE50033AEA585F1A2708510C32D07880801BD182898FE476876FC8965"
         )

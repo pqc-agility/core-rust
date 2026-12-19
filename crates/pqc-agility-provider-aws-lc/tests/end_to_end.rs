@@ -7,6 +7,17 @@
 //! a failed verification stops the read before any key material touches the ciphertext. The engine
 //! will be held to the same tests.
 
+// Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
+// (workspace lints in Cargo.toml).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn
+)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pqc_agility_core::composite;

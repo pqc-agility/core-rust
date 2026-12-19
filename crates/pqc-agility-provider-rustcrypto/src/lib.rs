@@ -259,18 +259,18 @@ fn symmetric_key_len(algorithm: &str) -> Option<usize> {
     }
 }
 
-fn hmac_run<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut m = <M as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+fn hmac_run<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> ProviderResult<Vec<u8>> {
+    let mut m = <M as KeyInit>::new_from_slice(key).map_err(|_| invalid("HMAC key"))?;
     m.update(data);
-    m.finalize().into_bytes().to_vec()
+    Ok(m.finalize().into_bytes().to_vec())
 }
 
 fn mac_tag(algorithm: &str, key: &[u8], data: &[u8]) -> ProviderResult<Vec<u8>> {
     Ok(match algorithm {
-        "HMAC-SHA256" => hmac_run::<Hmac<Sha256>>(key, data),
-        "HMAC-SHA384" => hmac_run::<Hmac<Sha384>>(key, data),
-        "HMAC-SHA512" => hmac_run::<Hmac<Sha512>>(key, data),
-        "KMAC256" => kmac256(key, data, KMAC_OUTPUT, b""),
+        "HMAC-SHA256" => hmac_run::<Hmac<Sha256>>(key, data)?,
+        "HMAC-SHA384" => hmac_run::<Hmac<Sha384>>(key, data)?,
+        "HMAC-SHA512" => hmac_run::<Hmac<Sha512>>(key, data)?,
+        "KMAC256" => kmac256(key, data, KMAC_OUTPUT, b"").ok_or(invalid("KMAC256 input length"))?,
         _ => return Err(unsupported(algorithm)),
     })
 }
@@ -596,7 +596,8 @@ impl CryptoProvider for RustCryptoProvider {
         let kw = KwAes256::new_from_slice(self.secret(kek, algorithm)?)
             .map_err(|_| invalid("AES-256 KEK must be 32 bytes"))?;
         let plain = self.export_key(key)?;
-        let mut out = vec![0u8; plain.len() + 8];
+        let out_len = plain.len().checked_add(8).ok_or(invalid("key to wrap"))?;
+        let mut out = vec![0u8; out_len];
         let n = kw
             .wrap_key(&plain, &mut out)
             .map_err(|_| invalid("key to wrap"))?

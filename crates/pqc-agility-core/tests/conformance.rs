@@ -3,6 +3,17 @@
 //! The vectors come from the `spec` git submodule (pinned commit) or from the directory named by
 //! the `PQCA_SPEC_DIR` environment variable.
 
+// Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
+// (workspace lints in Cargo.toml).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn
+)]
+
 use std::path::PathBuf;
 
 use hmac::{Hmac, Mac};

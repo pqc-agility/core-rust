@@ -131,7 +131,7 @@ pub fn message_representative(
         .map_err(|_| ProviderError::InvalidInput("composite context longer than 255 bytes"))?;
     let hasher = if pq.supports(c.ph) { pq } else { classical };
     let ph = hasher.digest(c.ph, message)?;
-    let mut m = Vec::with_capacity(PREFIX.len() + c.label.len() + 1 + ctx.len() + ph.len());
+    let mut m = Vec::new();
     m.extend_from_slice(PREFIX);
     m.extend_from_slice(c.label);
     m.push(ctx_len);
@@ -173,7 +173,9 @@ pub fn import(
     if material.len() <= MLDSA_SEED_LEN {
         return Err(ProviderError::InvalidInput("composite private key length"));
     }
-    let (m, e) = material.split_at(MLDSA_SEED_LEN);
+    let (m, e) = material
+        .split_at_checked(MLDSA_SEED_LEN)
+        .ok_or(ProviderError::InvalidInput("composite private key length"))?;
     let key = CompositePrivateKey {
         pq: pq.import_key(c.pq, m)?,
         classical: classical.import_key(c.classical, e)?,
@@ -226,8 +228,12 @@ pub fn verify(
     if public_key.len() <= c.pq_public_len || signature.len() <= c.pq_signature_len {
         return Ok(false);
     }
-    let (m_pk, e_pk) = public_key.split_at(c.pq_public_len);
-    let (m_sig, e_sig) = signature.split_at(c.pq_signature_len);
+    let (Some((m_pk, e_pk)), Some((m_sig, e_sig))) = (
+        public_key.split_at_checked(c.pq_public_len),
+        signature.split_at_checked(c.pq_signature_len),
+    ) else {
+        return Ok(false);
+    };
     let m_prime = message_representative(algorithm, pq, classical, message, ctx)?;
     let pq_ok = pq.verify(c.pq, m_pk, &m_prime, m_sig, c.label)?;
     let classical_ok = classical.verify(c.classical, e_pk, &m_prime, e_sig, &[])?;

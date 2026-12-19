@@ -217,14 +217,17 @@ fn mlkem_embedded_public_key(algorithm: &str, dk: &[u8]) -> ProviderResult<Vec<u
         "ML-KEM-1024" => 4,
         _ => return Err(unsupported(algorithm)),
     };
-    let (ek_start, ek_len) = (384 * k, 384 * k + 32);
-    if dk.len() != 768 * k + 96 {
-        return Err(ProviderError::InvalidInput(
-            "ML-KEM decapsulation key length",
-        ));
+    // Offsets for k = 3 (ML-KEM-768) and k = 4 (ML-KEM-1024): ek, then H(ek), then z.
+    let (ek_start, h_start, z_start, total) = match k {
+        3 => (1152, 2336, 2368, 2400),
+        _ => (1536, 3104, 3136, 3168),
+    };
+    let length_error = ProviderError::InvalidInput("ML-KEM decapsulation key length");
+    if dk.len() != total {
+        return Err(length_error);
     }
-    let ek = &dk[ek_start..ek_start + ek_len];
-    let h = &dk[ek_start + ek_len..ek_start + ek_len + 32];
+    let ek = dk.get(ek_start..h_start).ok_or(length_error.clone())?;
+    let h = dk.get(h_start..z_start).ok_or(length_error)?;
     if digest::digest(&digest::SHA3_256, ek).as_ref() != h {
         return Err(ProviderError::InvalidInput(
             "ML-KEM decapsulation key hash check",
@@ -489,7 +492,11 @@ impl CryptoProvider for AwsLcProvider {
         let kek = AesKek::new(&key_wrap::AES_256, self.secret(kek, algorithm)?)
             .map_err(|_| ProviderError::InvalidInput("AES-256 KEK must be 32 bytes"))?;
         let plain = self.export_key(key)?;
-        let mut out = vec![0u8; plain.len() + 8];
+        let out_len = plain
+            .len()
+            .checked_add(8)
+            .ok_or(ProviderError::InvalidInput("key to wrap"))?;
+        let mut out = vec![0u8; out_len];
         let n = kek.wrap(&plain, &mut out).map_err(crypto)?.len();
         out.truncate(n);
         Ok(out)

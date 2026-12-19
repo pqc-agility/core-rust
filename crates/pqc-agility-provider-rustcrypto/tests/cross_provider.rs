@@ -5,6 +5,17 @@
 //! by one backend must open with the other. Hybrid KEMs and composite signatures are also
 //! composed from components of different providers.
 
+// Tests may panic: a failed assertion or unwrap is a test failure. Library code may not
+// (workspace lints in Cargo.toml).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn
+)]
+
 use pqc_agility_core::composite;
 use pqc_agility_core::hybrid;
 use pqc_agility_core::kem_dek::{KemDekContext, derive_dek_handle};

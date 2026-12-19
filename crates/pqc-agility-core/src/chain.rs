@@ -63,9 +63,9 @@ impl ProviderChain {
         self.providers.iter().map(|p| p.info()).collect()
     }
 
-    /// The provider at `index`.
-    pub fn provider(&self, index: usize) -> &dyn CryptoProvider {
-        self.providers[index].as_ref()
+    /// The provider at `index`, if there is one.
+    pub fn provider(&self, index: usize) -> Option<&dyn CryptoProvider> {
+        self.providers.get(index).map(|p| p.as_ref())
     }
 
     fn find(

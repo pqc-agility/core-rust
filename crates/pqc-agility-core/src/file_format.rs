@@ -125,8 +125,7 @@ pub fn assemble(
 ) -> Result<Vec<u8>, Error> {
     let header_len =
         u32::try_from(header_bytes.len()).map_err(|_| Error::FieldTooLong(header_bytes.len()))?;
-    let body: usize = chunks.iter().map(|c| c.len()).sum();
-    let mut out = Vec::with_capacity(4 + 4 + header_bytes.len() + body + footer_bytes.len() + 8);
+    let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&header_len.to_be_bytes());
     out.extend_from_slice(header_bytes);

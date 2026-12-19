@@ -95,7 +95,9 @@ pub fn import(
     if material.len() <= X25519_LEN {
         return Err(ProviderError::InvalidInput("hybrid private key length"));
     }
-    let (m, x) = material.split_at(material.len() - X25519_LEN);
+    let (m, x) = material
+        .split_at_checked(material.len().saturating_sub(X25519_LEN))
+        .ok_or(ProviderError::InvalidInput("hybrid private key length"))?;
     let key = HybridPrivateKey {
         pq: pq.import_key(PQ_COMPONENT, m)?,
         classical: classical.import_key(CLASSICAL_COMPONENT, x)?,
@@ -124,7 +126,9 @@ pub fn encapsulate(
     if public_key.len() != MLKEM768_PUBLIC + X25519_LEN {
         return Err(ProviderError::InvalidInput("hybrid public key length"));
     }
-    let (m_pk, x_pk) = public_key.split_at(MLKEM768_PUBLIC);
+    let (m_pk, x_pk) = public_key
+        .split_at_checked(MLKEM768_PUBLIC)
+        .ok_or(ProviderError::InvalidInput("hybrid public key length"))?;
     let m = pq.kem_encapsulate(PQ_COMPONENT, m_pk)?;
     let x = classical.kem_encapsulate(CLASSICAL_COMPONENT, x_pk)?;
     let mut ciphertext = m.ciphertext;
@@ -150,7 +154,9 @@ pub fn decapsulate(
         return Err(ProviderError::InvalidInput("hybrid ciphertext length"));
     }
     let k = parts(private_key)?;
-    let (m_ct, x_ct) = ciphertext.split_at(MLKEM768_CIPHERTEXT);
+    let (m_ct, x_ct) = ciphertext
+        .split_at_checked(MLKEM768_CIPHERTEXT)
+        .ok_or(ProviderError::InvalidInput("hybrid ciphertext length"))?;
     let z_mlkem = pq.kem_decapsulate(PQ_COMPONENT, &k.pq, m_ct)?;
     let zx = classical.kem_decapsulate(CLASSICAL_COMPONENT, &k.classical, x_ct)?;
     let z_x25519 = move_secret(classical, pq, zx)?;
