@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 use super::Engine;
+use crate::async_ports::block_on;
 use crate::crypto_core::{Binding, CoreResult, CryptoError, Reason, ResolvedFieldKeys, fail};
 use crate::files::{FileOpener, MAX_CHUNK_SIZE, footer_len, parse_prefix, prefix_len};
 
@@ -158,16 +159,7 @@ struct Located {
 
 impl Engine {
     fn new_file_id(&self) -> CoreResult<String> {
-        let provider = self
-            .resolver
-            .chain
-            .provider(0)
-            .ok_or(CryptoError::new(Reason::ProviderUnavailable))?;
-        let random: [u8; 10] = provider
-            .random_bytes(10)?
-            .try_into()
-            .map_err(|_| CryptoError::new(Reason::ProviderFailure))?;
-        Ok(crate::ids::uuid_v7(self.clock.now_epoch_ms(), &random))
+        self.inner.new_uuid_v7()
     }
 
     /// Encrypts and signs a stream into a `FILE:v1` object under the current version of
@@ -185,10 +177,10 @@ impl Engine {
         if size == 0 || size > MAX_CHUNK_SIZE {
             return fail(Reason::InvalidInput);
         }
-        let binding = self.current(org_id, key_label)?;
-        let keys = self.resolver.resolve(&binding)?;
+        let binding = block_on(self.inner.current(org_id, key_label))?;
+        let keys = block_on(self.inner.resolver.resolve(&binding))?;
         let file_id = self.new_file_id()?;
-        let mut sealer = self.core.seal_file(&keys, &file_id, size)?;
+        let mut sealer = self.inner.core.seal_file(&keys, &file_id, size)?;
         let mut written: u64 = 0;
         let mut emit = |bytes: &[u8]| -> CoreResult<()> {
             output.write_all(bytes).map_err(io)?;
@@ -260,7 +252,7 @@ impl Engine {
             return fail(Reason::ValueMalformed);
         }
         let footer = reader.read_at(footer_at, flen).map_err(io)?;
-        let keys = self.resolver.resolve(&header.binding)?;
+        let keys = block_on(self.inner.resolver.resolve(&header.binding))?;
         Ok(Located {
             keys,
             prefix,
@@ -291,7 +283,10 @@ impl Engine {
         mode: FileVerification,
     ) -> CoreResult<FileOpened> {
         let loc = self.locate(reader, key_label)?;
-        let opener = self.core.open_file(&loc.keys, &loc.prefix, &loc.footer)?;
+        let opener = self
+            .inner
+            .core
+            .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
         Self::check_object_length(&opener, &loc)?;
         let chunk = |i: u64| -> CoreResult<Vec<u8>> {
             let (offset, len) = opener.chunk_location(i)?;
@@ -328,7 +323,10 @@ impl Engine {
         key_label: &str,
     ) -> CoreResult<FileOpened> {
         let loc = self.locate(reader, key_label)?;
-        let opener = self.core.open_file(&loc.keys, &loc.prefix, &loc.footer)?;
+        let opener = self
+            .inner
+            .core
+            .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
         Self::check_object_length(&opener, &loc)?;
         let (first, last) = opener.chunks_for_range(offset, length)?;
         let size = u64::from(opener.chunk_size());

@@ -28,6 +28,7 @@
 //! the policy evaluator, and language bindings are added in later releases. Nothing in this crate
 //! is ready for production use yet.
 
+pub mod async_ports;
 pub mod audit;
 mod cache;
 pub mod chain;

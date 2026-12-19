@@ -208,6 +208,17 @@ pub enum EncryptionMode {
     },
 }
 
+/// A Mode C value whose signature has verified (see [`CryptoCore::verify_subject_field`]).
+pub struct VerifiedSubjectField {
+    parts: Parts,
+}
+
+impl std::fmt::Debug for VerifiedSubjectField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifiedSubjectField")
+    }
+}
+
 /// The data subject and subject key a Mode C value is bound to (`DB_FIELD_SUBJECT:v1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubjectKeyRef<'a> {
@@ -491,6 +502,21 @@ impl CryptoCore {
     where
         F: FnOnce() -> CoreResult<Arc<KeyHandle>>,
     {
+        let verified = self.verify_subject_field(keys, subject, ctx, value)?;
+        let handle = subject_key()?;
+        self.decrypt_verified_subject_field(keys, verified, &handle)
+    }
+
+    /// First step of opening a Mode C field: checks the bindings and verifies `DB_FIELD_SUBJECT:v1`.
+    /// The returned token is the only way to reach [`CryptoCore::decrypt_verified_subject_field`],
+    /// so the subject key is obtained (unwrapped) only after verification.
+    pub fn verify_subject_field(
+        &self,
+        keys: &ResolvedFieldKeys,
+        subject: SubjectKeyRef<'_>,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+    ) -> CoreResult<VerifiedSubjectField> {
         self.check_read(keys, &value.binding)?;
         if !matches!(keys.encryption.mode, EncryptionMode::Symmetric(_)) {
             return fail(Reason::PolicyNotSupported);
@@ -498,12 +524,21 @@ impl CryptoCore {
         let parts = split(&keys.encryption, &value.stored_ciphertext)?;
         let input = field_input(&value.binding, ctx, &parts, Some(subject))?;
         self.verify(&keys.authentication, &input, &value.signature)?;
-        let handle = subject_key()?;
+        Ok(VerifiedSubjectField { parts })
+    }
+
+    /// Second step: decrypts a verified Mode C value with the subject key.
+    pub fn decrypt_verified_subject_field(
+        &self,
+        keys: &ResolvedFieldKeys,
+        verified: VerifiedSubjectField,
+        subject_key: &KeyHandle,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.decrypt_with(
             &keys.encryption.cipher,
-            &DataKey::Borrowed(&handle),
-            &parts.iv,
-            &parts.ciphertext,
+            &DataKey::Borrowed(subject_key),
+            &verified.parts.iv,
+            &verified.parts.ciphertext,
         )
     }
 

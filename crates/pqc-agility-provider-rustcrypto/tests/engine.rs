@@ -402,7 +402,7 @@ fn mismatched_key_material_is_rejected() {
         None,
     );
     assert_eq!(
-        reason(s.engine.resolver().resolve(&binding("customer-pii", 2))),
+        reason(s.engine.resolve_keys(&binding("customer-pii", 2))),
         Reason::FingerprintMismatch
     );
     // A missing secret is a store failure, reported uniformly.

@@ -6,10 +6,12 @@
 //! indexes, and calls [`CryptoCore`]. All I/O goes through the ports below; their adapters decide
 //! where data lives (for example, [`crate::memory::MemoryStore`] or a database adapter).
 //!
-//! The ports are synchronous; asynchronous variants for Rust hosts follow the same contract.
-//! Covered in this release: database fields (Modes A and B; `purpose` key scope), standalone blind
-//! indexes, log fields, and wire envelopes with channel policies, counterparty keys, and a replay
-//! store. Data-subject keys (Mode C), compound blind indexes, and engine-level files are added next.
+//! The engine logic is written once, in [`AsyncEngine`], over the asynchronous ports of
+//! [`crate::async_ports`]. [`Engine`] is the blocking form: it wraps blocking ports with
+//! [`Inline`] (every call completes immediately) and drives the same logic without a runtime, so
+//! both forms take identical decision steps and produce identical bytes. Asynchronous hosts use
+//! [`AsyncEngine`] with native asynchronous adapters, or with blocking adapters through
+//! [`crate::async_ports::Offload`] and their own blocking pool.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,11 @@ use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
+use crate::async_ports::{
+    AsyncCounterpartyRepository, AsyncDataSubjectKeyRepository, AsyncFieldPolicyRepository,
+    AsyncKeyMetadataRepository, AsyncKeyWrapper, AsyncReplayGuardStore, AsyncSecretKeyStore,
+    AsyncWireChannelPolicyRepository, Inline, block_on,
+};
 use crate::cache::TtlCache;
 use crate::chain::{ProviderChain, Resolution};
 use crate::composite;
@@ -354,8 +361,8 @@ struct CacheEntry {
 /// selects, checks each private key against its registered public key, and caches the result.
 pub struct KeyResolver {
     chain: Arc<ProviderChain>,
-    metadata: Arc<dyn KeyMetadataRepository>,
-    secrets: Arc<dyn SecretKeyStore>,
+    metadata: Arc<dyn AsyncKeyMetadataRepository>,
+    secrets: Arc<dyn AsyncSecretKeyStore>,
     clock: Arc<dyn Clock>,
     ttl_ms: u64,
     cache: Mutex<HashMap<Binding, CacheEntry>>,
@@ -367,20 +374,21 @@ impl KeyResolver {
     /// Creates a resolver; `key_cache_ttl_seconds` bounds how long resolved keys stay in memory.
     pub fn new(
         chain: Arc<ProviderChain>,
-        metadata: Arc<dyn KeyMetadataRepository>,
-        secrets: Arc<dyn SecretKeyStore>,
+        metadata: Arc<dyn AsyncKeyMetadataRepository>,
+        secrets: Arc<dyn AsyncSecretKeyStore>,
         clock: Arc<dyn Clock>,
         key_cache_ttl_seconds: u64,
     ) -> Self {
+        let ttl_ms = key_cache_ttl_seconds.saturating_mul(1000);
         Self {
             chain,
             metadata,
             secrets,
             clock,
-            ttl_ms: key_cache_ttl_seconds.saturating_mul(1000),
+            ttl_ms,
             cache: Mutex::new(HashMap::new()),
-            own_authentication: TtlCache::new(key_cache_ttl_seconds.saturating_mul(1000)),
-            own_encryption: TtlCache::new(key_cache_ttl_seconds.saturating_mul(1000)),
+            own_authentication: TtlCache::new(ttl_ms),
+            own_encryption: TtlCache::new(ttl_ms),
         }
     }
 
@@ -391,7 +399,8 @@ impl KeyResolver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drops one binding from the cache (on rotation, status change, or revocation).
+    /// Drops one binding from the cache (on rotation, status change, or revocation), including
+    /// its cached wire keys.
     pub fn invalidate(&self, binding: &Binding) {
         self.cache().remove(binding);
         self.own_authentication.remove(binding);
@@ -406,32 +415,45 @@ impl KeyResolver {
     }
 
     /// This deployment's signature or MAC key for a binding, cached (wire envelopes).
-    pub fn cached_authentication(&self, binding: &Binding) -> CoreResult<Arc<AuthenticationKey>> {
+    pub async fn cached_authentication(
+        &self,
+        binding: &Binding,
+    ) -> CoreResult<Arc<AuthenticationKey>> {
+        let now = self.clock.now_epoch_ms();
+        if let Some(k) = self.own_authentication.get(binding, now) {
+            return Ok(k);
+        }
+        let k = Arc::new(self.own_authentication(binding).await?);
         self.own_authentication
-            .get_or_load(binding.clone(), self.clock.now_epoch_ms(), || {
-                self.own_authentication(binding).map(|k| Some(Arc::new(k)))
-            })?
-            .ok_or(CryptoError::new(Reason::KeyNotFound))
+            .insert(binding.clone(), k.clone(), now);
+        Ok(k)
     }
 
     /// This deployment's encryption key for a binding, cached (wire envelopes).
-    pub fn cached_encryption(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
-        self.own_encryption
-            .get_or_load(binding.clone(), self.clock.now_epoch_ms(), || {
-                self.own_encryption(binding).map(|k| Some(Arc::new(k)))
-            })?
-            .ok_or(CryptoError::new(Reason::KeyNotFound))
+    pub async fn cached_encryption(&self, binding: &Binding) -> CoreResult<Arc<EncryptionKey>> {
+        let now = self.clock.now_epoch_ms();
+        if let Some(k) = self.own_encryption.get(binding, now) {
+            return Ok(k);
+        }
+        let k = Arc::new(self.own_encryption(binding).await?);
+        self.own_encryption.insert(binding.clone(), k.clone(), now);
+        Ok(k)
+    }
+
+    fn cached(&self, binding: &Binding, now: u64) -> Option<Arc<ResolvedFieldKeys>> {
+        self.cache()
+            .get(binding)
+            .filter(|e| now < e.expires_at_ms)
+            .map(|e| e.keys.clone())
     }
 
     /// Resolves the keys of one binding.
-    pub fn resolve(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
+    pub async fn resolve(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
         let now = self.clock.now_epoch_ms();
-        if let Some(e) = self.cache().get(binding)
-            && now < e.expires_at_ms
-        {
-            return Ok(e.keys.clone());
+        if let Some(keys) = self.cached(binding, now) {
+            return Ok(keys);
         }
-        let keys = Arc::new(self.load(binding)?);
+        let keys = Arc::new(self.load(binding).await?);
         self.cache().insert(
             binding.clone(),
             CacheEntry {
@@ -442,11 +464,15 @@ impl KeyResolver {
         Ok(keys)
     }
 
-    fn load(&self, binding: &Binding) -> CoreResult<ResolvedFieldKeys> {
-        let bi = self.metadata.blind_index_key(binding).map_err(store)?;
+    async fn load(&self, binding: &Binding) -> CoreResult<ResolvedFieldKeys> {
+        let bi = self
+            .metadata
+            .blind_index_key(binding)
+            .await
+            .map_err(store)?;
         let blind_index = match bi {
             Some(b) => vec![BlindIndexKey {
-                key: self.import(&b.algorithm, &b.key_ref, None)?,
+                key: self.import(&b.algorithm, &b.key_ref, None).await?,
                 binding: b.binding,
                 status: b.status,
                 algorithm: b.algorithm,
@@ -454,44 +480,46 @@ impl KeyResolver {
             None => Vec::new(),
         };
         Ok(ResolvedFieldKeys {
-            encryption: self.own_encryption(binding)?,
-            authentication: self.own_authentication(binding)?,
+            encryption: self.own_encryption(binding).await?,
+            authentication: self.own_authentication(binding).await?,
             blind_index,
         })
     }
 
     /// This deployment's encryption key for a binding (uncached).
-    pub fn own_encryption(&self, binding: &Binding) -> CoreResult<EncryptionKey> {
+    pub async fn own_encryption(&self, binding: &Binding) -> CoreResult<EncryptionKey> {
         let rec = self
             .metadata
             .encryption_key(binding)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-        self.encryption_from(rec)
+        self.encryption_from(rec).await
     }
 
     /// This deployment's signature or MAC key for a binding (uncached).
-    pub fn own_authentication(&self, binding: &Binding) -> CoreResult<AuthenticationKey> {
+    pub async fn own_authentication(&self, binding: &Binding) -> CoreResult<AuthenticationKey> {
         let rec = self
             .metadata
             .signature_key(binding)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-        self.authentication_from(rec)
+        self.authentication_from(rec).await
     }
 
     /// Builds an encryption key from its metadata record (own or counterparty).
-    pub fn encryption_from(&self, rec: EncryptionKeyRecord) -> CoreResult<EncryptionKey> {
+    pub async fn encryption_from(&self, rec: EncryptionKeyRecord) -> CoreResult<EncryptionKey> {
         let not_found = || CryptoError::new(Reason::KeyNotFound);
         let mode = match &rec.kem_algorithm {
             None => {
                 let r = rec.secret_key_ref.as_deref().ok_or_else(not_found)?;
-                EncryptionMode::Symmetric(self.import(&rec.cipher, r, None)?)
+                EncryptionMode::Symmetric(self.import(&rec.cipher, r, None).await?)
             }
             Some(kem) => {
                 let public_key = rec.public_key.clone().ok_or_else(not_found)?;
                 let private_key = match rec.secret_key_ref.as_deref() {
-                    Some(r) => Some(self.import(kem, r, Some(&public_key))?),
+                    Some(r) => Some(self.import(kem, r, Some(&public_key)).await?),
                     None => None,
                 };
                 EncryptionMode::Kem {
@@ -510,9 +538,15 @@ impl KeyResolver {
     }
 
     /// Builds a signature or MAC key from its metadata record (own or counterparty).
-    pub fn authentication_from(&self, rec: SignatureKeyRecord) -> CoreResult<AuthenticationKey> {
+    pub async fn authentication_from(
+        &self,
+        rec: SignatureKeyRecord,
+    ) -> CoreResult<AuthenticationKey> {
         let secret = match rec.signing_key_ref.as_deref() {
-            Some(r) => Some(self.import(&rec.algorithm, r, rec.public_key.as_deref())?),
+            Some(r) => Some(
+                self.import(&rec.algorithm, r, rec.public_key.as_deref())
+                    .await?,
+            ),
             None => None,
         };
         Ok(AuthenticationKey {
@@ -526,26 +560,35 @@ impl KeyResolver {
 
     /// Imports key material into the provider the chain selects for `algorithm`; for a private
     /// key with a registered public key, checks that they belong together.
-    fn import(
+    async fn import(
         &self,
         algorithm: &str,
         reference: &str,
         public_key: Option<&[u8]>,
     ) -> CoreResult<KeyHandle> {
-        let material = self.secrets.load(reference).map_err(store)?;
+        let material = self.secrets.load(reference).await.map_err(store)?;
+        self.import_material(algorithm, &material, public_key)
+    }
+
+    fn import_material(
+        &self,
+        algorithm: &str,
+        material: &[u8],
+        public_key: Option<&[u8]>,
+    ) -> CoreResult<KeyHandle> {
         let provider_at = |i: usize| {
             self.chain
                 .provider(i)
                 .ok_or(CryptoError::new(Reason::ProviderUnavailable))
         };
         let handle = match self.chain.resolve(algorithm)? {
-            Resolution::Direct(i) => provider_at(i)?.import_key(algorithm, &material)?,
+            Resolution::Direct(i) => provider_at(i)?.import_key(algorithm, material)?,
             Resolution::Composed { pq, classical } => {
                 let (pq, classical) = (provider_at(pq)?, provider_at(classical)?);
                 if algorithm == hybrid::X25519_MLKEM768 {
-                    hybrid::import(pq, classical, &material)?
+                    hybrid::import(pq, classical, material)?
                 } else {
-                    composite::import(algorithm, pq, classical, &material)?
+                    composite::import(algorithm, pq, classical, material)?
                 }
             }
         };
@@ -571,19 +614,28 @@ impl KeyResolver {
 
 // ----------------------------------------------------------------------------- engine
 
-/// `ICryptoAgilityEngine` for one service.
-pub struct Engine {
+/// `ICryptoAgilityEngine`, asynchronous form: the engine logic, over asynchronous ports. Runs
+/// on any executor; its futures are `Send`. Cryptographic operations run inline (most complete
+/// in well under a millisecond; hosts may move SLH-DSA signing or very large values to a
+/// blocking pool).
+pub struct AsyncEngine {
     service_name: String,
     core: CryptoCore,
     resolver: KeyResolver,
-    metadata: Arc<dyn KeyMetadataRepository>,
-    policies: Arc<dyn FieldPolicyRepository>,
+    metadata: Arc<dyn AsyncKeyMetadataRepository>,
+    policies: Arc<dyn AsyncFieldPolicyRepository>,
     clock: Arc<dyn Clock>,
-    wire: Option<WirePorts>,
-    subjects: Option<SubjectPorts>,
+    wire: Option<AsyncWirePorts>,
+    subjects: Option<AsyncSubjectPorts>,
     subject_cache: Mutex<HashMap<SubjectCacheKey, SubjectCacheEntry>>,
     cache_ttl_ms: u64,
     wire_cache: WireCache,
+}
+
+/// `ICryptoAgilityEngine`, blocking form: the same engine driven over blocking ports (each port
+/// call completes immediately, so no runtime is involved).
+pub struct Engine {
+    inner: AsyncEngine,
 }
 
 /// Cached counterparty data and wire policies (never the replay store).
@@ -613,13 +665,22 @@ impl WireCache {
     }
 }
 
-/// Ports needed for Mode C (per-data-subject keys).
+/// Ports needed for Mode C (per-data-subject keys), blocking form.
 #[derive(Clone)]
 pub struct SubjectPorts {
     /// Wrapped subject keys.
     pub keys: Arc<dyn DataSubjectKeyRepository>,
     /// Applies the KEK ([`LocalKeyWrapper`](crate::subject::LocalKeyWrapper) or a KMS adapter).
     pub wrapper: Arc<dyn KeyWrapper>,
+}
+
+/// Ports needed for Mode C, asynchronous form.
+#[derive(Clone)]
+pub struct AsyncSubjectPorts {
+    /// Wrapped subject keys.
+    pub keys: Arc<dyn AsyncDataSubjectKeyRepository>,
+    /// Applies the KEK.
+    pub wrapper: Arc<dyn AsyncKeyWrapper>,
 }
 
 /// (`org_id`, `data_subject_id`, `key_label`).
@@ -637,7 +698,7 @@ struct SubjectCacheEntry {
     expires_at_ms: u64,
 }
 
-/// Ports needed for wire envelopes.
+/// Ports needed for wire envelopes, blocking form.
 #[derive(Clone)]
 pub struct WirePorts {
     /// Counterparties and their keys.
@@ -648,17 +709,29 @@ pub struct WirePorts {
     pub replay: Arc<dyn ReplayGuardStore>,
 }
 
-impl Engine {
+/// Ports needed for wire envelopes, asynchronous form.
+#[derive(Clone)]
+pub struct AsyncWirePorts {
+    /// Counterparties and their keys.
+    pub counterparties: Arc<dyn AsyncCounterpartyRepository>,
+    /// Wire channel policies.
+    pub policies: Arc<dyn AsyncWireChannelPolicyRepository>,
+    /// Replay store.
+    pub replay: Arc<dyn AsyncReplayGuardStore>,
+}
+
+impl AsyncEngine {
     /// Creates the engine. `chain` must have passed the startup capability check.
     pub fn new(
         service_name: &str,
         chain: Arc<ProviderChain>,
-        metadata: Arc<dyn KeyMetadataRepository>,
-        secrets: Arc<dyn SecretKeyStore>,
-        policies: Arc<dyn FieldPolicyRepository>,
+        metadata: Arc<dyn AsyncKeyMetadataRepository>,
+        secrets: Arc<dyn AsyncSecretKeyStore>,
+        policies: Arc<dyn AsyncFieldPolicyRepository>,
         clock: Arc<dyn Clock>,
         key_cache_ttl_seconds: u64,
     ) -> Self {
+        let ttl_ms = key_cache_ttl_seconds.saturating_mul(1000);
         Self {
             service_name: service_name.to_owned(),
             core: CryptoCore::new(chain.clone()),
@@ -675,30 +748,40 @@ impl Engine {
             wire: None,
             subjects: None,
             subject_cache: Mutex::new(HashMap::new()),
-            cache_ttl_ms: key_cache_ttl_seconds.saturating_mul(1000),
-            wire_cache: WireCache::new(key_cache_ttl_seconds.saturating_mul(1000)),
+            cache_ttl_ms: ttl_ms,
+            wire_cache: WireCache::new(ttl_ms),
         }
     }
 
     /// Enables Mode C fields and erasure.
-    pub fn with_data_subjects(mut self, ports: SubjectPorts) -> Self {
+    pub fn with_data_subjects(mut self, ports: AsyncSubjectPorts) -> Self {
         self.subjects = Some(ports);
         self
     }
 
     /// Enables wire envelopes.
-    pub fn with_wire(mut self, ports: WirePorts) -> Self {
+    pub fn with_wire(mut self, ports: AsyncWirePorts) -> Self {
         self.wire = Some(ports);
         self
     }
 
-    fn wire_ports(&self) -> CoreResult<&WirePorts> {
+    /// The key resolver (for cache invalidation after rotation or status changes).
+    pub fn resolver(&self) -> &KeyResolver {
+        &self.resolver
+    }
+
+    /// The sans-I/O core (for hosts that drive file sealing and opening with their own I/O).
+    pub fn core(&self) -> &CryptoCore {
+        &self.core
+    }
+
+    fn wire_ports(&self) -> CoreResult<&AsyncWirePorts> {
         self.wire
             .as_ref()
             .ok_or(CryptoError::new(Reason::PolicyNotSupported))
     }
 
-    fn wire_policy(
+    async fn wire_policy(
         &self,
         org_id: &str,
         counterparty_id: Option<&str>,
@@ -711,16 +794,20 @@ impl Engine {
             counterparty_id.map(str::to_owned),
             channel.as_str(),
         );
-        let p = self
-            .wire_cache
-            .policies
-            .get_or_load(key, self.clock.now_epoch_ms(), || {
-                ports
+        let now = self.clock.now_epoch_ms();
+        let p = match self.wire_cache.policies.get(&key, now) {
+            Some(p) => p,
+            None => {
+                let p = ports
                     .policies
                     .find(Some(org_id), counterparty_id, channel)
-                    .map_err(store)
-            })?
-            .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
+                    .await
+                    .map_err(store)?
+                    .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
+                self.wire_cache.policies.insert(key, p.clone(), now);
+                p
+            }
+        };
         let direction_ok = match p.direction {
             WireDirection::Both => true,
             WireDirection::Outbound => outbound,
@@ -732,55 +819,84 @@ impl Engine {
         Ok(p)
     }
 
-    /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
-    pub fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
+    async fn partner_encryption_key(
+        &self,
+        cp_id: &str,
+        label: &str,
+    ) -> CoreResult<Arc<EncryptionKey>> {
         let ports = self.wire_ports()?;
-        let policy = self.wire_policy(
-            &req.org_id,
-            req.counterparty_id.as_deref(),
-            req.channel,
-            true,
-        )?;
-        let signer = self
-            .resolver
-            .cached_authentication(&self.current(Some(&req.org_id), &policy.signer_key_label)?)?;
+        let now = self.clock.now_epoch_ms();
+        let not_found = || CryptoError::new(Reason::KeyNotFound);
+        let vkey = (cp_id.to_owned(), label.to_owned());
+        let version = match self.wire_cache.current_encryption.get(&vkey, now) {
+            Some(v) => v,
+            None => {
+                let v = ports
+                    .counterparties
+                    .current_encryption_version(cp_id, label)
+                    .await
+                    .map_err(store)?
+                    .ok_or_else(not_found)?;
+                self.wire_cache.current_encryption.insert(vkey, v, now);
+                v
+            }
+        };
+        let kkey = (cp_id.to_owned(), label.to_owned(), version);
+        if let Some(k) = self.wire_cache.encryption.get(&kkey, now) {
+            return Ok(k);
+        }
+        let rec = ports
+            .counterparties
+            .encryption_key(cp_id, label, version)
+            .await
+            .map_err(store)?
+            .ok_or_else(not_found)?;
+        let k = Arc::new(self.resolver.encryption_from(rec).await?);
+        self.wire_cache.encryption.insert(kkey, k.clone(), now);
+        Ok(k)
+    }
+
+    async fn counterparty_by_id(&self, cp_id: &str) -> CoreResult<Counterparty> {
+        let ports = self.wire_ports()?;
+        let now = self.clock.now_epoch_ms();
+        if let Some(cp) = self.wire_cache.by_id.get(&cp_id.to_owned(), now) {
+            return Ok(cp);
+        }
+        let cp = ports
+            .counterparties
+            .find(cp_id)
+            .await
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        self.wire_cache
+            .by_id
+            .insert(cp_id.to_owned(), cp.clone(), now);
+        Ok(cp)
+    }
+
+    /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
+    pub async fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
+        let policy = self
+            .wire_policy(
+                &req.org_id,
+                req.counterparty_id.as_deref(),
+                req.channel,
+                true,
+            )
+            .await?;
+        let signer_binding = self
+            .current(Some(&req.org_id), &policy.signer_key_label)
+            .await?;
+        let signer = self.resolver.cached_authentication(&signer_binding).await?;
         let (receiver_org_id, recipient) = match &req.counterparty_id {
             Some(cp_id) => {
-                let now = self.clock.now_epoch_ms();
-                let not_found = || CryptoError::new(Reason::KeyNotFound);
-                let cp = self
-                    .wire_cache
-                    .by_id
-                    .get_or_load(cp_id.clone(), now, || {
-                        ports.counterparties.find(cp_id).map_err(store)
-                    })?
-                    .ok_or_else(not_found)?;
+                let cp = self.counterparty_by_id(cp_id).await?;
                 if !cp.active || cp.org_id.as_deref() != Some(req.org_id.as_str()) {
                     return fail(Reason::KeyStatusNotUsable);
                 }
-                let label = &policy.recipient_key_label;
-                let version = self
-                    .wire_cache
-                    .current_encryption
-                    .get_or_load((cp_id.clone(), label.clone()), now, || {
-                        ports
-                            .counterparties
-                            .current_encryption_version(cp_id, label)
-                            .map_err(store)
-                    })?
-                    .ok_or_else(not_found)?;
                 let key = self
-                    .wire_cache
-                    .encryption
-                    .get_or_load((cp_id.clone(), label.clone(), version), now, || match ports
-                        .counterparties
-                        .encryption_key(cp_id, label, version)
-                        .map_err(store)?
-                    {
-                        Some(rec) => Ok(Some(Arc::new(self.resolver.encryption_from(rec)?))),
-                        None => Ok(None),
-                    })?
-                    .ok_or_else(not_found)?;
+                    .partner_encryption_key(cp_id, &policy.recipient_key_label)
+                    .await?;
                 (cp.partner_org_id, key)
             }
             None => {
@@ -788,9 +904,10 @@ impl Engine {
                     .internal_receiver_org_id
                     .clone()
                     .unwrap_or_else(|| req.org_id.clone());
-                let key = self.resolver.cached_encryption(
-                    &self.current(Some(&receiver), &policy.recipient_key_label)?,
-                )?;
+                let binding = self
+                    .current(Some(&receiver), &policy.recipient_key_label)
+                    .await?;
+                let key = self.resolver.cached_encryption(&binding).await?;
                 (receiver, key)
             }
         };
@@ -815,7 +932,7 @@ impl Engine {
 
     /// Opens an inbound envelope in the receiver order of Section 9.5. `message_id` and the new
     /// `sequence` are recorded in the replay store only after verification and decryption succeed.
-    pub fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
+    pub async fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
         let ports = self.wire_ports()?;
         // Step 1: parse.
         let env =
@@ -829,23 +946,29 @@ impl Engine {
             None
         } else {
             let key = (rx.org_id.clone(), h.sender_org_id.clone());
-            let cp = self
-                .wire_cache
-                .by_partner_org
-                .get_or_load(key, self.clock.now_epoch_ms(), || {
-                    ports
+            let now = self.clock.now_epoch_ms();
+            let cp = match self.wire_cache.by_partner_org.get(&key, now) {
+                Some(cp) => cp,
+                None => {
+                    let cp = ports
                         .counterparties
                         .find_by_partner_org(Some(&rx.org_id), &h.sender_org_id)
-                        .map_err(store)
-                })?
-                .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                        .await
+                        .map_err(store)?
+                        .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                    self.wire_cache.by_partner_org.insert(key, cp.clone(), now);
+                    cp
+                }
+            };
             if !cp.active {
                 return fail(Reason::KeyStatusNotUsable);
             }
             Some(cp)
         };
         let cp_id = counterparty.as_ref().map(|c| c.counterparty_id.as_str());
-        let policy = self.wire_policy(&rx.org_id, cp_id, rx.channel, false)?;
+        let policy = self
+            .wire_policy(&rx.org_id, cp_id, rx.channel, false)
+            .await?;
         if h.recipient_key_label != policy.recipient_key_label {
             return fail(Reason::BindingMismatch);
         }
@@ -856,38 +979,43 @@ impl Engine {
                     h.signer_key_label.clone(),
                     h.signer_key_version,
                 );
-                self.wire_cache
-                    .signature
-                    .get_or_load(key, self.clock.now_epoch_ms(), || {
-                        match ports
+                let now = self.clock.now_epoch_ms();
+                match self.wire_cache.signature.get(&key, now) {
+                    Some(k) => k,
+                    None => {
+                        let rec = ports
                             .counterparties
                             .signature_key(id, &h.signer_key_label, h.signer_key_version)
+                            .await
                             .map_err(store)?
-                        {
-                            Some(rec) => {
-                                Ok(Some(Arc::new(self.resolver.authentication_from(rec)?)))
-                            }
-                            None => Ok(None),
-                        }
-                    })?
-                    .ok_or(CryptoError::new(Reason::KeyNotFound))?
+                            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                        let k = Arc::new(self.resolver.authentication_from(rec).await?);
+                        self.wire_cache.signature.insert(key, k.clone(), now);
+                        k
+                    }
+                }
             }
-            None => self.resolver.cached_authentication(&Binding {
-                org_id: Some(h.sender_org_id.clone()),
-                key_label: h.signer_key_label.clone(),
-                key_version: h.signer_key_version,
-            })?,
+            None => {
+                let b = Binding {
+                    org_id: Some(h.sender_org_id.clone()),
+                    key_label: h.signer_key_label.clone(),
+                    key_version: h.signer_key_version,
+                };
+                self.resolver.cached_authentication(&b).await?
+            }
         };
-        let recipient = self.resolver.cached_encryption(&Binding {
+        let recipient_binding = Binding {
             org_id: Some(h.receiver_org_id.clone()),
             key_label: h.recipient_key_label.clone(),
             key_version: h.recipient_key_version,
-        })?;
+        };
+        let recipient = self.resolver.cached_encryption(&recipient_binding).await?;
         // Step 4: replay state.
         let message_id_seen = match &h.message_id {
             Some(id) => ports
                 .replay
                 .seen(&h.sender_org_id, h.channel, id)
+                .await
                 .map_err(store)?,
             None => false,
         };
@@ -896,6 +1024,7 @@ impl Engine {
             Some(session) => ports
                 .replay
                 .last_sequence(&h.sender_org_id, h.channel, session, stream)
+                .await
                 .map_err(store)?,
             None => None,
         };
@@ -914,10 +1043,10 @@ impl Engine {
         let opened = self
             .core
             .open_wire(&ResolvedWireKeys { signer, recipient }, &env, &ctx)?;
-        // Step 7: record only after success.
-        if let Some(id) = &h.message_id {
-            // A concurrent receiver that accepted the same message first wins.
-            if !ports
+        // Step 7: record only after success; a concurrent receiver that accepted the same message
+        // first wins.
+        if let Some(id) = &h.message_id
+            && !ports
                 .replay
                 .record(
                     &h.sender_org_id,
@@ -925,15 +1054,16 @@ impl Engine {
                     id,
                     now.saturating_add(window_ms),
                 )
+                .await
                 .map_err(store)?
-            {
-                return fail(Reason::ReplayDetected);
-            }
+        {
+            return fail(Reason::ReplayDetected);
         }
         if let (Some(session), Some(seq)) = (&h.session_id, h.sequence)
             && !ports
                 .replay
                 .advance_sequence(&h.sender_org_id, h.channel, session, stream, seq)
+                .await
                 .map_err(store)?
         {
             return fail(Reason::SequenceNotIncreasing);
@@ -968,15 +1098,11 @@ impl Engine {
         c.signature.clear();
     }
 
-    /// The key resolver (for cache invalidation after rotation or status changes).
-    pub fn resolver(&self) -> &KeyResolver {
-        &self.resolver
-    }
-
-    fn policy(&self, table: &str, column: &str) -> CoreResult<FieldPolicy> {
+    async fn policy(&self, table: &str, column: &str) -> CoreResult<FieldPolicy> {
         let p = self
             .policies
             .find(&self.service_name, table, column)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::PolicyNotFound))?;
         if !p.active {
@@ -1021,10 +1147,11 @@ impl Engine {
             .collect()
     }
 
-    fn current(&self, org_id: Option<&str>, key_label: &str) -> CoreResult<Binding> {
+    async fn current(&self, org_id: Option<&str>, key_label: &str) -> CoreResult<Binding> {
         let version = self
             .metadata
             .current_version(org_id, key_label)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         Ok(Binding {
@@ -1048,19 +1175,18 @@ impl Engine {
     }
 
     /// Protects a field with the current key version of its policy's label.
-    pub fn protect_field(
+    pub async fn protect_field(
         &self,
         ctx: &FieldContext,
         plaintext: &[u8],
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let policy = self.policy(&ctx.table, &ctx.column)?;
+        let policy = self.policy(&ctx.table, &ctx.column).await?;
         if policy.blind_index == BlindIndexMode::Compound || policy.data_subject_scope {
             return fail(Reason::PolicyNotSupported);
         }
-        let keys = self
-            .resolver
-            .resolve(&self.current(org_id, &policy.key_label)?)?;
+        let binding = self.current(org_id, &policy.key_label).await?;
+        let keys = self.resolver.resolve(&binding).await?;
         let normalized = Self::normalized(&policy, plaintext)?;
         self.core
             .protect_field(&keys, ctx, plaintext, normalized.as_deref())
@@ -1068,14 +1194,14 @@ impl Engine {
 
     /// Protects a field with a compound blind index. `others` holds the values of the other
     /// columns listed in the policy; the field's own value is `plaintext`.
-    pub fn protect_field_compound(
+    pub async fn protect_field_compound(
         &self,
         ctx: &FieldContext,
         plaintext: &[u8],
         others: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let policy = self.policy(&ctx.table, &ctx.column)?;
+        let policy = self.policy(&ctx.table, &ctx.column).await?;
         if policy.blind_index != BlindIndexMode::Compound {
             return fail(Reason::PolicyNotSupported);
         }
@@ -1084,9 +1210,8 @@ impl Engine {
         let mut values: Vec<(&str, &str)> = vec![(ctx.column.as_str(), own)];
         values.extend_from_slice(others);
         let parts = Self::compound_parts(&policy, &values)?;
-        let keys = self
-            .resolver
-            .resolve(&self.current(org_id, &policy.key_label)?)?;
+        let binding = self.current(org_id, &policy.key_label).await?;
+        let keys = self.resolver.resolve(&binding).await?;
         let key = keys
             .blind_index
             .first()
@@ -1103,14 +1228,14 @@ impl Engine {
 
     /// Compound blind indexes of query values (one per listed column) for every usable key
     /// version, for `_bi IN (...)`.
-    pub fn compound_blind_indexes_for_query(
+    pub async fn compound_blind_indexes_for_query(
         &self,
         table: &str,
         column: &str,
         values: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
-        let policy = self.policy(table, column)?;
+        let policy = self.policy(table, column).await?;
         if policy.blind_index != BlindIndexMode::Compound {
             return fail(Reason::PolicyNotSupported);
         }
@@ -1123,13 +1248,15 @@ impl Engine {
         for version in self
             .metadata
             .usable_versions(org_id, &policy.key_label)
+            .await
             .map_err(store)?
         {
-            let keys = self.resolver.resolve(&Binding {
+            let binding = Binding {
                 org_id: org_id.map(str::to_owned),
                 key_label: policy.key_label.clone(),
                 key_version: version,
-            })?;
+            };
+            let keys = self.resolver.resolve(&binding).await?;
             out.extend(
                 self.core
                     .compound_blind_indexes(&keys.blind_index, table, &borrowed)?,
@@ -1140,32 +1267,133 @@ impl Engine {
 
     /// Opens a field with the key version its stored value names; the value must belong to the
     /// field's key label.
-    pub fn open_field(
+    pub async fn open_field(
         &self,
         ctx: &FieldContext,
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let policy = self.policy(&ctx.table, &ctx.column)?;
+        let policy = self.policy(&ctx.table, &ctx.column).await?;
         if policy.data_subject_scope {
             return fail(Reason::PolicyNotSupported);
         }
         if value.binding.key_label != policy.key_label {
             return fail(Reason::BindingMismatch);
         }
-        let keys = self.resolver.resolve(&value.binding)?;
+        let keys = self.resolver.resolve(&value.binding).await?;
         self.core.open_field(&keys, ctx, value)
+    }
+
+    /// Blind indexes of a query value for every usable key version, for `_bi IN (...)`.
+    pub async fn blind_indexes_for_query(
+        &self,
+        table: &str,
+        column: &str,
+        value: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<Vec<u8>>> {
+        let policy = self.policy(table, column).await?;
+        if policy.blind_index == BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let normalized = Self::normalized(&policy, value.as_bytes())?
+            .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
+        let versions = self
+            .metadata
+            .usable_versions(org_id, &policy.key_label)
+            .await
+            .map_err(store)?;
+        let mut out = Vec::new();
+        for version in versions {
+            let binding = Binding {
+                org_id: org_id.map(str::to_owned),
+                key_label: policy.key_label.clone(),
+                key_version: version,
+            };
+            let keys = self.resolver.resolve(&binding).await?;
+            out.extend(
+                self.core
+                    .blind_indexes(&keys.blind_index, table, column, &normalized)?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Protects a log field with the current version of a logging-purpose key label.
+    pub async fn protect_log_field(
+        &self,
+        ctx: &LogContext,
+        plaintext: &[u8],
+        key_label: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        let binding = self.current(org_id, key_label).await?;
+        let keys = self.resolver.resolve(&binding).await?;
+        self.core.protect_log_field(&keys, ctx, plaintext)
+    }
+
+    /// Opens a log field with the key version its stored value names.
+    pub async fn open_log_field(
+        &self,
+        ctx: &LogContext,
+        value: &ProtectedValue,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let keys = self.resolver.resolve(&value.binding).await?;
+        self.core.open_log_field(&keys, ctx, value)
+    }
+
+    /// Keys and a new UUIDv7 `file_id` for sealing a file under the current version of
+    /// `key_label`; drive [`CryptoCore::seal_file`] with the host's own I/O.
+    pub async fn file_keys_for_write(
+        &self,
+        key_label: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<(Arc<ResolvedFieldKeys>, String)> {
+        let binding = self.current(org_id, key_label).await?;
+        let keys = self.resolver.resolve(&binding).await?;
+        Ok((keys, self.new_uuid_v7()?))
+    }
+
+    /// Keys for opening a file from its prefix (`"PQCF"`, length, header); the header's key label
+    /// must equal `key_label`. Drive [`CryptoCore::open_file`] with the host's own I/O.
+    pub async fn file_keys_for_read(
+        &self,
+        prefix: &[u8],
+        key_label: &str,
+    ) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        let header = crate::files::parse_prefix(prefix)?;
+        if header.binding.key_label != key_label {
+            return fail(Reason::BindingMismatch);
+        }
+        self.resolver.resolve(&header.binding).await
+    }
+
+    fn new_uuid_v7(&self) -> CoreResult<String> {
+        let provider = self
+            .resolver
+            .chain
+            .provider(0)
+            .ok_or(CryptoError::new(Reason::ProviderUnavailable))?;
+        let random: [u8; 10] = provider
+            .random_bytes(10)?
+            .try_into()
+            .map_err(|_| CryptoError::new(Reason::ProviderFailure))?;
+        Ok(crate::ids::uuid_v7(self.clock.now_epoch_ms(), &random))
     }
 
     // ------------------------------------------------------------------------- Mode C
 
-    fn subject_ports(&self) -> CoreResult<&SubjectPorts> {
+    fn subject_ports(&self) -> CoreResult<&AsyncSubjectPorts> {
         self.subjects
             .as_ref()
             .ok_or(CryptoError::new(Reason::PolicyNotSupported))
     }
 
-    fn subject_policy(&self, ctx: &FieldContext, data_subject_id: &str) -> CoreResult<FieldPolicy> {
-        let policy = self.policy(&ctx.table, &ctx.column)?;
+    async fn subject_policy(
+        &self,
+        ctx: &FieldContext,
+        data_subject_id: &str,
+    ) -> CoreResult<FieldPolicy> {
+        let policy = self.policy(&ctx.table, &ctx.column).await?;
         if !policy.data_subject_scope || policy.blind_index == BlindIndexMode::Compound {
             return fail(Reason::PolicyNotSupported);
         }
@@ -1199,10 +1427,11 @@ impl Engine {
     }
 
     /// The KEK reference of a purpose key version, if the version may be used for `write` or read.
-    fn kek_ref(&self, binding: &Binding, write: bool) -> CoreResult<String> {
+    async fn kek_ref(&self, binding: &Binding, write: bool) -> CoreResult<String> {
         let rec = self
             .metadata
             .encryption_key(binding)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         if rec.kem_algorithm.is_some() {
@@ -1220,7 +1449,11 @@ impl Engine {
             .ok_or(CryptoError::new(Reason::KeyNotFound))
     }
 
-    fn unwrap_subject_key(&self, rec: &WrappedSubjectKey, cipher: &str) -> CoreResult<KeyHandle> {
+    async fn unwrap_subject_key(
+        &self,
+        rec: &WrappedSubjectKey,
+        cipher: &str,
+    ) -> CoreResult<KeyHandle> {
         let ports = self.subject_ports()?;
         if rec.wrap_algorithm != ports.wrapper.algorithm() {
             return fail(Reason::AlgorithmMismatch);
@@ -1230,20 +1463,23 @@ impl Engine {
             key_label: rec.key_label.clone(),
             key_version: rec.wrapping_key_version,
         };
-        let kek_ref = self.kek_ref(&binding, false)?;
-        ports.wrapper.unwrap(
-            &KekBinding {
-                binding: &binding,
-                kek_ref: &kek_ref,
-            },
-            &rec.wrapped_key,
-            cipher,
-        )
+        let kek_ref = self.kek_ref(&binding, false).await?;
+        ports
+            .wrapper
+            .unwrap(
+                KekBinding {
+                    binding: &binding,
+                    kek_ref: &kek_ref,
+                },
+                &rec.wrapped_key,
+                cipher,
+            )
+            .await
     }
 
     /// The subject's key from the cache, or its record (unwrapped later, after verification). An
     /// erased subject has no record (`KeyNotFound`).
-    fn subject_key_source(
+    async fn subject_key_source(
         &self,
         k: &SubjectCacheKey,
     ) -> CoreResult<Result<SubjectKey, WrappedSubjectKey>> {
@@ -1254,12 +1490,13 @@ impl Engine {
             .subject_ports()?
             .keys
             .find(k.0.as_deref(), &k.1, &k.2)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
         Ok(Err(rec))
     }
 
-    fn unwrap_and_cache(
+    async fn unwrap_and_cache(
         &self,
         k: &SubjectCacheKey,
         rec: &WrappedSubjectKey,
@@ -1267,7 +1504,7 @@ impl Engine {
     ) -> CoreResult<SubjectKey> {
         let key = SubjectKey {
             id: rec.subject_key_id.clone(),
-            key: Arc::new(self.unwrap_subject_key(rec, cipher)?),
+            key: Arc::new(self.unwrap_subject_key(rec, cipher).await?),
         };
         self.cache_subject_key(k.clone(), key.clone());
         Ok(key)
@@ -1275,7 +1512,7 @@ impl Engine {
 
     /// The subject's key for writing; generated and wrapped under the current version's KEK on the
     /// subject's first write.
-    fn subject_key_for_write(
+    async fn subject_key_for_write(
         &self,
         current: &Binding,
         data_subject_id: &str,
@@ -1286,14 +1523,14 @@ impl Engine {
             data_subject_id.to_owned(),
             current.key_label.clone(),
         );
-        match self.subject_key_source(&k) {
+        match self.subject_key_source(&k).await {
             Ok(Ok(key)) => return Ok(key),
-            Ok(Err(rec)) => return self.unwrap_and_cache(&k, &rec, cipher),
+            Ok(Err(rec)) => return self.unwrap_and_cache(&k, &rec, cipher).await,
             Err(e) if e.reason() == Reason::KeyNotFound => {}
             Err(e) => return Err(e),
         }
         let ports = self.subject_ports()?;
-        let kek_ref = self.kek_ref(current, true)?;
+        let kek_ref = self.kek_ref(current, true).await?;
         let provider = match self.resolver.chain.resolve(cipher)? {
             Resolution::Direct(i) => self
                 .resolver
@@ -1303,38 +1540,35 @@ impl Engine {
             Resolution::Composed { .. } => return fail(Reason::AlgorithmMismatch),
         };
         let generated = provider.generate_key(cipher)?;
-        let random: [u8; 10] = provider
-            .random_bytes(10)?
-            .try_into()
-            .map_err(|_| CryptoError::new(Reason::ProviderUnavailable))?;
-        let subject_key_id = crate::ids::uuid_v7(self.clock.now_epoch_ms(), &random);
-        let wrapped_key = ports.wrapper.wrap(
-            &KekBinding {
-                binding: current,
-                kek_ref: &kek_ref,
-            },
-            &generated.handle,
-        )?;
-        let inserted = ports
-            .keys
-            .insert(&WrappedSubjectKey {
-                subject_key_id: subject_key_id.clone(),
-                org_id: current.org_id.clone(),
-                data_subject_id: data_subject_id.to_owned(),
-                key_label: current.key_label.clone(),
-                wrapping_key_version: current.key_version,
-                wrap_algorithm: ports.wrapper.algorithm().to_owned(),
-                wrapped_key,
-                legal_hold: false,
-                legal_hold_reason: None,
-                erasure_deferred: false,
-            })
-            .map_err(store)?;
+        let subject_key_id = self.new_uuid_v7()?;
+        let wrapped_key = ports
+            .wrapper
+            .wrap(
+                KekBinding {
+                    binding: current,
+                    kek_ref: &kek_ref,
+                },
+                &generated.handle,
+            )
+            .await?;
+        let record = WrappedSubjectKey {
+            subject_key_id: subject_key_id.clone(),
+            org_id: current.org_id.clone(),
+            data_subject_id: data_subject_id.to_owned(),
+            key_label: current.key_label.clone(),
+            wrapping_key_version: current.key_version,
+            wrap_algorithm: ports.wrapper.algorithm().to_owned(),
+            wrapped_key,
+            legal_hold: false,
+            legal_hold_reason: None,
+            erasure_deferred: false,
+        };
+        let inserted = ports.keys.insert(&record).await.map_err(store)?;
         if !inserted {
             // A concurrent writer created the subject's key first; use that one.
-            return match self.subject_key_source(&k)? {
+            return match self.subject_key_source(&k).await? {
                 Ok(key) => Ok(key),
-                Err(rec) => self.unwrap_and_cache(&k, &rec, cipher),
+                Err(rec) => self.unwrap_and_cache(&k, &rec, cipher).await,
             };
         }
         let key = SubjectKey {
@@ -1346,18 +1580,19 @@ impl Engine {
     }
 
     /// Protects a Mode C field (`key_scope = 'data_subject'`) with the data subject's key.
-    pub fn protect_subject_field(
+    pub async fn protect_subject_field(
         &self,
         ctx: &FieldContext,
         plaintext: &[u8],
         data_subject_id: &str,
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let policy = self.subject_policy(ctx, data_subject_id)?;
-        let binding = self.current(org_id, &policy.key_label)?;
-        let keys = self.resolver.resolve(&binding)?;
-        let subject =
-            self.subject_key_for_write(&binding, data_subject_id, &keys.encryption.cipher)?;
+        let policy = self.subject_policy(ctx, data_subject_id).await?;
+        let binding = self.current(org_id, &policy.key_label).await?;
+        let keys = self.resolver.resolve(&binding).await?;
+        let subject = self
+            .subject_key_for_write(&binding, data_subject_id, &keys.encryption.cipher)
+            .await?;
         let normalized = Self::normalized(&policy, plaintext)?;
         let r = SubjectKeyRef {
             data_subject_id,
@@ -1375,23 +1610,23 @@ impl Engine {
 
     /// Opens a Mode C field: verifies first (the input binds the subject and subject key
     /// identifiers), then unwraps the subject key and decrypts.
-    pub fn open_subject_field(
+    pub async fn open_subject_field(
         &self,
         ctx: &FieldContext,
         value: &ProtectedValue,
         data_subject_id: &str,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let policy = self.subject_policy(ctx, data_subject_id)?;
+        let policy = self.subject_policy(ctx, data_subject_id).await?;
         if value.binding.key_label != policy.key_label {
             return fail(Reason::BindingMismatch);
         }
-        let keys = self.resolver.resolve(&value.binding)?;
+        let keys = self.resolver.resolve(&value.binding).await?;
         let k: SubjectCacheKey = (
             value.binding.org_id.clone(),
             data_subject_id.to_owned(),
             policy.key_label.clone(),
         );
-        let source = self.subject_key_source(&k)?;
+        let source = self.subject_key_source(&k).await?;
         let subject_key_id = match &source {
             Ok(key) => key.id.clone(),
             Err(rec) => rec.subject_key_id.clone(),
@@ -1400,18 +1635,23 @@ impl Engine {
             data_subject_id,
             subject_key_id: &subject_key_id,
         };
+        // Verify first; only then obtain (unwrap) the subject key.
+        let verified = self.core.verify_subject_field(&keys, r, ctx, value)?;
+        let key = match source {
+            Ok(key) => key.key,
+            Err(rec) => {
+                self.unwrap_and_cache(&k, &rec, &keys.encryption.cipher)
+                    .await?
+                    .key
+            }
+        };
         self.core
-            .open_subject_field(&keys, r, ctx, value, || match source {
-                Ok(key) => Ok(key.key),
-                Err(rec) => Ok(self
-                    .unwrap_and_cache(&k, &rec, &keys.encryption.cipher)?
-                    .key),
-            })
+            .decrypt_verified_subject_field(&keys, verified, &key)
     }
 
     /// Places a legal hold on a data subject's keys (e.g., KYC or AML retention). The reason must
     /// not contain personal data.
-    pub fn set_legal_hold(
+    pub async fn set_legal_hold(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -1423,11 +1663,13 @@ impl Engine {
         self.subject_ports()?
             .keys
             .set_legal_hold(org_id, data_subject_id, Some(reason))
+            .await
             .map_err(store)
     }
 
-    /// Releases a legal hold. A deferred erasure runs when [`erase_data_subject`](Self::erase_data_subject) is called again.
-    pub fn release_legal_hold(
+    /// Releases a legal hold. A deferred erasure runs when
+    /// [`erase_data_subject`](Self::erase_data_subject) is called again.
+    pub async fn release_legal_hold(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -1435,13 +1677,14 @@ impl Engine {
         self.subject_ports()?
             .keys
             .set_legal_hold(org_id, data_subject_id, None)
+            .await
             .map_err(store)
     }
 
     /// Erases a data subject (Section 9.8): deletes the wrapped subject keys and evicts them from
     /// this engine's cache, or defers while a legal hold applies. Other processes drop cached keys
     /// within the key-cache lifetime.
-    pub fn erase_data_subject(
+    pub async fn erase_data_subject(
         &self,
         org_id: Option<&str>,
         data_subject_id: &str,
@@ -1453,17 +1696,20 @@ impl Engine {
         let keys = ports
             .keys
             .find_for_subject(org_id, data_subject_id)
+            .await
             .map_err(store)?;
         if keys.iter().any(|k| k.legal_hold) {
             ports
                 .keys
                 .mark_erasure_deferred(org_id, data_subject_id)
+                .await
                 .map_err(store)?;
             return Ok(ErasureOutcome::DeferredLegalHold);
         }
         let deleted = ports
             .keys
             .delete(org_id, data_subject_id, None)
+            .await
             .map_err(store)?;
         self.subject_cache()
             .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
@@ -1472,35 +1718,40 @@ impl Engine {
 
     /// Re-wraps up to `limit` subject keys of a label under the current version's KEK after
     /// rotation (the bulk data is not re-encrypted). Returns the number re-wrapped; call until 0.
-    pub fn rewrap_subject_keys(
+    pub async fn rewrap_subject_keys(
         &self,
         org_id: Option<&str>,
         key_label: &str,
         limit: u32,
     ) -> CoreResult<u64> {
         let ports = self.subject_ports()?;
-        let current = self.current(org_id, key_label)?;
+        let current = self.current(org_id, key_label).await?;
         let cipher = self
             .metadata
             .encryption_key(&current)
+            .await
             .map_err(store)?
             .ok_or(CryptoError::new(Reason::KeyNotFound))?
             .cipher;
-        let kek_ref = self.kek_ref(&current, true)?;
+        let kek_ref = self.kek_ref(&current, true).await?;
         let mut done: u64 = 0;
         for rec in ports
             .keys
             .find_stale(org_id, key_label, current.key_version, limit)
+            .await
             .map_err(store)?
         {
-            let key = self.unwrap_subject_key(&rec, &cipher)?;
-            let wrapped = ports.wrapper.wrap(
-                &KekBinding {
-                    binding: &current,
-                    kek_ref: &kek_ref,
-                },
-                &key,
-            )?;
+            let key = self.unwrap_subject_key(&rec, &cipher).await?;
+            let wrapped = ports
+                .wrapper
+                .wrap(
+                    KekBinding {
+                        binding: &current,
+                        kek_ref: &kek_ref,
+                    },
+                    &key,
+                )
+                .await?;
             let ok = ports
                 .keys
                 .rewrap(
@@ -1511,6 +1762,7 @@ impl Engine {
                     current.key_version,
                     &wrapped,
                 )
+                .await
                 .map_err(store)?;
             if ok {
                 done = done.saturating_add(1);
@@ -1518,8 +1770,132 @@ impl Engine {
         }
         Ok(done)
     }
+}
 
-    /// Blind indexes of a query value for every usable key version, for `_bi IN (...)`.
+// ----------------------------------------------------------------------------- blocking form
+
+impl Engine {
+    /// Creates the engine over blocking ports. `chain` must have passed the startup capability
+    /// check.
+    pub fn new(
+        service_name: &str,
+        chain: Arc<ProviderChain>,
+        metadata: Arc<dyn KeyMetadataRepository>,
+        secrets: Arc<dyn SecretKeyStore>,
+        policies: Arc<dyn FieldPolicyRepository>,
+        clock: Arc<dyn Clock>,
+        key_cache_ttl_seconds: u64,
+    ) -> Self {
+        Self {
+            inner: AsyncEngine::new(
+                service_name,
+                chain,
+                Arc::new(Inline(metadata)),
+                Arc::new(Inline(secrets)),
+                Arc::new(Inline(policies)),
+                clock,
+                key_cache_ttl_seconds,
+            ),
+        }
+    }
+
+    /// Enables Mode C fields and erasure.
+    pub fn with_data_subjects(mut self, ports: SubjectPorts) -> Self {
+        self.inner = self.inner.with_data_subjects(AsyncSubjectPorts {
+            keys: Arc::new(Inline(ports.keys)),
+            wrapper: Arc::new(Inline(ports.wrapper)),
+        });
+        self
+    }
+
+    /// Enables wire envelopes.
+    pub fn with_wire(mut self, ports: WirePorts) -> Self {
+        self.inner = self.inner.with_wire(AsyncWirePorts {
+            counterparties: Arc::new(Inline(ports.counterparties)),
+            policies: Arc::new(Inline(ports.policies)),
+            replay: Arc::new(Inline(ports.replay)),
+        });
+        self
+    }
+
+    /// The key resolver (for cache invalidation after rotation or status changes).
+    pub fn resolver(&self) -> &KeyResolver {
+        &self.inner.resolver
+    }
+
+    /// Resolves the keys of one binding (blocking form of [`KeyResolver::resolve`]).
+    pub fn resolve_keys(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        block_on(self.inner.resolver.resolve(binding))
+    }
+
+    /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
+    pub fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
+        block_on(self.inner.seal_wire(req, payload))
+    }
+
+    /// Opens an inbound envelope (Section 9.5); see [`AsyncEngine::open_wire`].
+    pub fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
+        block_on(self.inner.open_wire(json, rx))
+    }
+
+    /// See [`AsyncEngine::invalidate_counterparty`].
+    pub fn invalidate_counterparty(&self, counterparty_id: &str) {
+        self.inner.invalidate_counterparty(counterparty_id);
+    }
+
+    /// See [`AsyncEngine::clear_wire_cache`].
+    pub fn clear_wire_cache(&self) {
+        self.inner.clear_wire_cache();
+    }
+
+    /// Protects a field with the current key version of its policy's label.
+    pub fn protect_field(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        block_on(self.inner.protect_field(ctx, plaintext, org_id))
+    }
+
+    /// See [`AsyncEngine::protect_field_compound`].
+    pub fn protect_field_compound(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        others: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        block_on(
+            self.inner
+                .protect_field_compound(ctx, plaintext, others, org_id),
+        )
+    }
+
+    /// See [`AsyncEngine::compound_blind_indexes_for_query`].
+    pub fn compound_blind_indexes_for_query(
+        &self,
+        table: &str,
+        column: &str,
+        values: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<Vec<u8>>> {
+        block_on(
+            self.inner
+                .compound_blind_indexes_for_query(table, column, values, org_id),
+        )
+    }
+
+    /// See [`AsyncEngine::open_field`].
+    pub fn open_field(
+        &self,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        block_on(self.inner.open_field(ctx, value))
+    }
+
+    /// See [`AsyncEngine::blind_indexes_for_query`].
     pub fn blind_indexes_for_query(
         &self,
         table: &str,
@@ -1527,33 +1903,13 @@ impl Engine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
-        let policy = self.policy(table, column)?;
-        if policy.blind_index == BlindIndexMode::Compound {
-            return fail(Reason::PolicyNotSupported);
-        }
-        let normalized = Self::normalized(&policy, value.as_bytes())?
-            .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
-        let versions = self
-            .metadata
-            .usable_versions(org_id, &policy.key_label)
-            .map_err(store)?;
-        let mut out = Vec::new();
-        for version in versions {
-            let binding = Binding {
-                org_id: org_id.map(str::to_owned),
-                key_label: policy.key_label.clone(),
-                key_version: version,
-            };
-            let keys = self.resolver.resolve(&binding)?;
-            out.extend(
-                self.core
-                    .blind_indexes(&keys.blind_index, table, column, &normalized)?,
-            );
-        }
-        Ok(out)
+        block_on(
+            self.inner
+                .blind_indexes_for_query(table, column, value, org_id),
+        )
     }
 
-    /// Protects a log field with the current version of a logging-purpose key label.
+    /// See [`AsyncEngine::protect_log_field`].
     pub fn protect_log_field(
         &self,
         ctx: &LogContext,
@@ -1561,17 +1917,80 @@ impl Engine {
         key_label: &str,
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let keys = self.resolver.resolve(&self.current(org_id, key_label)?)?;
-        self.core.protect_log_field(&keys, ctx, plaintext)
+        block_on(
+            self.inner
+                .protect_log_field(ctx, plaintext, key_label, org_id),
+        )
     }
 
-    /// Opens a log field with the key version its stored value names.
+    /// See [`AsyncEngine::open_log_field`].
     pub fn open_log_field(
         &self,
         ctx: &LogContext,
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let keys = self.resolver.resolve(&value.binding)?;
-        self.core.open_log_field(&keys, ctx, value)
+        block_on(self.inner.open_log_field(ctx, value))
+    }
+
+    /// See [`AsyncEngine::protect_subject_field`].
+    pub fn protect_subject_field(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        data_subject_id: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        block_on(
+            self.inner
+                .protect_subject_field(ctx, plaintext, data_subject_id, org_id),
+        )
+    }
+
+    /// See [`AsyncEngine::open_subject_field`].
+    pub fn open_subject_field(
+        &self,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+        data_subject_id: &str,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        block_on(self.inner.open_subject_field(ctx, value, data_subject_id))
+    }
+
+    /// See [`AsyncEngine::set_legal_hold`].
+    pub fn set_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: &str,
+    ) -> CoreResult<u64> {
+        block_on(self.inner.set_legal_hold(org_id, data_subject_id, reason))
+    }
+
+    /// See [`AsyncEngine::release_legal_hold`].
+    pub fn release_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> CoreResult<u64> {
+        block_on(self.inner.release_legal_hold(org_id, data_subject_id))
+    }
+
+    /// See [`AsyncEngine::erase_data_subject`].
+    pub fn erase_data_subject(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> CoreResult<ErasureOutcome> {
+        block_on(self.inner.erase_data_subject(org_id, data_subject_id))
+    }
+
+    /// See [`AsyncEngine::rewrap_subject_keys`].
+    pub fn rewrap_subject_keys(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        limit: u32,
+    ) -> CoreResult<u64> {
+        block_on(self.inner.rewrap_subject_keys(org_id, key_label, limit))
     }
 }

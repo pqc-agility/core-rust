@@ -8,8 +8,6 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::crypto_core::CoreResult;
-
 /// Map size above which an insert first removes expired entries.
 const SWEEP_AT: usize = 1024;
 
@@ -47,23 +45,6 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
             map.retain(|_, (_, expires)| now_ms < *expires);
         }
         map.insert(key, (value, now_ms.saturating_add(self.ttl_ms)));
-    }
-
-    /// The cached value, or `load()` cached when it returns `Some`. `None` is not cached.
-    pub(crate) fn get_or_load(
-        &self,
-        key: K,
-        now_ms: u64,
-        load: impl FnOnce() -> CoreResult<Option<V>>,
-    ) -> CoreResult<Option<V>> {
-        if let Some(v) = self.get(&key, now_ms) {
-            return Ok(Some(v));
-        }
-        let loaded = load()?;
-        if let Some(v) = &loaded {
-            self.insert(key, v.clone(), now_ms);
-        }
-        Ok(loaded)
     }
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(&K, &V) -> bool) {
