@@ -2,7 +2,7 @@
 
 The shared, memory-safe Rust core of the PQC Agility library, implementing the normative specification in [`pqc-agility/spec`](https://github.com/pqc-agility/spec) (Blueprint v8.2, Part II). Language bindings for Node.js, .NET, JVM languages, Python, Go, PHP, Ruby, and others will call this core through FFI, alongside native implementations that pass the same conformance vectors (Blueprint Sections 6.3 and 6.4).
 
-> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and two cryptographic backends (`aws-lc-rs` and RustCrypto) that together cover every algorithm in the NIST profile. The sans-I/O core protects and opens database fields, blind indexes, log fields, wire envelopes, and files; the runtime engine and key resolver serve fields, standalone and compound blind indexes, log fields, and wire envelopes through storage ports (in-memory adapter so far).
+> **Status: early development — not for production use.** The current release implements the deterministic byte formats and identifier rules of the specification, the provider chain, and two cryptographic backends (`aws-lc-rs` and RustCrypto) that together cover every algorithm in the NIST profile. The sans-I/O core protects and opens database fields, blind indexes, log fields, wire envelopes, and files; the runtime engine and key resolver serve fields (including Mode C per-data-subject keys with erasure), standalone and compound blind indexes, log fields, and wire envelopes through storage ports (in-memory adapter so far).
 
 ## What Is Implemented
 

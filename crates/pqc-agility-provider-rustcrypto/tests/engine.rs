@@ -88,6 +88,7 @@ fn spec(ds: &str, kem: Option<&str>, bi: bool) -> KeySetSpec {
         kem: kem.map(Into::into),
         ds_algorithm: ds.into(),
         blind_index: bi.then(|| "HMAC-SHA512".into()),
+        subject_kek: false,
     }
 }
 
@@ -389,6 +390,7 @@ fn mismatched_key_material_is_rejected() {
             kem_algorithm: None,
             secret_key_ref: Some(format!("{ORG}/customer-pii/v1/enc")),
             public_key: None,
+            subject_kek_ref: None,
         },
         SignatureKeyRecord {
             binding: binding("customer-pii", 2),

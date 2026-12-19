@@ -35,7 +35,7 @@ use crate::hybrid;
 use crate::kem_dek::{KemDekContext, derive_dek_handle};
 use crate::provider::{CryptoProvider, KeyHandle, ProviderError};
 use crate::signed_inputs::{
-    BlindIndex, BlindIndexCompound, DbField, KeyBinding, LogField, Payload,
+    BlindIndex, BlindIndexCompound, DbField, DbSubjectField, KeyBinding, LogField, Payload,
 };
 use crate::wire::{self, Channel, WireEnvelope, WireHeader};
 
@@ -156,11 +156,13 @@ pub enum KeyStatus {
 }
 
 impl KeyStatus {
-    fn can_write(self) -> bool {
+    /// Whether new values may be written under this status.
+    pub fn can_write(self) -> bool {
         self == KeyStatus::Active
     }
 
-    fn can_read(self) -> bool {
+    /// Whether stored values may be verified and decrypted under this status.
+    pub fn can_read(self) -> bool {
         matches!(self, KeyStatus::Active | KeyStatus::VerifyDecryptOnly)
     }
 }
@@ -200,6 +202,15 @@ pub enum EncryptionMode {
         /// Decapsulation key; required to read.
         private_key: Option<KeyHandle>,
     },
+}
+
+/// The data subject and subject key a Mode C value is bound to (`DB_FIELD_SUBJECT:v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubjectKeyRef<'a> {
+    /// Surrogate data-subject identifier.
+    pub data_subject_id: &'a str,
+    /// `data_subject_keys.subject_key_id`.
+    pub subject_key_id: &'a str,
 }
 
 /// Resolved encryption key (metadata from `message_encryption_keys`, material from the secrets store).
@@ -433,7 +444,74 @@ impl CryptoCore {
     ) -> CoreResult<ProtectedValue> {
         self.check_write(keys)?;
         let parts = self.encrypt(&keys.encryption, plaintext)?;
-        let input = field_input(&keys.encryption.binding, ctx, &parts)?;
+        self.seal_field(keys, ctx, parts, normalized_for_index, None)
+    }
+
+    /// Protects a Mode C field (Section 9.2): the value is encrypted with the data subject's key and
+    /// signed with the purpose key version's signature or MAC key. The purpose key must be Mode A.
+    pub fn protect_subject_field(
+        &self,
+        keys: &ResolvedFieldKeys,
+        subject_key: &KeyHandle,
+        subject: SubjectKeyRef<'_>,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        normalized_for_index: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        self.check_write(keys)?;
+        if !matches!(keys.encryption.mode, EncryptionMode::Symmetric(_)) {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let cipher = &keys.encryption.cipher;
+        let data_key = DataKey::Borrowed(subject_key);
+        let iv = self.random(&data_key, iv_len(cipher)?)?;
+        let ciphertext = self.encrypt_with(cipher, &data_key, &iv, plaintext)?;
+        let parts = Parts {
+            kem_ciphertext: None,
+            iv,
+            ciphertext,
+        };
+        self.seal_field(keys, ctx, parts, normalized_for_index, Some(subject))
+    }
+
+    /// Opens a Mode C field: verifies `DB_FIELD:v1` first and only then obtains the subject key
+    /// (`subject_key` is not called for a value that fails verification) and decrypts.
+    pub fn open_subject_field<F>(
+        &self,
+        keys: &ResolvedFieldKeys,
+        subject: SubjectKeyRef<'_>,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+        subject_key: F,
+    ) -> CoreResult<Zeroizing<Vec<u8>>>
+    where
+        F: FnOnce() -> CoreResult<Arc<KeyHandle>>,
+    {
+        self.check_read(keys, &value.binding)?;
+        if !matches!(keys.encryption.mode, EncryptionMode::Symmetric(_)) {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let parts = split(&keys.encryption, &value.stored_ciphertext)?;
+        let input = field_input(&value.binding, ctx, &parts, Some(subject))?;
+        self.verify(&keys.authentication, &input, &value.signature)?;
+        let handle = subject_key()?;
+        self.decrypt_with(
+            &keys.encryption.cipher,
+            &DataKey::Borrowed(&handle),
+            &parts.iv,
+            &parts.ciphertext,
+        )
+    }
+
+    fn seal_field(
+        &self,
+        keys: &ResolvedFieldKeys,
+        ctx: &FieldContext,
+        parts: Parts,
+        normalized_for_index: Option<&str>,
+        subject: Option<SubjectKeyRef<'_>>,
+    ) -> CoreResult<ProtectedValue> {
+        let input = field_input(&keys.encryption.binding, ctx, &parts, subject)?;
         let signature = self.authenticate(&keys.authentication, &input)?;
         let blind_index = match normalized_for_index {
             Some(normalized) => {
@@ -465,7 +543,7 @@ impl CryptoCore {
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.check_read(keys, &value.binding)?;
         let parts = split(&keys.encryption, &value.stored_ciphertext)?;
-        let input = field_input(&value.binding, ctx, &parts)?;
+        let input = field_input(&value.binding, ctx, &parts, None)?;
         self.verify(&keys.authentication, &input, &value.signature)?;
         self.decrypt(&keys.encryption, &parts)
     }
@@ -954,16 +1032,29 @@ fn kem_ctx<'a>(
     }
 }
 
-fn field_input(binding: &Binding, ctx: &FieldContext, parts: &Parts) -> CoreResult<Vec<u8>> {
-    Ok(DbField {
+fn field_input(
+    binding: &Binding,
+    ctx: &FieldContext,
+    parts: &Parts,
+    subject: Option<SubjectKeyRef<'_>>,
+) -> CoreResult<Vec<u8>> {
+    let field = DbField {
         key: binding.signed(),
         table: &ctx.table,
         column: &ctx.column,
         record_pk: &ctx.record_pk,
         row_version: ctx.row_version,
         payload: parts.payload(),
-    }
-    .signed_input()?)
+    };
+    Ok(match subject {
+        None => field.signed_input()?,
+        Some(r) => DbSubjectField {
+            field,
+            data_subject_id: r.data_subject_id,
+            subject_key_id: r.subject_key_id,
+        }
+        .signed_input()?,
+    })
 }
 
 fn log_input(binding: &Binding, ctx: &LogContext, parts: &Parts) -> CoreResult<Vec<u8>> {

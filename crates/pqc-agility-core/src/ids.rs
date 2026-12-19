@@ -28,6 +28,40 @@ pub fn is_canonical_uuid(s: &str) -> bool {
     is_uuid_shape(s, true)
 }
 
+/// Formats a UUIDv7 (RFC 9562) from a Unix millisecond timestamp and 10 random bytes from a CSPRNG.
+pub fn uuid_v7(unix_ms: u64, random: &[u8; 10]) -> String {
+    let [_, _, m0, m1, m2, m3, m4, m5] = unix_ms.to_be_bytes();
+    let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = *random;
+    let b = [
+        m0,
+        m1,
+        m2,
+        m3,
+        m4,
+        m5,
+        0x70 | (r0 & 0x0f),
+        r1,
+        0x80 | (r2 & 0x3f),
+        r3,
+        r4,
+        r5,
+        r6,
+        r7,
+        r8,
+        r9,
+    ];
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let part = |from: usize, to: usize| hex.get(from..to).unwrap_or_default();
+    format!(
+        "{}-{}-{}-{}-{}",
+        part(0, 8),
+        part(8, 12),
+        part(12, 16),
+        part(16, 20),
+        part(20, 32)
+    )
+}
+
 /// Normalizes a UUID received at an input boundary: accepts either case, returns lowercase.
 pub fn normalize_uuid(input: &str) -> Result<String, Error> {
     if is_uuid_shape(input, false) {

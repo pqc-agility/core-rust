@@ -20,6 +20,7 @@ use crate::engine::{
 };
 use crate::hybrid;
 use crate::provider::{CryptoProvider, GeneratedKey};
+use crate::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
 use crate::wire::Channel;
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct Inner {
     wire_policies: HashMap<(Option<String>, Option<String>, &'static str), WireChannelPolicy>,
     replay_ids: HashMap<(String, &'static str, String), u64>,
     sequences: HashMap<(String, &'static str, String, u64), u64>,
+    subject_keys: HashMap<(Option<String>, String, String), WrappedSubjectKey>,
 }
 
 /// In-memory store implementing [`KeyMetadataRepository`], [`SecretKeyStore`], and [`FieldPolicyRepository`].
@@ -60,6 +62,8 @@ pub struct KeySetSpec {
     pub ds_algorithm: String,
     /// Blind-index algorithm, for labels that protect searchable fields.
     pub blind_index: Option<String>,
+    /// Also generate a Mode C key-encryption key (`AES-256-KW`; Mode A labels only).
+    pub subject_kek: bool,
 }
 
 impl MemoryStore {
@@ -201,6 +205,16 @@ impl MemoryStore {
             }
         };
         self.put_secret(&enc_ref, &enc_material);
+        let subject_kek_ref = if spec.subject_kek {
+            if spec.kem.is_some() {
+                return Err(CryptoError::new(Reason::PolicyNotSupported));
+            }
+            let kek_ref = format!("{base}/kek");
+            self.put_secret(&kek_ref, &generate(chain, crate::subject::AES_256_KW)?.0);
+            Some(kek_ref)
+        } else {
+            None
+        };
         let (ds_material, ds_public) = generate(chain, &spec.ds_algorithm)?;
         self.put_secret(&ds_ref, &ds_material);
         let bi = match &spec.blind_index {
@@ -223,6 +237,7 @@ impl MemoryStore {
                 kem_algorithm: spec.kem.clone(),
                 secret_key_ref: Some(enc_ref),
                 public_key,
+                subject_kek_ref,
             },
             SignatureKeyRecord {
                 binding: binding.clone(),
@@ -489,5 +504,154 @@ impl ReplayGuardStore for MemoryStore {
         }
         i.sequences.insert(key, sequence);
         Ok(true)
+    }
+}
+
+fn subject_matches(k: &WrappedSubjectKey, org_id: Option<&str>, data_subject_id: &str) -> bool {
+    k.org_id.as_deref() == org_id && k.data_subject_id == data_subject_id
+}
+
+impl DataSubjectKeyRepository for MemoryStore {
+    fn find(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<Option<WrappedSubjectKey>> {
+        Ok(self
+            .inner()
+            .subject_keys
+            .get(&(
+                org_id.map(Into::into),
+                data_subject_id.to_owned(),
+                key_label.to_owned(),
+            ))
+            .cloned())
+    }
+
+    fn find_for_subject(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> StoreResult<Vec<WrappedSubjectKey>> {
+        Ok(self
+            .inner()
+            .subject_keys
+            .values()
+            .filter(|k| subject_matches(k, org_id, data_subject_id))
+            .cloned()
+            .collect())
+    }
+
+    fn insert(&self, key: &WrappedSubjectKey) -> StoreResult<bool> {
+        let k = (
+            key.org_id.clone(),
+            key.data_subject_id.clone(),
+            key.key_label.clone(),
+        );
+        let mut i = self.inner();
+        if i.subject_keys.contains_key(&k) {
+            return Ok(false);
+        }
+        i.subject_keys.insert(k, key.clone());
+        Ok(true)
+    }
+
+    fn rewrap(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+        expected_version: u32,
+        new_version: u32,
+        wrapped_key: &[u8],
+    ) -> StoreResult<bool> {
+        let mut i = self.inner();
+        match i.subject_keys.get_mut(&(
+            org_id.map(Into::into),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+        )) {
+            Some(k) if k.wrapping_key_version == expected_version => {
+                k.wrapping_key_version = new_version;
+                k.wrapped_key = wrapped_key.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn find_stale(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        current_version: u32,
+        limit: u32,
+    ) -> StoreResult<Vec<WrappedSubjectKey>> {
+        Ok(self
+            .inner()
+            .subject_keys
+            .values()
+            .filter(|k| {
+                k.org_id.as_deref() == org_id
+                    && k.key_label == key_label
+                    && k.wrapping_key_version != current_version
+            })
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+
+    fn set_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<u64> {
+        let mut n: u64 = 0;
+        for k in self
+            .inner()
+            .subject_keys
+            .values_mut()
+            .filter(|k| subject_matches(k, org_id, data_subject_id))
+        {
+            k.legal_hold = reason.is_some();
+            k.legal_hold_reason = reason.map(Into::into);
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    fn mark_erasure_deferred(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> StoreResult<u64> {
+        let mut n: u64 = 0;
+        for k in self
+            .inner()
+            .subject_keys
+            .values_mut()
+            .filter(|k| subject_matches(k, org_id, data_subject_id))
+        {
+            k.erasure_deferred = true;
+            n = n.saturating_add(1);
+        }
+        Ok(n)
+    }
+
+    fn delete(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: Option<&str>,
+    ) -> StoreResult<u64> {
+        let mut i = self.inner();
+        let before = i.subject_keys.len();
+        i.subject_keys.retain(|_, k| {
+            !(subject_matches(k, org_id, data_subject_id)
+                && key_label.is_none_or(|l| k.key_label == l))
+        });
+        Ok(u64::try_from(before.saturating_sub(i.subject_keys.len())).unwrap_or(u64::MAX))
     }
 }

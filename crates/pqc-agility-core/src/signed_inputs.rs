@@ -49,18 +49,29 @@ pub struct DbField<'a> {
 impl DbField<'_> {
     /// Builds the canonical signed input.
     pub fn signed_input(&self) -> Result<Vec<u8>, Error> {
+        self.build(None)
+    }
+
+    fn build(&self, subject: Option<(&str, &str)>) -> Result<Vec<u8>, Error> {
         validate_key_label(self.key.key_label)?;
         if self.record_pk.is_empty() {
             return Err(Error::InvalidRecordPk("empty".into()));
         }
-        let mut f = vec![
-            Field::Utf8("DB_FIELD:v1"),
-            Field::opt_uuid(self.key.org_id),
+        let mut f = match subject {
+            None => vec![Field::Utf8("DB_FIELD:v1"), Field::opt_uuid(self.key.org_id)],
+            Some((data_subject_id, subject_key_id)) => vec![
+                Field::Utf8("DB_FIELD_SUBJECT:v1"),
+                Field::opt_uuid(self.key.org_id),
+                Field::Uuid(data_subject_id),
+                Field::Uuid(subject_key_id),
+            ],
+        };
+        f.extend([
             Field::Utf8(self.key.key_label),
             Field::U32(self.key.key_version),
             Field::Utf8(self.table),
             Field::Utf8(self.column),
-        ];
+        ]);
         f.extend(self.record_pk.iter().map(|p| Field::Utf8(p)));
         f.extend([
             Field::opt_u32(self.row_version),
@@ -69,6 +80,28 @@ impl DbField<'_> {
             Field::Bytes(self.payload.ciphertext),
         ]);
         canonical(&f)
+    }
+}
+
+/// `DB_FIELD_SUBJECT:v1` signed input (Section 9.2, Mode C): the `DB_FIELD:v1` fields with
+/// `data_subject_id` and `subject_key_id` after `org_id`, so a value read under another subject's
+/// key, or under a key that replaced an erased one, fails verification instead of decrypting to
+/// wrong plaintext.
+#[derive(Debug, Clone)]
+pub struct DbSubjectField<'a> {
+    /// The field.
+    pub field: DbField<'a>,
+    /// Surrogate data-subject identifier (canonical lowercase UUID).
+    pub data_subject_id: &'a str,
+    /// `data_subject_keys.subject_key_id` of the key that encrypted the value.
+    pub subject_key_id: &'a str,
+}
+
+impl DbSubjectField<'_> {
+    /// Builds the canonical signed input.
+    pub fn signed_input(&self) -> Result<Vec<u8>, Error> {
+        self.field
+            .build(Some((self.data_subject_id, self.subject_key_id)))
     }
 }
 

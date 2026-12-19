@@ -25,7 +25,8 @@ use pqc_agility_core::ids::{
 };
 use pqc_agility_core::kem_dek::{KemDekContext, derive_dek, derive_dek_with_info};
 use pqc_agility_core::signed_inputs::{
-    BlindIndex, BlindIndexCompound, Channel, DbField, KeyBinding, LogField, Payload, Wire,
+    BlindIndex, BlindIndexCompound, Channel, DbField, DbSubjectField, KeyBinding, LogField,
+    Payload, Wire,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
@@ -374,6 +375,55 @@ fn typed_db_field_builders() {
             "{id}"
         );
     }
+}
+
+#[test]
+fn typed_db_subject_field_builder() {
+    let doc = load("canonical-v1.json");
+    let f = &vector(&doc, "db-field-subject-001")["fields"];
+    let pk = vec![s(f, "record_pk").unwrap().to_owned()];
+    let (iv, ct) = (bytes(f, "iv").unwrap(), bytes(f, "ciphertext").unwrap());
+    let field = DbField {
+        key: KeyBinding {
+            org_id: s(f, "org_id"),
+            key_label: s(f, "key_label").unwrap(),
+            key_version: u32_of(f, "key_version").unwrap(),
+        },
+        table: s(f, "table").unwrap(),
+        column: s(f, "column").unwrap(),
+        record_pk: &pk,
+        row_version: u32_of(f, "row_version"),
+        payload: Payload {
+            kem_ciphertext: None,
+            iv: &iv,
+            ciphertext: &ct,
+        },
+    };
+    let input = DbSubjectField {
+        field: field.clone(),
+        data_subject_id: s(f, "data_subject_id").unwrap(),
+        subject_key_id: s(f, "subject_key_id").unwrap(),
+    };
+    assert_eq!(
+        hex::encode(input.signed_input().unwrap()),
+        expected_canonical(&doc, "db-field-subject-001")
+    );
+    // Distinct from the DB_FIELD:v1 input of the same field, and the identifier must be canonical.
+    assert_ne!(input.signed_input().unwrap(), field.signed_input().unwrap());
+    let upper = "0190F1A2-8A00-7B11-9C22-0123456789AB";
+    assert!(
+        DbSubjectField {
+            data_subject_id: upper,
+            ..input
+        }
+        .signed_input()
+        .is_err()
+    );
+    let _ = field;
+
+    let id = pqc_agility_core::ids::uuid_v7(0x0190_f1a2_7b3c, &[0xff; 10]);
+    assert_eq!(id, "0190f1a2-7b3c-7fff-bfff-ffffffffffff");
+    assert!(pqc_agility_core::ids::is_canonical_uuid(&id));
 }
 
 #[test]

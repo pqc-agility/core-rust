@@ -22,10 +22,13 @@ use crate::composite;
 use crate::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CoreResult, CryptoCore, CryptoError, EncryptionKey,
     EncryptionMode, FieldContext, KeyStatus, LogContext, ProtectedValue, Reason, ResolvedFieldKeys,
-    ResolvedWireKeys, WireOpenContext, WireOpened, fail,
+    ResolvedWireKeys, SubjectKeyRef, WireOpenContext, WireOpened, fail,
 };
 use crate::hybrid;
 use crate::provider::KeyHandle;
+use crate::subject::{
+    DataSubjectKeyRepository, ErasureOutcome, KekBinding, KeyWrapper, WrappedSubjectKey,
+};
 use crate::wire::{Channel, WireEnvelope, WireHeader};
 
 // ----------------------------------------------------------------------------- ports
@@ -53,6 +56,8 @@ pub struct EncryptionKeyRecord {
     pub secret_key_ref: Option<String>,
     /// Recipient public key (Mode B).
     pub public_key: Option<Vec<u8>>,
+    /// `subject_kek_ref`: key-encryption key for Mode C subject keys (Mode A labels only).
+    pub subject_kek_ref: Option<String>,
 }
 
 /// Signature or MAC key metadata (`message_digital_signature_keys`).
@@ -541,6 +546,33 @@ pub struct Engine {
     policies: Arc<dyn FieldPolicyRepository>,
     clock: Arc<dyn Clock>,
     wire: Option<WirePorts>,
+    subjects: Option<SubjectPorts>,
+    subject_cache: Mutex<HashMap<SubjectCacheKey, SubjectCacheEntry>>,
+    cache_ttl_ms: u64,
+}
+
+/// Ports needed for Mode C (per-data-subject keys).
+#[derive(Clone)]
+pub struct SubjectPorts {
+    /// Wrapped subject keys.
+    pub keys: Arc<dyn DataSubjectKeyRepository>,
+    /// Applies the KEK ([`LocalKeyWrapper`](crate::subject::LocalKeyWrapper) or a KMS adapter).
+    pub wrapper: Arc<dyn KeyWrapper>,
+}
+
+/// (`org_id`, `data_subject_id`, `key_label`).
+type SubjectCacheKey = (Option<String>, String, String);
+
+/// An unwrapped subject key and its identifier.
+#[derive(Clone)]
+struct SubjectKey {
+    id: String,
+    key: Arc<KeyHandle>,
+}
+
+struct SubjectCacheEntry {
+    key: SubjectKey,
+    expires_at_ms: u64,
 }
 
 /// Ports needed for wire envelopes.
@@ -579,7 +611,16 @@ impl Engine {
             policies,
             clock,
             wire: None,
+            subjects: None,
+            subject_cache: Mutex::new(HashMap::new()),
+            cache_ttl_ms: key_cache_ttl_seconds.saturating_mul(1000),
         }
+    }
+
+    /// Enables Mode C fields and erasure.
+    pub fn with_data_subjects(mut self, ports: SubjectPorts) -> Self {
+        self.subjects = Some(ports);
+        self
     }
 
     /// Enables wire envelopes.
@@ -800,9 +841,6 @@ impl Engine {
         if !p.active {
             return fail(Reason::PolicyNotFound);
         }
-        if p.data_subject_scope {
-            return fail(Reason::PolicyNotSupported);
-        }
         if p.blind_index == BlindIndexMode::Compound {
             let cols = &p.compound_columns;
             let unique = cols
@@ -876,7 +914,7 @@ impl Engine {
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
         let policy = self.policy(&ctx.table, &ctx.column)?;
-        if policy.blind_index == BlindIndexMode::Compound {
+        if policy.blind_index == BlindIndexMode::Compound || policy.data_subject_scope {
             return fail(Reason::PolicyNotSupported);
         }
         let keys = self
@@ -967,11 +1005,377 @@ impl Engine {
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         let policy = self.policy(&ctx.table, &ctx.column)?;
+        if policy.data_subject_scope {
+            return fail(Reason::PolicyNotSupported);
+        }
         if value.binding.key_label != policy.key_label {
             return fail(Reason::BindingMismatch);
         }
         let keys = self.resolver.resolve(&value.binding)?;
         self.core.open_field(&keys, ctx, value)
+    }
+
+    // ------------------------------------------------------------------------- Mode C
+
+    fn subject_ports(&self) -> CoreResult<&SubjectPorts> {
+        self.subjects
+            .as_ref()
+            .ok_or(CryptoError::new(Reason::PolicyNotSupported))
+    }
+
+    fn subject_policy(&self, ctx: &FieldContext, data_subject_id: &str) -> CoreResult<FieldPolicy> {
+        let policy = self.policy(&ctx.table, &ctx.column)?;
+        if !policy.data_subject_scope || policy.blind_index == BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
+        if !crate::ids::is_canonical_uuid(data_subject_id) {
+            return fail(Reason::InvalidInput);
+        }
+        Ok(policy)
+    }
+
+    fn subject_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<SubjectCacheKey, SubjectCacheEntry>> {
+        // A poisoned lock only means another thread panicked while holding it; the map is still usable.
+        self.subject_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached_subject_key(&self, k: &SubjectCacheKey) -> Option<SubjectKey> {
+        let now = self.clock.now_epoch_ms();
+        self.subject_cache()
+            .get(k)
+            .filter(|e| now < e.expires_at_ms)
+            .map(|e| e.key.clone())
+    }
+
+    fn cache_subject_key(&self, k: SubjectCacheKey, key: SubjectKey) {
+        let expires_at_ms = self.clock.now_epoch_ms().saturating_add(self.cache_ttl_ms);
+        self.subject_cache()
+            .insert(k, SubjectCacheEntry { key, expires_at_ms });
+    }
+
+    /// The KEK reference of a purpose key version, if the version may be used for `write` or read.
+    fn kek_ref(&self, binding: &Binding, write: bool) -> CoreResult<String> {
+        let rec = self
+            .metadata
+            .encryption_key(binding)
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        if rec.kem_algorithm.is_some() {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let usable = if write {
+            rec.status.can_write()
+        } else {
+            rec.status.can_read()
+        };
+        if !usable {
+            return fail(Reason::KeyStatusNotUsable);
+        }
+        rec.subject_kek_ref
+            .ok_or(CryptoError::new(Reason::KeyNotFound))
+    }
+
+    fn unwrap_subject_key(&self, rec: &WrappedSubjectKey, cipher: &str) -> CoreResult<KeyHandle> {
+        let ports = self.subject_ports()?;
+        if rec.wrap_algorithm != ports.wrapper.algorithm() {
+            return fail(Reason::AlgorithmMismatch);
+        }
+        let binding = Binding {
+            org_id: rec.org_id.clone(),
+            key_label: rec.key_label.clone(),
+            key_version: rec.wrapping_key_version,
+        };
+        let kek_ref = self.kek_ref(&binding, false)?;
+        ports.wrapper.unwrap(
+            &KekBinding {
+                binding: &binding,
+                kek_ref: &kek_ref,
+            },
+            &rec.wrapped_key,
+            cipher,
+        )
+    }
+
+    /// The subject's key from the cache, or its record (unwrapped later, after verification). An
+    /// erased subject has no record (`KeyNotFound`).
+    fn subject_key_source(
+        &self,
+        k: &SubjectCacheKey,
+    ) -> CoreResult<Result<SubjectKey, WrappedSubjectKey>> {
+        if let Some(key) = self.cached_subject_key(k) {
+            return Ok(Ok(key));
+        }
+        let rec = self
+            .subject_ports()?
+            .keys
+            .find(k.0.as_deref(), &k.1, &k.2)
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+        Ok(Err(rec))
+    }
+
+    fn unwrap_and_cache(
+        &self,
+        k: &SubjectCacheKey,
+        rec: &WrappedSubjectKey,
+        cipher: &str,
+    ) -> CoreResult<SubjectKey> {
+        let key = SubjectKey {
+            id: rec.subject_key_id.clone(),
+            key: Arc::new(self.unwrap_subject_key(rec, cipher)?),
+        };
+        self.cache_subject_key(k.clone(), key.clone());
+        Ok(key)
+    }
+
+    /// The subject's key for writing; generated and wrapped under the current version's KEK on the
+    /// subject's first write.
+    fn subject_key_for_write(
+        &self,
+        current: &Binding,
+        data_subject_id: &str,
+        cipher: &str,
+    ) -> CoreResult<SubjectKey> {
+        let k: SubjectCacheKey = (
+            current.org_id.clone(),
+            data_subject_id.to_owned(),
+            current.key_label.clone(),
+        );
+        match self.subject_key_source(&k) {
+            Ok(Ok(key)) => return Ok(key),
+            Ok(Err(rec)) => return self.unwrap_and_cache(&k, &rec, cipher),
+            Err(e) if e.reason() == Reason::KeyNotFound => {}
+            Err(e) => return Err(e),
+        }
+        let ports = self.subject_ports()?;
+        let kek_ref = self.kek_ref(current, true)?;
+        let provider = match self.resolver.chain.resolve(cipher)? {
+            Resolution::Direct(i) => self
+                .resolver
+                .chain
+                .provider(i)
+                .ok_or(CryptoError::new(Reason::ProviderUnavailable))?,
+            Resolution::Composed { .. } => return fail(Reason::AlgorithmMismatch),
+        };
+        let generated = provider.generate_key(cipher)?;
+        let random: [u8; 10] = provider
+            .random_bytes(10)?
+            .try_into()
+            .map_err(|_| CryptoError::new(Reason::ProviderUnavailable))?;
+        let subject_key_id = crate::ids::uuid_v7(self.clock.now_epoch_ms(), &random);
+        let wrapped_key = ports.wrapper.wrap(
+            &KekBinding {
+                binding: current,
+                kek_ref: &kek_ref,
+            },
+            &generated.handle,
+        )?;
+        let inserted = ports
+            .keys
+            .insert(&WrappedSubjectKey {
+                subject_key_id: subject_key_id.clone(),
+                org_id: current.org_id.clone(),
+                data_subject_id: data_subject_id.to_owned(),
+                key_label: current.key_label.clone(),
+                wrapping_key_version: current.key_version,
+                wrap_algorithm: ports.wrapper.algorithm().to_owned(),
+                wrapped_key,
+                legal_hold: false,
+                legal_hold_reason: None,
+                erasure_deferred: false,
+            })
+            .map_err(store)?;
+        if !inserted {
+            // A concurrent writer created the subject's key first; use that one.
+            return match self.subject_key_source(&k)? {
+                Ok(key) => Ok(key),
+                Err(rec) => self.unwrap_and_cache(&k, &rec, cipher),
+            };
+        }
+        let key = SubjectKey {
+            id: subject_key_id,
+            key: Arc::new(generated.handle),
+        };
+        self.cache_subject_key(k, key.clone());
+        Ok(key)
+    }
+
+    /// Protects a Mode C field (`key_scope = 'data_subject'`) with the data subject's key.
+    pub fn protect_subject_field(
+        &self,
+        ctx: &FieldContext,
+        plaintext: &[u8],
+        data_subject_id: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<ProtectedValue> {
+        let policy = self.subject_policy(ctx, data_subject_id)?;
+        let binding = self.current(org_id, &policy.key_label)?;
+        let keys = self.resolver.resolve(&binding)?;
+        let subject =
+            self.subject_key_for_write(&binding, data_subject_id, &keys.encryption.cipher)?;
+        let normalized = Self::normalized(&policy, plaintext)?;
+        let r = SubjectKeyRef {
+            data_subject_id,
+            subject_key_id: &subject.id,
+        };
+        self.core.protect_subject_field(
+            &keys,
+            &subject.key,
+            r,
+            ctx,
+            plaintext,
+            normalized.as_deref(),
+        )
+    }
+
+    /// Opens a Mode C field: verifies first (the input binds the subject and subject key
+    /// identifiers), then unwraps the subject key and decrypts.
+    pub fn open_subject_field(
+        &self,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+        data_subject_id: &str,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let policy = self.subject_policy(ctx, data_subject_id)?;
+        if value.binding.key_label != policy.key_label {
+            return fail(Reason::BindingMismatch);
+        }
+        let keys = self.resolver.resolve(&value.binding)?;
+        let k: SubjectCacheKey = (
+            value.binding.org_id.clone(),
+            data_subject_id.to_owned(),
+            policy.key_label.clone(),
+        );
+        let source = self.subject_key_source(&k)?;
+        let subject_key_id = match &source {
+            Ok(key) => key.id.clone(),
+            Err(rec) => rec.subject_key_id.clone(),
+        };
+        let r = SubjectKeyRef {
+            data_subject_id,
+            subject_key_id: &subject_key_id,
+        };
+        self.core
+            .open_subject_field(&keys, r, ctx, value, || match source {
+                Ok(key) => Ok(key.key),
+                Err(rec) => Ok(self
+                    .unwrap_and_cache(&k, &rec, &keys.encryption.cipher)?
+                    .key),
+            })
+    }
+
+    /// Places a legal hold on a data subject's keys (e.g., KYC or AML retention). The reason must
+    /// not contain personal data.
+    pub fn set_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: &str,
+    ) -> CoreResult<u64> {
+        if reason.trim().is_empty() || !crate::ids::is_canonical_uuid(data_subject_id) {
+            return fail(Reason::InvalidInput);
+        }
+        self.subject_ports()?
+            .keys
+            .set_legal_hold(org_id, data_subject_id, Some(reason))
+            .map_err(store)
+    }
+
+    /// Releases a legal hold. A deferred erasure runs when [`erase_data_subject`](Self::erase_data_subject) is called again.
+    pub fn release_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> CoreResult<u64> {
+        self.subject_ports()?
+            .keys
+            .set_legal_hold(org_id, data_subject_id, None)
+            .map_err(store)
+    }
+
+    /// Erases a data subject (Section 9.8): deletes the wrapped subject keys and evicts them from
+    /// this engine's cache, or defers while a legal hold applies. Other processes drop cached keys
+    /// within the key-cache lifetime.
+    pub fn erase_data_subject(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+    ) -> CoreResult<ErasureOutcome> {
+        if !crate::ids::is_canonical_uuid(data_subject_id) {
+            return fail(Reason::InvalidInput);
+        }
+        let ports = self.subject_ports()?;
+        let keys = ports
+            .keys
+            .find_for_subject(org_id, data_subject_id)
+            .map_err(store)?;
+        if keys.iter().any(|k| k.legal_hold) {
+            ports
+                .keys
+                .mark_erasure_deferred(org_id, data_subject_id)
+                .map_err(store)?;
+            return Ok(ErasureOutcome::DeferredLegalHold);
+        }
+        let deleted = ports
+            .keys
+            .delete(org_id, data_subject_id, None)
+            .map_err(store)?;
+        self.subject_cache()
+            .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
+        Ok(ErasureOutcome::Executed { deleted })
+    }
+
+    /// Re-wraps up to `limit` subject keys of a label under the current version's KEK after
+    /// rotation (the bulk data is not re-encrypted). Returns the number re-wrapped; call until 0.
+    pub fn rewrap_subject_keys(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        limit: u32,
+    ) -> CoreResult<u64> {
+        let ports = self.subject_ports()?;
+        let current = self.current(org_id, key_label)?;
+        let cipher = self
+            .metadata
+            .encryption_key(&current)
+            .map_err(store)?
+            .ok_or(CryptoError::new(Reason::KeyNotFound))?
+            .cipher;
+        let kek_ref = self.kek_ref(&current, true)?;
+        let mut done: u64 = 0;
+        for rec in ports
+            .keys
+            .find_stale(org_id, key_label, current.key_version, limit)
+            .map_err(store)?
+        {
+            let key = self.unwrap_subject_key(&rec, &cipher)?;
+            let wrapped = ports.wrapper.wrap(
+                &KekBinding {
+                    binding: &current,
+                    kek_ref: &kek_ref,
+                },
+                &key,
+            )?;
+            let ok = ports
+                .keys
+                .rewrap(
+                    org_id,
+                    &rec.data_subject_id,
+                    key_label,
+                    rec.wrapping_key_version,
+                    current.key_version,
+                    &wrapped,
+                )
+                .map_err(store)?;
+            if ok {
+                done = done.saturating_add(1);
+            }
+        }
+        Ok(done)
     }
 
     /// Blind indexes of a query value for every usable key version, for `_bi IN (...)`.

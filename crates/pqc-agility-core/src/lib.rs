@@ -43,6 +43,7 @@ pub mod kem_dek;
 pub mod memory;
 pub mod provider;
 pub mod signed_inputs;
+pub mod subject;
 pub mod wire;
 
 pub use error::Error;

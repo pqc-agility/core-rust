@@ -104,6 +104,7 @@ fn partners() -> (Party, Party) {
         kem: kem.map(Into::into),
         ds_algorithm: ds.into(),
         blind_index: None,
+        subject_kek: false,
     };
     acme.store
         .provision(&chain, &b(ACME, "acme-sig", 1), &spec("ML-DSA-65", None))
@@ -363,6 +364,7 @@ fn internal_traffic_with_shared_keys() {
         kem: None,
         ds_algorithm: "HMAC-SHA512".into(),
         blind_index: None,
+        subject_kek: false,
     };
     svc.store
         .provision(&chain, &b(ACME, "internal-events", 1), &spec)
