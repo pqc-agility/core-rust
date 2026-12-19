@@ -71,3 +71,85 @@ impl AuditEvent<'_> {
         Ok(h.finalize().into())
     }
 }
+
+/// Canonical form of `details_json` (RFC 8785, JSON Canonicalization Scheme): object members
+/// sorted by the UTF-16 code units of their names, no insignificant whitespace, strings escaped as
+/// in RFC 8785. Numbers are restricted to integers, so every database that preserves JSON values
+/// reproduces the same text. The audit hash covers this form; verification parses the stored
+/// value and canonicalizes it again, whatever formatting the database applied.
+pub fn canonical_details(value: &serde_json::Value) -> Result<String, Error> {
+    let mut out = String::new();
+    write_canonical(value, &mut out)?;
+    Ok(out)
+}
+
+/// Parses stored details and returns their canonical form.
+pub fn canonical_details_from_str(stored: &str) -> Result<String, Error> {
+    let value: serde_json::Value = serde_json::from_str(stored)
+        .map_err(|_| Error::OutOfRange("details_json is not valid JSON"))?;
+    canonical_details(&value)
+}
+
+fn write_canonical(value: &serde_json::Value, out: &mut String) -> Result<(), Error> {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else {
+                return Err(Error::OutOfRange("details_json numbers must be integers"));
+            }
+        }
+        Value::String(s) => write_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            let mut names: Vec<&String> = members.keys().collect();
+            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, name) in names.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(name, out);
+                out.push(':');
+                let member = members
+                    .get(name)
+                    .ok_or(Error::OutOfRange("details_json member"))?;
+                write_canonical(member, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn write_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

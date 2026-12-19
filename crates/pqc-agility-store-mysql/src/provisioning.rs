@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use mysql::prelude::Queryable;
 use mysql::{Pool, Transaction, TxOpts};
-use pqc_agility_core::audit::{AuditEvent, GENESIS};
+use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyWriter, StoreError};
@@ -394,15 +394,10 @@ impl MySqlProvisioning {
             _ => serde_json::Map::new(),
         };
         details.insert("correlation_id".into(), actor.correlation_id.clone().into());
-        // The hash covers the details exactly as MySQL stores a JSON value (normalized key order and
-        // spacing), so the chain verifies from the stored rows.
-        let stored: Option<String> =
-            t.tx.exec_first(
-                "SELECT CAST(CAST(? AS JSON) AS CHAR)",
-                (serde_json::Value::Object(details).to_string(),),
-            )
-            .map_err(dbe)?;
-        let details = stored.ok_or(ProvisioningError::Store("details normalization".into()))?;
+        // The hash covers the RFC 8785 canonical form, not MySQL's reformatted text, so the chain
+        // verifies on any database (contracts Section 4.4).
+        let details = canonical_details(&serde_json::Value::Object(details))
+            .map_err(|_| ProvisioningError::Invalid("audit details"))?;
         let event = AuditEvent {
             audit_event_id: &id,
             event_type: e.event_type,
@@ -1766,6 +1761,14 @@ impl MySqlProvisioning {
                 .map_err(dbe)?;
             let (epoch, stored) =
                 extra.ok_or(ProvisioningError::Store("audit row vanished".into()))?;
+            // Canonicalize the stored details again, whatever formatting the database applied.
+            let details =
+                r.10.as_deref()
+                    .map(canonical_details_from_str)
+                    .transpose()
+                    .map_err(|_| {
+                        ProvisioningError::Store(format!("audit event {} was altered", r.0))
+                    })?;
             let event = AuditEvent {
                 audit_event_id: &r.0,
                 event_type: &r.1,
@@ -1777,7 +1780,7 @@ impl MySqlProvisioning {
                 old_value: r.7.as_deref(),
                 new_value: r.8.as_deref(),
                 request_ref: r.9.as_deref(),
-                details_json: r.10.as_deref(),
+                details_json: details.as_deref(),
                 actor: &r.11,
                 event_datetime_epoch: u64::try_from(epoch)
                     .map_err(|_| ProvisioningError::Store("epoch".into()))?,

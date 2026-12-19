@@ -217,6 +217,7 @@ fn canonical_suite_generic_runner() {
             }
             "file_object_v1" => check_file_object(&doc, v),
             "audit_chain_v1" => check_audit_chain(v),
+            "jcs_details_v1" => check_jcs(v),
             other => panic!("{id}: unknown operation {other}"),
         }
         ran += 1;
@@ -652,5 +653,34 @@ fn wire_envelope_suite() {
                 c["description"]
             );
         }
+    }
+}
+
+#[test]
+fn audit_details_canonical_form() {
+    let doc = load("canonical-v1.json");
+    check_jcs(vector(&doc, "audit-details-jcs-001"));
+}
+
+fn check_jcs(v: &Value) {
+    for case in v["cases"].as_array().unwrap() {
+        let input = case["input"].as_str().unwrap();
+        let canonical = case["canonical"].as_str().unwrap();
+        assert_eq!(
+            pqc_agility_core::audit::canonical_details_from_str(input).unwrap(),
+            canonical,
+            "{input}"
+        );
+        // Canonicalizing the canonical form is a fixed point.
+        assert_eq!(
+            pqc_agility_core::audit::canonical_details_from_str(canonical).unwrap(),
+            canonical
+        );
+    }
+    for bad in v["invalid"].as_array().unwrap() {
+        assert!(
+            pqc_agility_core::audit::canonical_details_from_str(bad.as_str().unwrap()).is_err(),
+            "{bad}"
+        );
     }
 }

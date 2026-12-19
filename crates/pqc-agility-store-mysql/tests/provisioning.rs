@@ -584,4 +584,21 @@ fn counterparties_and_tampered_audit_chain() {
     );
     c.exec_drop("UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'offboarded' WHERE audit_event_id = ?", (&id,)).unwrap();
     assert_eq!(p.verify_audit_chain().unwrap(), before);
+
+    // The details are hashed in canonical form: MySQL's own formatting verifies, but a changed value
+    // inside the JSON does not.
+    c.exec_drop(
+        "UPDATE security_keys.key_lifecycle_audit_log SET details_json = JSON_SET(details_json, '$.reason', 'forged') WHERE audit_event_id = ?",
+        (&id,),
+    )
+    .unwrap();
+    assert!(
+        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.contains("altered"))
+    );
+    c.exec_drop(
+        "UPDATE security_keys.key_lifecycle_audit_log SET details_json = JSON_SET(details_json, '$.reason', 'contract ended') WHERE audit_event_id = ?",
+        (&id,),
+    )
+    .unwrap();
+    assert_eq!(p.verify_audit_chain().unwrap(), before);
 }
