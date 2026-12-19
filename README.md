@@ -34,10 +34,12 @@ A chain of `aws-lc-rs` followed by RustCrypto resolves the whole `nist_default` 
 
 Both backends are checked with published known-answer tests (NIST SP 800-38A F.5.5, RFC 4231, RFC 5869, RFC 3394 §4.6, RFC 8032 for Ed25519 and Ed448, and NIST SP 800-185 KMAC samples), the specification's `db-field-001` and `kem-dek-001` vectors, and round trips with registry sizes for ML-KEM, ML-DSA, and SLH-DSA. RustCrypto's ECDSA P-384 signatures are verified by `aws-lc-rs` and vice versa.
 
+**NIST ACVP vectors** (`tests/acvp.rs`, from the specification's `conformance/vectors/external/acvp/`): through the provider port on both backends—stored-key import with the FIPS 203 hash check, public keys from seeds, decapsulation including implicit rejection, encapsulation-key checks, and ML-DSA and SLH-DSA verification; and directly against the RustCrypto libraries—key generation from seeds, deterministic encapsulation, and deterministic or given-randomness ML-DSA signing. Signing through the provider port is always hedged with fresh randomness, so those modes are deliberately not part of it.
+
 **FIPS mode.** Build with `--no-default-features --features fips` to link the AWS-LC FIPS module (requires CMake and Go). The provider then reports as validated only AES, HMAC, SHA-2, HKDF, AES Key Wrap, and ML-KEM. ML-DSA is not reported as validated until its inclusion in the module's certificate is confirmed. The FIPS module rejects ML-DSA context strings, so RFC 10073 composites are unavailable in FIPS mode. On Windows, the default build uses prebuilt NASM objects, so NASM does not need to be installed.
 
 ## Roadmap
-1. **More backends**: the `openssl` crate (OpenSSL FIPS provider); ACVP vectors for ML-KEM, ML-DSA, and SLH-DSA.
+1. **More backends**: the `openssl` crate (OpenSSL FIPS provider).
 2. **Runtime operations** (`ICryptoAgilityEngine`): fields, blind indexes, files, log fields, and wire envelopes, including the `wire-envelope-v1.json` suite.
 3. **Policy evaluator**, verified by `policy-resolution-v1.json`.
 4. **C ABI** and the first language bindings.
