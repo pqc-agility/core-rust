@@ -520,7 +520,7 @@ fn unsupported_algorithms_are_reported() {
 
 #[test]
 fn startup_capability_check_against_the_nist_fips_profile() {
-    let pack = spec("policy-packs/core/2026.12.2/pack.json");
+    let pack = spec("policy-packs/core/2026.12.3/pack.json");
     let enabled: Vec<String> = pack["algorithm_setting_sets"]["nist_default"]["enabled"]
         .as_array()
         .unwrap()
@@ -538,7 +538,6 @@ fn startup_capability_check_against_the_nist_fips_profile() {
         "SLH-DSA-SHA2-192s",
         "SLH-DSA-SHA2-256s",
         "KMAC256",
-        "MLDSA87-ECDSA-P384-SHA512",
         "MLDSA87-Ed448-SHAKE256",
     ]
     .into_iter()
@@ -549,6 +548,8 @@ fn startup_capability_check_against_the_nist_fips_profile() {
     }
     assert_eq!(unresolved, expected);
     assert!(!report.is_complete());
+    // The ECDSA P-384 composite is opt-in from pack 2026.12.3.
+    assert!(!enabled_refs.contains(&"MLDSA87-ECDSA-P384-SHA512"));
 
     let find = |a: &str| {
         report

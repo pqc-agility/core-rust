@@ -321,7 +321,7 @@ fn conformance_vectors() {
 
 #[test]
 fn two_provider_chain_serves_the_full_nist_profile() {
-    let pack = spec("policy-packs/core/2026.12.2/pack.json");
+    let pack = spec("policy-packs/core/2026.12.3/pack.json");
     let enabled: Vec<String> = pack["algorithm_setting_sets"]["nist_default"]["enabled"]
         .as_array()
         .unwrap()
@@ -348,15 +348,16 @@ fn two_provider_chain_serves_the_full_nist_profile() {
     if enabled.contains(&"SLH-DSA-SHA2-128s") {
         assert_eq!(find("SLH-DSA-SHA2-128s"), Some(Resolution::Direct(1)));
     }
-    if enabled.contains(&"MLDSA87-ECDSA-P384-SHA512") {
-        assert_eq!(
-            find("MLDSA87-ECDSA-P384-SHA512"),
-            Some(Resolution::Composed {
-                pq: 0,
-                classical: 1
-            })
-        );
-    }
+    // The ECDSA P-384 composite is opt-in (pack 2026.12.3): not enabled by default, but a
+    // deployment that enables it gets ML-DSA from aws-lc-rs and ECDSA from RustCrypto.
+    assert!(!enabled.contains(&"MLDSA87-ECDSA-P384-SHA512"));
+    assert_eq!(
+        chain.resolve("MLDSA87-ECDSA-P384-SHA512"),
+        Ok(Resolution::Composed {
+            pq: 0,
+            classical: 1
+        })
+    );
     let names: BTreeSet<&str> = report.resolved.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names.len(), enabled.len());
 }

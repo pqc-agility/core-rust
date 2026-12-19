@@ -15,9 +15,9 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | `file_format` | `FILE:v1` header, chunk hashes, signed input, footer, object framing (Section 9.4) | `file-001` |
 | `audit` | `AUDIT_EVENT:v1` hash chain (interface contracts, Section 4.4) | `audit-chain-001` |
 | `provider` | Backend-neutral `CryptoProvider` port (interface contracts 4.2): opaque `KeyHandle`s bound to one provider and one algorithm, incremental hashing, key import and export; algorithms named by registry `algorithm_name` | Backend tests, including key-isolation tests |
-| `chain` | Provider chain and startup capability check, with the validated-module requirement (Sections 6.1, 6.2, 6.4) | Checked against the `nist_default` settings of policy pack 2026.12.2 |
+| `chain` | Provider chain and startup capability check, with the validated-module requirement (Sections 6.1, 6.2, 6.4) | Checked against the `nist_default` settings of policy pack 2026.12.3 |
 | `hybrid` | `X25519MLKEM768` composed from provider components; `Z' = Z_MLKEM \|\| Z_X25519` into `KEM_DEK:v1` (Section 9.2) | Round trip, tamper test |
-| `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512`, `MLDSA87-ECDSA-P384-SHA512`, `MLDSA87-Ed448-SHAKE256` (Section 9.2) | Round trips, component-stripping and cross-provider tests (RFC test vectors pending) |
+| `composite` | RFC 10073 `MLDSA65-Ed25519-SHA512`, `MLDSA87-Ed448-SHAKE256`, and opt-in `MLDSA87-ECDSA-P384-SHA512` (Section 9.2) | Round trips, component-stripping and cross-provider tests (RFC test vectors pending) |
 
 ## Backends
 
