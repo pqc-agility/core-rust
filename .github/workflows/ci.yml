@@ -133,3 +133,19 @@ jobs:
         env:
           PQCA_TEST_MYSQL_HOST: 127.0.0.1
           PQCA_TEST_MYSQL_PORT: "13306"
+
+  aws-kms:
+    name: AWS KMS key-wrapping adapter (local-kms emulator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start the local AWS KMS emulator
+        run: |
+          docker run -d --name local-kms -p 18080:8080 -e PORT=8080 nsmithuk/local-kms:3.11.7
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/ && break; sleep 1; done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-keywrap-awskms -- --nocapture
+        env:
+          PQCA_TEST_AWS_KMS_ENDPOINT: http://127.0.0.1:18080

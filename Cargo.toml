@@ -7,6 +7,7 @@ members = [
     "crates/pqc-agility-provider-openssl",
     "crates/pqc-agility-keywrap-transit",
     "crates/pqc-agility-store-mysql",
+    "crates/pqc-agility-keywrap-awskms",
 ]
 # The OpenSSL provider needs OpenSSL 3.5+ development files, which most systems do not have yet;
 # it is built and tested in its own CI job (see ci/build-openssl-fips.sh).
@@ -16,6 +17,7 @@ default-members = [
     "crates/pqc-agility-provider-rustcrypto",
     "crates/pqc-agility-keywrap-transit",
     "crates/pqc-agility-store-mysql",
+    "crates/pqc-agility-keywrap-awskms",
 ]
 
 [workspace.package]
