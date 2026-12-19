@@ -25,6 +25,7 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | :--- | :--- | :--- |
 | `pqc-agility-provider-aws-lc` (FIPS-capable) | AES-256-CTR, HMAC-SHA256/384/512, SHA-256/384/512, HKDF-SHA-256, AES-256-KW, ML-KEM-768/1024, X25519, ML-DSA-65/87, Ed25519 | SLH-DSA, KMAC256, Ed448, ECDSA-P384, XChaCha20 |
 | `pqc-agility-provider-rustcrypto` (not validated) | All of the above, plus SLH-DSA-SHA2-128s/192s/256s, KMAC256, Ed448 (experimental: pre-release crate), ECDSA-P384, XChaCha20, SHAKE256 | — |
+| `pqc-agility-provider-openssl` (OpenSSL 3.5+; FIPS provider capable) | AES-256-CTR, AES-256-KW, HMAC-SHA256/384/512, KMAC256, SHA-256/384/512, SHAKE256, HKDF-SHA-256, ML-KEM-768/1024, ML-DSA-65/87, SLH-DSA-SHA2-128s/192s/256s, Ed25519, Ed448, ECDSA-P384, X25519 (default configuration only) | XChaCha20; X25519 when the FIPS provider is enforced |
 
 A chain of `aws-lc-rs` followed by RustCrypto resolves the whole `nist_default` profile: `aws-lc-rs` serves what it supports, RustCrypto serves SLH-DSA and KMAC256, and the ECDSA and Ed448 composites take ML-DSA from `aws-lc-rs` and the classical component from RustCrypto.
 
@@ -37,6 +38,8 @@ Both backends are checked with published known-answer tests (NIST SP 800-38A F.5
 **NIST ACVP vectors** (`tests/acvp.rs`, from the specification's `conformance/vectors/external/acvp/`): through the provider port on both backends—stored-key import with the FIPS 203 hash check, public keys from seeds, decapsulation including implicit rejection, encapsulation-key checks, and ML-DSA and SLH-DSA verification; and directly against the RustCrypto libraries—key generation from seeds, deterministic encapsulation, and deterministic or given-randomness ML-DSA signing. Signing through the provider port is always hedged with fresh randomness, so those modes are deliberately not part of it.
 
 **FIPS mode.** Build with `--no-default-features --features fips` to link the AWS-LC FIPS module (requires CMake and Go). The provider then reports as validated only AES, HMAC, SHA-2, HKDF, AES Key Wrap, and ML-KEM. ML-DSA is not reported as validated until its inclusion in the module's certificate is confirmed. The FIPS module rejects ML-DSA context strings, so RFC 10073 composites are unavailable in FIPS mode. On Windows, the default build uses prebuilt NASM objects, so NASM does not need to be installed.
+
+**OpenSSL FIPS provider.** The OpenSSL backend discovers its algorithms at startup under the OpenSSL configuration in effect. With the FIPS provider activated and `default_properties = fips=yes`, every operation runs inside the FIPS provider, `OpenSslProvider::new_fips()` succeeds, and the post-quantum and symmetric algorithms are reported as validated (OpenSSL FIPS Provider 3.5.9, CMVP #5586). Unlike the AWS-LC FIPS module, it accepts ML-DSA context strings, so RFC 10073 composites use validated ML-DSA. X25519 is not offered by the FIPS provider; the chain takes it from another backend, which is allowed for the classical half of a hybrid. With the validated-module requirement on, a chain of OpenSSL (FIPS) followed by RustCrypto resolves the whole `nist_default` profile with every post-quantum and symmetric algorithm served by the FIPS provider. The crate is outside the default workspace members because it needs OpenSSL 3.5+ development files: `ci/build-openssl-fips.sh` builds OpenSSL 3.5.9 with the FIPS provider, and `ci/test-openssl.sh` runs the tests in the default configuration, with the FIPS provider enforced, and (with `VALGRIND=1`) under Valgrind. Building from source exercises the validated code; a deployment is compliant only with a FIPS provider built and installed as its security policy requires.
 
 ## Roadmap
 1. **More backends**: the `openssl` crate (OpenSSL FIPS provider).
@@ -60,11 +63,11 @@ Updating the pinned specification is an explicit, reviewed change: `git submodul
 
 ## Requirements
 * Rust 1.89 or later (edition 2024).
-* Unsafe code is forbidden across the workspace (`unsafe_code = "forbid"` workspace lint). The only planned exceptions are the OpenSSL provider and the C ABI crate, each confined to one reviewed `ffi.rs` module under the rules in the [engineering standards](https://github.com/pqc-agility/spec/blob/main/docs/engineering-standards.md#32-unsafe-code).
+* Unsafe code is forbidden across the workspace (`unsafe_code = "forbid"`), with one exception so far: the OpenSSL provider's `src/ffi.rs`, which calls the OpenSSL 3.5 functions the `openssl` crate does not yet expose safely (KEM encapsulation, message signing with a context string, SLH-DSA keys, KMAC, FIPS status). Every `unsafe` block holds one operation with a `// SAFETY:` comment, every OpenSSL object is freed on drop, and CI runs the crate under Valgrind. The rules are in the [engineering standards](https://github.com/pqc-agility/spec/blob/main/docs/engineering-standards.md#32-unsafe-code); the C ABI crate will be the second exception.
 * **No panics in library code.** `unwrap`, `expect`, `panic!`, `unreachable!`, unchecked indexing and slicing, and unchecked arithmetic are denied by workspace Clippy lints; every failure is returned as an error. Tests may panic (a failed assertion is a test failure).
 
 ## Continuous Integration
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting, Clippy with warnings as errors, and the full test suite on Linux, Windows, and macOS, plus a build and test on the minimum supported Rust version and a Linux build and test of the `aws-lc-rs` backend in FIPS mode.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting, Clippy with warnings as errors, and the full test suite on Linux, Windows, and macOS, plus a build and test on the minimum supported Rust version and a Linux build and test of the `aws-lc-rs` backend in FIPS mode. A separate job builds OpenSSL 3.5.9 with its FIPS provider and runs the OpenSSL backend in the default configuration, with the FIPS provider enforced, and under Valgrind.
 
 ## License
 [Apache License 2.0](LICENSE).

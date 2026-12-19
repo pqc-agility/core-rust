@@ -1,6 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["crates/pqc-agility-core", "crates/pqc-agility-provider-aws-lc", "crates/pqc-agility-provider-rustcrypto"]
+members = [
+    "crates/pqc-agility-core",
+    "crates/pqc-agility-provider-aws-lc",
+    "crates/pqc-agility-provider-rustcrypto",
+    "crates/pqc-agility-provider-openssl",
+]
+# The OpenSSL provider needs OpenSSL 3.5+ development files, which most systems do not have yet;
+# it is built and tested in its own CI job (see ci/build-openssl-fips.sh).
+default-members = [
+    "crates/pqc-agility-core",
+    "crates/pqc-agility-provider-aws-lc",
+    "crates/pqc-agility-provider-rustcrypto",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -59,3 +59,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # The FIPS module build needs CMake and Go, both preinstalled on GitHub's Ubuntu runners.
       - run: cargo test --locked -p pqc-agility-provider-aws-lc --no-default-features --features fips
+
+  openssl:
+    name: OpenSSL backend (default, FIPS provider, Valgrind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: actions/cache@v6
+        with:
+          path: /opt/openssl-fips
+          key: openssl-fips-3.5.9-${{ runner.os }}-${{ hashFiles('ci/build-openssl-fips.sh') }}
+      - name: Build OpenSSL 3.5.9 with the FIPS provider
+        run: |
+          sudo mkdir -p /opt/openssl-fips && sudo chown "$USER" /opt/openssl-fips
+          bash ci/build-openssl-fips.sh /opt/openssl-fips
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format and Clippy (OpenSSL backend)
+        env:
+          OPENSSL_DIR: /opt/openssl-fips
+        run: |
+          cargo fmt -p pqc-agility-provider-openssl -- --check
+          cargo clippy -p pqc-agility-provider-openssl --all-targets --locked -- -D warnings
+      - name: Install Valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+      - name: Tests (default configuration, FIPS provider enforced, Valgrind)
+        run: VALGRIND=1 bash ci/test-openssl.sh
