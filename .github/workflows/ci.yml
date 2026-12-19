@@ -88,3 +88,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y valgrind
       - name: Tests (default configuration, FIPS provider enforced, Valgrind)
         run: VALGRIND=1 bash ci/test-openssl.sh
+
+  transit:
+    name: Transit key-wrapping adapter (OpenBao, HashiCorp Vault)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start disposable dev servers
+        run: |
+          TOKEN=$(openssl rand -hex 16)
+          echo "::add-mask::$TOKEN"
+          echo "PQCA_TEST_TRANSIT_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          docker run -d --name openbao -p 18200:8200 openbao/openbao:2.7.3 server -dev -dev-root-token-id="$TOKEN" -dev-listen-address=0.0.0.0:8200
+          docker run -d --name vault -p 18201:8200 -e SKIP_SETCAP=true hashicorp/vault:2.2.2 server -dev -dev-root-token-id="$TOKEN" -dev-listen-address=0.0.0.0:8200
+          for p in 18200 18201; do
+            for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$p/v1/sys/health" >/dev/null && break; sleep 2; done
+          done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-keywrap-transit -- --nocapture
+        env:
+          PQCA_TEST_TRANSIT_ADDRS: http://127.0.0.1:18200,http://127.0.0.1:18201

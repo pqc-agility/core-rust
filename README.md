@@ -24,6 +24,12 @@ The shared, memory-safe Rust core of the PQC Agility library, implementing the n
 | `engine` | Runtime engine and key resolver over the core: field policies, current key version to write and stored version to read, blind-index normalization rules, key cache with TTL and invalidation, fingerprint checks of private keys against registered public keys; wire envelopes with channel policies, counterparties resolved by `partner_org_id`, partner public keys, and a replay store (contracts, Section 1) | `tests/engine.rs` (RustCrypto crate): search, rotation across versions, cache expiry, policy enforcement, write-only Mode B, composite and hybrid key sets, mismatched key material; `tests/engine_wire.rs`: two organizations exchanging b2b and WebSocket messages, replay, endpoint binding, sequences, unknown or suspended partners, policy direction, stale timestamps, internal traffic |
 | `memory` | In-memory reference adapter for the engine's ports, with development-only provisioning of lock-step key version sets | Engine tests |
 
+## Adapters
+
+| Crate | Port | Notes |
+| :--- | :--- | :--- |
+| `pqc-agility-keywrap-transit` | `IKeyWrapper` (Mode C KEKs) | HashiCorp Vault / OpenBao Transit; the KEK never leaves Transit. Blocking I/O (`ureq`, rustls); HTTPS only, no redirects, bounded timeouts and retries, response size limit; token from a file (Vault Agent / OpenBao Agent sink) or static; settings from `PQCA_TRANSIT_*`. Tested against OpenBao 2.7.3 and Vault 2.2.2 in CI (`tests/transit.rs`: Mode C round trip, version binding, tampering, rotation and re-wrap, erasure, least-privilege token, unreachable server). |
+
 ## Backends
 
 | Crate | Algorithms | Not supported (needs another backend) |

@@ -96,7 +96,8 @@ impl CryptoError {
     /// The only code callers see.
     pub const PUBLIC_CODE: &'static str = "CRYPTO_OPERATION_FAILED";
 
-    pub(crate) fn new(reason: Reason) -> Self {
+    /// Creates the uniform error with an internal reason (for adapters implementing ports).
+    pub fn new(reason: Reason) -> Self {
         Self { reason }
     }
 
@@ -132,7 +133,8 @@ impl From<crate::Error> for CryptoError {
     }
 }
 
-pub(crate) type CoreResult<T> = Result<T, CryptoError>;
+/// Result of core operations and of ports whose adapters return the uniform error.
+pub type CoreResult<T> = Result<T, CryptoError>;
 
 pub(crate) fn fail<T>(reason: Reason) -> CoreResult<T> {
     Err(CryptoError::new(reason))
