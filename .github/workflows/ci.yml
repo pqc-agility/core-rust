@@ -125,7 +125,7 @@ jobs:
           docker run -d --name pqca-mysql -e MYSQL_ROOT_PASSWORD="$PW" -p 13306:3306 mysql:8.4
           # Wait for the final server on TCP (the initialization server listens on the socket only).
           for i in $(seq 1 90); do docker exec pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
-          for f in spec/schema/mysql/0*.sql ci/mysql-test-users.sql; do
+          for f in spec/schema/mysql/0*.sql spec/policy-packs/core/2026.12.3/pack.mysql.sql ci/mysql-test-users.sql; do
             docker exec -i pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" < "$f"
           done
       - uses: dtolnay/rust-toolchain@stable

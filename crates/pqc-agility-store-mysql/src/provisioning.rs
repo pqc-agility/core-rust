@@ -24,7 +24,9 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyWriter, StoreError};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::memory::generate_key_material;
+use pqc_agility_core::policy::{Finding, FindingType, KeyVersionUse, Severity, minus_months};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 use crate::{ident, time};
 
@@ -51,6 +53,8 @@ pub enum ProvisioningError {
     SameActor,
     /// The algorithm is not a supported registry entry of the required type.
     Algorithm(String),
+    /// The assigned policy profiles do not permit the request (or none is assigned).
+    Policy(String),
     /// Database or secret-store failure.
     Store(String),
 }
@@ -63,6 +67,7 @@ impl std::fmt::Display for ProvisioningError {
             Self::Transition(m) => write!(f, "transition not allowed: {m}"),
             Self::SameActor => f.write_str("the approver must differ from the requester"),
             Self::Algorithm(a) => write!(f, "algorithm not allowed: {a}"),
+            Self::Policy(m) => write!(f, "policy: {m}"),
             Self::Store(m) => write!(f, "store failure: {m}"),
         }
     }
@@ -101,6 +106,8 @@ pub struct ProvisioningConfig {
     pub allow_key_destruction: bool,
     /// `profile = production` (default): refuses the development secret store.
     pub production: bool,
+    /// Check new key versions against the assigned policy profiles (default `true`).
+    pub enforce_policy: bool,
 }
 
 impl Default for ProvisioningConfig {
@@ -108,8 +115,41 @@ impl Default for ProvisioningConfig {
         Self {
             allow_key_destruction: false,
             production: true,
+            enforce_policy: true,
         }
     }
+}
+
+/// (`org_id`, `key_label`, `key_version`, cipher, KEM, has a subject KEK).
+type EncUseRow = (Option<String>, String, u32, String, Option<String>, bool);
+
+/// The subject of a profile assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignmentSubject {
+    /// Applies to every tenant without its own assignment.
+    Default,
+    /// A tenant.
+    Tenant(String),
+    /// A counterparty (policy for its channels).
+    Counterparty {
+        /// Holding tenant.
+        org_id: Option<String>,
+        /// The counterparty.
+        counterparty_id: String,
+    },
+}
+
+/// Result of [`MySqlProvisioning::evaluate_policy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvaluationReport {
+    /// New `proposed` transition actions.
+    pub proposed: u64,
+    /// Findings already covered by an open action.
+    pub already_open: u64,
+    /// Tenants with active keys but no assigned profile (and no default).
+    pub unassigned_orgs: u64,
+    /// Rows that differ from their latest history snapshot.
+    pub out_of_band: u64,
 }
 
 /// A new lock-step key version set.
@@ -222,7 +262,7 @@ impl<'a> Event<'a> {
 }
 
 /// Tables with history (table, primary key column).
-const TRACKED: [(&str, &str); 7] = [
+const TRACKED: [(&str, &str); 8] = [
     ("message_encryption_keys", "mek_id"),
     ("message_digital_signature_keys", "mdsk_id"),
     ("message_blind_index_keys", "mbik_id"),
@@ -230,6 +270,7 @@ const TRACKED: [(&str, &str); 7] = [
     ("field_crypto_policies", "field_policy_id"),
     ("wire_channel_policies", "wire_policy_id"),
     ("rotation_jobs", "rotation_job_id"),
+    ("crypto_transition_actions", "action_id"),
 ];
 
 /// The provisioning service.
@@ -241,6 +282,8 @@ pub struct MySqlProvisioning {
     config: ProvisioningConfig,
     /// `INSERT INTO t_history (...) SELECT ... FROM t WHERE pk = ?`, per tracked table.
     snapshots: Vec<(&'static str, String)>,
+    /// Rows whose current state differs from their latest history snapshot, per tracked table.
+    out_of_band: Vec<(&'static str, String)>,
 }
 
 impl std::fmt::Debug for MySqlProvisioning {
@@ -310,6 +353,7 @@ impl MySqlProvisioning {
         let k = ident(keys_schema)?.to_owned();
         let mut conn = pool.get_conn().map_err(dbe)?;
         let mut snapshots = Vec::new();
+        let mut out_of_band = Vec::new();
         for (table, pk) in TRACKED {
             let history = format!("{table}_history");
             let cols: Vec<String> = conn
@@ -330,6 +374,18 @@ impl MySqlProvisioning {
                 ident(c)?;
             }
             let list = data.join(", ");
+            let same = data
+                .iter()
+                .map(|c| format!("h.{c} <=> t.{c}"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            out_of_band.push((
+                table,
+                format!(
+                    "SELECT t.{pk} FROM {k}.{table} t LEFT JOIN {k}.{history} h ON h.{pk} = t.{pk} \
+                     AND h.record_version = t.record_version WHERE h.history_id IS NULL OR NOT ({same})"
+                ),
+            ));
             snapshots.push((
                 table,
                 format!(
@@ -345,6 +401,7 @@ impl MySqlProvisioning {
             secrets,
             config,
             snapshots,
+            out_of_band,
         })
     }
 
@@ -580,6 +637,31 @@ impl MySqlProvisioning {
             .map(|a| self.algorithm_id(&mut conn, a, &["mac"]))
             .transpose()?;
 
+        if self.config.enforce_policy {
+            let today = time::date(time::now_ms());
+            let snapshot = crate::policy::load_snapshot(&mut conn, &self.k)?;
+            let ids = crate::policy::assigned_profiles(&mut conn, &self.k, org, &today)?;
+            let profiles: Vec<_> = ids
+                .iter()
+                .filter_map(|id| snapshot.profile_by_id(id))
+                .collect();
+            if profiles.is_empty() {
+                return Err(ProvisioningError::Policy(
+                    "no policy profile is assigned".into(),
+                ));
+            }
+            let mut algorithms = vec![req.encryption_algorithm.as_str(), req.ds_algorithm.as_str()];
+            algorithms.extend(req.kem_algorithm.as_deref());
+            algorithms.extend(req.blind_index_algorithm.as_deref());
+            if req.subject_kek {
+                algorithms.push("AES-256-KW");
+            }
+            for alg in algorithms {
+                snapshot
+                    .check_new_key(&profiles, alg, &today)
+                    .map_err(|e| ProvisioningError::Policy(e.to_string()))?;
+            }
+        }
         // Key material first: secret stores cannot join the database transaction.
         let (enc_secret, enc_public) = match &req.kem_algorithm {
             None => (self.generate(&req.encryption_algorithm)?.0, None),
@@ -1709,6 +1791,352 @@ impl MySqlProvisioning {
         if status == "verify_decrypt_only" {
             self.set_status(&mut t, &old, &status, "disabled", reason, actor)?;
         }
+        t.tx.commit().map_err(dbe)
+    }
+
+    // ------------------------------------------------------------------------- policy
+
+    /// Assigns a profile (policy administration role). Assignments are append-only; for a subject,
+    /// the assignments sharing the latest `effective_from` on or before a date form the active set.
+    pub fn assign_profile(
+        &self,
+        subject: &AssignmentSubject,
+        profile_name: &str,
+        effective_from: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<String> {
+        Self::check_actor(actor)?;
+        if minus_months(effective_from, 0).is_none() {
+            return Err(ProvisioningError::Invalid("effective_from (YYYY-MM-DD)"));
+        }
+        let (subject_type, org, cp) = match subject {
+            AssignmentSubject::Default => ("default", None, None),
+            AssignmentSubject::Tenant(org) => ("tenant", Some(org.as_str()), None),
+            AssignmentSubject::Counterparty {
+                org_id,
+                counterparty_id,
+            } => (
+                "counterparty",
+                org_id.as_deref(),
+                Some(counterparty_id.as_str()),
+            ),
+        };
+        opt_uuid(org, "org_id")?;
+        opt_uuid(cp, "counterparty_id")?;
+        let id = self.uuid()?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let k = self.k.clone();
+        let profile_id: Option<String> = t
+            .tx
+            .exec_first(format!("SELECT profile_id FROM {k}.crypto_policy_profiles WHERE profile_name = ? AND status = 'active'"), (profile_name,))
+            .map_err(dbe)?;
+        let profile_id = profile_id.ok_or(ProvisioningError::NotFound("active profile"))?;
+        let mut ev = Event::new("profile_assigned");
+        ev.org_id = org;
+        ev.target_table = Some("crypto_policy_profile_assignments");
+        ev.target_id = Some(&id);
+        ev.new_value = Some(profile_name);
+        ev.details =
+            serde_json::json!({ "subject_type": subject_type, "effective_from": effective_from });
+        self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        let params: Vec<mysql::Value> = vec![
+            id.as_str().into(),
+            profile_id.into(),
+            subject_type.into(),
+            org.into(),
+            cp.into(),
+            format!("{effective_from} 00:00:00.000000").into(),
+            now.into(),
+            epoch.into(),
+            actor.actor_id.as_str().into(),
+        ];
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {k}.crypto_policy_profile_assignments (assignment_id, profile_id, subject_type, org_id, \
+                     counterparty_id, effective_from, created_datetime, created_datetime_epoch, created_by_sm_memb_id) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                params,
+            )
+            .map_err(dbe)?;
+        t.tx.commit().map_err(dbe)?;
+        Ok(id)
+    }
+
+    /// Evaluates every active key version against its tenant's assigned profiles on `as_of`
+    /// (`YYYY-MM-DD`), detects rows changed outside the library, and records new findings as
+    /// `proposed` transition actions (with history and one audit event). Findings matching an open
+    /// action are not repeated. Never changes keys. Runs under the policy administration role.
+    pub fn evaluate_policy(
+        &self,
+        as_of: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<EvaluationReport> {
+        Self::check_actor(actor)?;
+        if minus_months(as_of, 0).is_none() {
+            return Err(ProvisioningError::Invalid("as_of (YYYY-MM-DD)"));
+        }
+        let k = self.k.clone();
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let snapshot = crate::policy::load_snapshot(&mut conn, &k)?;
+
+        // Active key versions and their algorithms.
+        let mut uses: BTreeMap<(Option<String>, String, u32), Vec<String>> = BTreeMap::new();
+        let enc: Vec<EncUseRow> = conn
+            .exec(
+                format!(
+                    "SELECT e.org_id, e.key_label, e.key_version, ea.algorithm_name, ka.algorithm_name, e.subject_kek_ref IS NOT NULL \
+                     FROM {k}.message_encryption_keys e JOIN {k}.crypto_algorithm_registry ea ON ea.algorithm_id = e.encryption_algorithm_id \
+                     LEFT JOIN {k}.crypto_algorithm_registry ka ON ka.algorithm_id = e.kem_algorithm_id \
+                     WHERE e.key_owner = 'self' AND e.is_active_status = 'active'"
+                ),
+                (),
+            )
+            .map_err(dbe)?;
+        for (org, label, version, cipher, kem, kek) in enc {
+            let algs = uses.entry((org, label, version)).or_default();
+            algs.push(cipher);
+            algs.extend(kem);
+            if kek {
+                algs.push("AES-256-KW".into());
+            }
+        }
+        for (table, column, owner) in [
+            (
+                "message_digital_signature_keys",
+                "ds_algorithm_id",
+                " AND t.key_owner = 'self'",
+            ),
+            ("message_blind_index_keys", "blind_index_algorithm_id", ""),
+        ] {
+            let rows: Vec<(Option<String>, String, u32, String)> = conn
+                .exec(
+                    format!(
+                        "SELECT t.org_id, t.key_label, t.key_version, a.algorithm_name FROM {k}.{table} t \
+                         JOIN {k}.crypto_algorithm_registry a ON a.algorithm_id = t.{column} WHERE t.is_active_status = 'active'{owner}"
+                    ),
+                    (),
+                )
+                .map_err(dbe)?;
+            for (org, label, version, alg) in rows {
+                uses.entry((org, label, version)).or_default().push(alg);
+            }
+        }
+        let mut by_org: BTreeMap<Option<String>, Vec<KeyVersionUse>> = BTreeMap::new();
+        for ((org_id, key_label, key_version), algorithms) in uses {
+            by_org
+                .entry(org_id.clone())
+                .or_default()
+                .push(KeyVersionUse {
+                    org_id,
+                    key_label,
+                    key_version,
+                    algorithms,
+                });
+        }
+
+        let mut report = EvaluationReport::default();
+        let mut findings: Vec<Finding> = Vec::new();
+        for (org, keys) in &by_org {
+            let ids = crate::policy::assigned_profiles(&mut conn, &k, org.as_deref(), as_of)?;
+            let profiles: Vec<_> = ids
+                .iter()
+                .filter_map(|id| snapshot.profile_by_id(id))
+                .collect();
+            if profiles.is_empty() {
+                report.unassigned_orgs = report.unassigned_orgs.saturating_add(1);
+                continue;
+            }
+            for mut f in snapshot.evaluate(&profiles, as_of, keys) {
+                if f.org_id.is_none() {
+                    f.org_id = org.clone();
+                }
+                findings.push(f);
+            }
+        }
+
+        // Rows changed outside the library, recorded against the default profile.
+        let default_profile = crate::policy::assigned_profiles(&mut conn, &k, None, as_of)?
+            .into_iter()
+            .find_map(|id| snapshot.profile_by_id(&id).cloned());
+        for (table, sql) in &self.out_of_band {
+            let ids: Vec<String> = conn.exec(sql, ()).map_err(dbe)?;
+            report.out_of_band = report
+                .out_of_band
+                .saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
+            if let Some(profile) = &default_profile {
+                for id in ids {
+                    findings.push(Finding {
+                        finding_type: FindingType::OutOfBandChange,
+                        severity: Severity::NonConformance,
+                        profile: profile.name.clone(),
+                        profile_id: profile.id.clone(),
+                        org_id: None,
+                        key_label: None,
+                        key_version: None,
+                        algorithm: None,
+                        publication: None,
+                        publication_id: None,
+                        rule_id: None,
+                        milestone: None,
+                        requirement: None,
+                        description: format!("{table} row {id} differs from its latest history snapshot (changed outside the library)"),
+                        proposed_change: Some("review the change; restore the row or record it through the provisioning service".into()),
+                        external_due_date: None,
+                        internal_due_date: None,
+                    });
+                }
+            }
+        }
+
+        let mut t = self.open(&mut conn)?;
+        let mut ev = Event::new("policy_evaluated");
+        ev.new_value = Some(as_of);
+        ev.details = serde_json::json!({ "findings": findings.len() });
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        let clip = |s: &str| s.chars().take(2000).collect::<String>();
+        for f in findings {
+            let Some(profile_id) = f.profile_id.clone() else {
+                continue;
+            };
+            let description = clip(&f.description);
+            let open: Option<String> = t
+                .tx
+                .exec_first(
+                    format!(
+                        "SELECT action_id FROM {k}.crypto_transition_actions WHERE profile_id = ? AND org_id <=> ? AND finding_type = ? \
+                         AND description = ? AND state IN ('proposed', 'approved', 'in_progress') LIMIT 1"
+                    ),
+                    (&profile_id, f.org_id.as_deref(), f.finding_type.as_str(), &description),
+                )
+                .map_err(dbe)?;
+            if open.is_some() {
+                report.already_open = report.already_open.saturating_add(1);
+                continue;
+            }
+            let id = self.uuid()?;
+            let params: Vec<mysql::Value> = vec![
+                id.as_str().into(),
+                profile_id.into(),
+                f.org_id.as_deref().into(),
+                f.key_label.as_deref().into(),
+                f.key_version.into(),
+                f.finding_type.as_str().into(),
+                f.severity.as_str().into(),
+                f.publication_id.as_deref().into(),
+                f.rule_id.as_deref().into(),
+                f.milestone
+                    .as_deref()
+                    .filter(|m| is_canonical_uuid(m))
+                    .into(),
+                f.requirement
+                    .as_deref()
+                    .filter(|q| is_canonical_uuid(q))
+                    .into(),
+                description.into(),
+                f.proposed_change.as_deref().map(clip).into(),
+                f.external_due_date.into(),
+                f.internal_due_date.into(),
+                now.as_str().into(),
+                epoch.into(),
+                actor.actor_id.as_str().into(),
+            ];
+            t.tx
+                .exec_drop(
+                    format!(
+                        "INSERT INTO {k}.crypto_transition_actions (action_id, profile_id, org_id, key_label, key_version, finding_type, \
+                         severity, publication_id, rule_id, milestone_id, requirement_id, description, proposed_change, external_due_date, \
+                         internal_due_date, created_datetime, created_datetime_epoch, created_by_sm_memb_id) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    params,
+                )
+                .map_err(dbe)?;
+            self.snapshot(
+                &mut t,
+                "crypto_transition_actions",
+                &id,
+                "insert",
+                &audit_id,
+                actor,
+            )?;
+            report.proposed = report.proposed.saturating_add(1);
+        }
+        t.tx.commit().map_err(dbe)?;
+        Ok(report)
+    }
+
+    /// Moves a transition action through its workflow: `proposed -> approved | dismissed`,
+    /// `approved -> in_progress | done | dismissed`, `in_progress -> done | dismissed`.
+    pub fn set_action_state(
+        &self,
+        action_id: &str,
+        state: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        Self::check_actor(actor)?;
+        if reason.trim().is_empty() {
+            return Err(ProvisioningError::Invalid("reason"));
+        }
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let k = self.k.clone();
+        let row: Option<(String, Option<String>)> = t
+            .tx
+            .exec_first(format!("SELECT state, org_id FROM {k}.crypto_transition_actions WHERE action_id = ? FOR UPDATE"), (action_id,))
+            .map_err(dbe)?;
+        let (from, org) = row.ok_or(ProvisioningError::NotFound("transition action"))?;
+        let allowed = matches!(
+            (from.as_str(), state),
+            ("proposed", "approved" | "dismissed")
+                | ("approved", "in_progress" | "done" | "dismissed")
+                | ("in_progress", "done" | "dismissed")
+        );
+        if !allowed {
+            return Err(ProvisioningError::Transition(
+                "not an allowed transition action state change",
+            ));
+        }
+        let mut ev = Event::new("transition_action_state_changed");
+        ev.org_id = org.as_deref();
+        ev.target_table = Some("crypto_transition_actions");
+        ev.target_id = Some(action_id);
+        ev.old_value = Some(&from);
+        ev.new_value = Some(state);
+        ev.details = serde_json::json!({ "reason": reason });
+        let audit_id = self.audit(&mut t, actor, ev)?;
+        let (now, epoch) = (
+            time::datetime(t.now_ms),
+            i64::try_from(t.now_ms).unwrap_or(i64::MAX),
+        );
+        t.tx
+            .exec_drop(
+                format!(
+                    "UPDATE {k}.crypto_transition_actions SET state = ?, state_reason = ?, record_version = record_version + 1, \
+                     last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? WHERE action_id = ?"
+                ),
+                (state, reason, now, epoch, &actor.actor_id, action_id),
+            )
+            .map_err(dbe)?;
+        self.snapshot(
+            &mut t,
+            "crypto_transition_actions",
+            action_id,
+            "update",
+            &audit_id,
+            actor,
+        )?;
         t.tx.commit().map_err(dbe)
     }
 

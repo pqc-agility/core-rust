@@ -684,3 +684,200 @@ fn check_jcs(v: &Value) {
         );
     }
 }
+
+#[test]
+fn policy_resolution_suite() {
+    use pqc_agility_core::policy::PolicySnapshot;
+    let doc = load("policy-resolution-v1.json");
+    let pack_path = spec_dir().join(doc["pack"]["path"].as_str().unwrap());
+    let snapshot =
+        PolicySnapshot::from_pack_json(&std::fs::read_to_string(pack_path).unwrap()).unwrap();
+    let cases = doc["algorithm_cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for c in cases {
+        let (profile, algorithm, date) = (
+            c["profile"].as_str().unwrap(),
+            c["algorithm"].as_str().unwrap(),
+            c["date"].as_str().unwrap(),
+        );
+        let r = snapshot.resolve(snapshot.profile(profile).unwrap(), algorithm, date);
+        let exp = &c["expected"];
+        let rules: std::collections::BTreeMap<String, (String, String)> = r
+            .publication_rules
+            .iter()
+            .map(|(p, rule)| {
+                (
+                    p.clone(),
+                    (rule.status.as_str().to_owned(), rule.recommendation.clone()),
+                )
+            })
+            .collect();
+        let expected_rules: std::collections::BTreeMap<String, (String, String)> =
+            exp["publication_rules"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(p, v)| {
+                    (
+                        p.clone(),
+                        (
+                            v["status"].as_str().unwrap().to_owned(),
+                            v["recommendation"].as_str().unwrap().to_owned(),
+                        ),
+                    )
+                })
+                .collect();
+        let id = format!("{profile} {algorithm} {date}");
+        assert_eq!(rules, expected_rules, "{id}");
+        assert_eq!(
+            r.effective_status.map(|s| s.as_str()),
+            exp["effective_status"].as_str(),
+            "{id}"
+        );
+        assert_eq!(
+            r.enabled_for_new_keys,
+            exp["enabled_for_new_keys"].as_bool().unwrap(),
+            "{id}"
+        );
+        let mut purposes = r.default_for_purposes.clone();
+        purposes.sort();
+        let mut expected: Vec<String> = exp["default_for_purposes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(purposes, expected, "{id}");
+    }
+    for c in doc["milestone_cases"].as_array().unwrap() {
+        let profile = snapshot.profile(c["profile"].as_str().unwrap()).unwrap();
+        let got = snapshot.earliest_milestone(profile, c["milestone_type"].as_str().unwrap());
+        let exp = &c["expected_earliest"];
+        match got {
+            None => assert!(exp.is_null()),
+            Some(m) => assert_eq!(
+                (m.key.as_str(), m.publication.as_str(), m.due_date.as_str()),
+                (
+                    exp["key"].as_str().unwrap(),
+                    exp["publication"].as_str().unwrap(),
+                    exp["due_date"].as_str().unwrap()
+                )
+            ),
+        }
+    }
+}
+
+#[test]
+fn policy_checks_and_findings() {
+    use pqc_agility_core::policy::{
+        FindingType, KeyVersionUse, PolicyError, PolicySnapshot, RuleStatus, Severity,
+    };
+    let doc = load("policy-resolution-v1.json");
+    let pack_path = spec_dir().join(doc["pack"]["path"].as_str().unwrap());
+    let snap =
+        PolicySnapshot::from_pack_json(&std::fs::read_to_string(pack_path).unwrap()).unwrap();
+    let nist = snap.profile("NIST_FIPS").unwrap();
+    let eu = snap.profile("EU_BSI_HYBRID").unwrap();
+    let today = "2026-12-19";
+
+    // New key versions: enabled by every assigned profile and permitted by its publications.
+    for alg in [
+        "AES-256-CTR",
+        "ML-KEM-768",
+        "ML-DSA-65",
+        "HMAC-SHA512",
+        "AES-256-KW",
+    ] {
+        snap.check_new_key(&[nist], alg, today).unwrap();
+    }
+    assert!(matches!(
+        snap.check_new_key(&[nist], "Ed25519", today),
+        Err(PolicyError::NotEnabled { .. })
+    ));
+    assert!(
+        matches!(snap.check_new_key(&[nist, eu], "ML-KEM-768", today), Err(PolicyError::NotEnabled { profile, .. }) if profile == "EU_BSI_HYBRID")
+    );
+    snap.check_new_key(&[nist, eu], "X25519MLKEM768", today)
+        .unwrap();
+    assert!(
+        snap.check_new_key(&[], "ML-KEM-768", today).is_err(),
+        "no profile assigned"
+    );
+
+    let ed = KeyVersionUse {
+        org_id: None,
+        key_label: "legacy-sig".into(),
+        key_version: 2,
+        algorithms: vec!["Ed25519".into()],
+    };
+    let ok = KeyVersionUse {
+        org_id: None,
+        key_label: "customer-pii".into(),
+        key_version: 4,
+        algorithms: vec!["ML-DSA-65".into(), "AES-256-CTR".into()],
+    };
+    // Today: Ed25519 is no longer enabled, and its deprecation on 2031-01-01 is scheduled (internal
+    // due date 18 months earlier); the post-quantum key set raises nothing.
+    let f = snap.evaluate(&[nist], today, &[ed.clone(), ok.clone()]);
+    let key_findings: Vec<_> = f.iter().filter(|x| x.key_label.is_some()).collect();
+    assert!(
+        key_findings
+            .iter()
+            .all(|x| x.key_label.as_deref() == Some("legacy-sig")),
+        "{key_findings:#?}"
+    );
+    assert!(
+        key_findings
+            .iter()
+            .any(|x| x.finding_type == FindingType::Other)
+    );
+    let due = key_findings
+        .iter()
+        .find(|x| x.finding_type == FindingType::MilestoneDue)
+        .unwrap();
+    assert_eq!(
+        (
+            due.external_due_date.as_deref(),
+            due.internal_due_date.as_deref()
+        ),
+        (Some("2031-01-01"), Some("2029-07-01"))
+    );
+    // In 2031 the same key is not permitted; severity follows NIST IR 8547's legal force.
+    let later = snap.evaluate(&[nist], "2031-06-01", &[ed]);
+    let np = later
+        .iter()
+        .find(|x| x.finding_type == FindingType::AlgorithmNotPermitted)
+        .unwrap();
+    let pubn = snap
+        .publications
+        .iter()
+        .find(|p| p.short_ref == "NIST IR 8547")
+        .unwrap();
+    assert_eq!(
+        (np.publication.as_deref(), np.severity),
+        (Some("NIST IR 8547"), Severity::of(pubn))
+    );
+    assert!(np.description.contains(RuleStatus::Deprecated.as_str()));
+    // Profile-level findings: milestones still ahead and requirements.
+    assert!(
+        f.iter()
+            .any(|x| x.finding_type == FindingType::MilestoneDue && x.milestone.is_some())
+    );
+    assert!(
+        snap.evaluate(&[snap.profile("RBI").unwrap()], today, &[])
+            .iter()
+            .any(|x| x.finding_type == FindingType::RequirementDue)
+    );
+    // The preloaded profiles enable only permitted algorithms.
+    for p in &snap.profiles {
+        assert!(
+            !snap
+                .evaluate(&[p], today, &[])
+                .iter()
+                .any(|x| x.finding_type == FindingType::NonEndorsedAlgorithmEnabled),
+            "{}",
+            p.name
+        );
+    }
+}

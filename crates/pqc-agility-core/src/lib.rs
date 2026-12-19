@@ -43,6 +43,7 @@ pub mod hybrid;
 pub mod ids;
 pub mod kem_dek;
 pub mod memory;
+pub mod policy;
 pub mod provider;
 pub mod signed_inputs;
 pub mod subject;

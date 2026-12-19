@@ -8,6 +8,11 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// `YYYY-MM-DD` (UTC) for a Unix millisecond timestamp.
+pub(crate) fn date(epoch_ms: u64) -> String {
+    datetime(epoch_ms).chars().take(10).collect()
+}
+
 /// `YYYY-MM-DD HH:MM:SS.ffffff` (UTC) for a Unix millisecond timestamp.
 pub(crate) fn datetime(epoch_ms: u64) -> String {
     let secs = epoch_ms / 1000;

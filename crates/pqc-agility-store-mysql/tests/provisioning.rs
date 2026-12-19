@@ -24,8 +24,8 @@ use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_mysql::dev::{DevSecretStore, DevSecretWriter};
 use pqc_agility_store_mysql::provisioning::{
-    ActorContext, CounterpartyKeyImport, FieldPolicySpec, KeyVersionRequest, MySqlProvisioning,
-    ProvisioningConfig, ProvisioningError,
+    ActorContext, AssignmentSubject, CounterpartyKeyImport, FieldPolicySpec, KeyVersionRequest,
+    MySqlProvisioning, ProvisioningConfig, ProvisioningError,
 };
 use pqc_agility_store_mysql::{MySqlConfig, MySqlStore};
 
@@ -39,6 +39,7 @@ struct Env {
     rt_secrets: Arc<DevSecretStore>,
     prov_pool: mysql::Pool,
     prov_secrets: Arc<DevSecretStore>,
+    pol_pool: mysql::Pool,
 }
 
 fn now_ms() -> u64 {
@@ -82,7 +83,10 @@ fn env() -> Option<Env> {
         .unwrap();
     let prov_secrets =
         Arc::new(DevSecretStore::new(prov_pool.clone(), "security_keys_dev").unwrap());
-    Some(Env {
+    let pol_pool = config(&host, port, "pqca_pol", "pol-test-only")
+        .pool()
+        .unwrap();
+    let e = Env {
         host,
         port,
         chain,
@@ -90,7 +94,26 @@ fn env() -> Option<Env> {
         rt_secrets,
         prov_pool,
         prov_secrets,
-    })
+        pol_pool,
+    };
+    // Every tenant without its own assignment follows NIST_FIPS (assigned once per database).
+    let assigned: Option<u64> = e
+        .pol_pool
+        .get_conn()
+        .unwrap()
+        .exec_first("SELECT COUNT(*) FROM security_keys.crypto_policy_profile_assignments WHERE subject_type = 'default'", ())
+        .unwrap();
+    if assigned == Some(0) {
+        e.policy_admin()
+            .assign_profile(
+                &AssignmentSubject::Default,
+                "NIST_FIPS",
+                "2026-01-01",
+                &actor(),
+            )
+            .unwrap();
+    }
+    Some(e)
 }
 
 impl Env {
@@ -113,10 +136,30 @@ impl Env {
         .unwrap()
     }
 
+    /// The service under the policy administration role.
+    fn policy_admin(&self) -> MySqlProvisioning {
+        let writer = Arc::new(
+            DevSecretWriter::new(
+                self.prov_secrets.clone(),
+                self.chain.clone(),
+                "security_keys_dev",
+            )
+            .unwrap(),
+        );
+        MySqlProvisioning::new(
+            self.pol_pool.clone(),
+            "security_keys",
+            self.chain.clone(),
+            writer,
+            ProvisioningConfig::default(),
+        )
+        .unwrap()
+    }
+
     fn dev(&self) -> MySqlProvisioning {
         self.service(ProvisioningConfig {
-            allow_key_destruction: false,
             production: false,
+            ..ProvisioningConfig::default()
         })
     }
 
@@ -324,6 +367,7 @@ fn status_transitions_and_destruction() {
     let destroyer = e.service(ProvisioningConfig {
         allow_key_destruction: true,
         production: false,
+        enforce_policy: true,
     });
     destroyer
         .change_key_status(&v1, KeyStatus::Destroyed, "tenant offboarding", &who)
@@ -601,4 +645,101 @@ fn counterparties_and_tampered_audit_chain() {
     )
     .unwrap();
     assert_eq!(p.verify_audit_chain().unwrap(), before);
+}
+
+#[test]
+fn policy_profiles_govern_new_keys_and_evaluation() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, who, approver) = (uuid(), actor(), actor());
+    let admin = e.policy_admin();
+    let p = e.dev();
+
+    // The tenant follows EU_BSI_HYBRID: standalone ML-KEM-768 is refused, the hybrid accepted.
+    admin
+        .assign_profile(
+            &AssignmentSubject::Tenant(org.clone()),
+            "EU_BSI_HYBRID",
+            "2026-01-01",
+            &who,
+        )
+        .unwrap();
+    let mut req = request(&org, "eu-ingest");
+    req.kem_algorithm = Some("ML-KEM-768".into());
+    req.ds_algorithm = "MLDSA65-Ed25519-SHA512".into();
+    let refused = p.add_key_version(&req, &who);
+    assert!(
+        matches!(&refused, Err(ProvisioningError::Policy(m)) if m.contains("ML-KEM-768")),
+        "{refused:?}"
+    );
+    req.kem_algorithm = Some("X25519MLKEM768".into());
+    assert_eq!(p.add_key_version(&req, &who).unwrap().key_version, 1);
+
+    // A key created outside the policy check (development provisioner, Ed25519) under the default
+    // profile: the evaluator proposes actions once and flags the rows written without history.
+    let legacy = uuid();
+    let dev = pqc_agility_store_mysql::dev::DevProvisioner::new(
+        e.prov_pool.clone(),
+        "security_keys",
+        "0190f1a2-0000-7000-8000-000000000001",
+        e.prov_secrets.clone(),
+        e.chain.clone(),
+    )
+    .unwrap();
+    let spec = pqc_agility_core::memory::KeySetSpec {
+        cipher: "AES-256-CTR".into(),
+        kem: None,
+        ds_algorithm: "Ed25519".into(),
+        blind_index: None,
+        subject_kek: false,
+    };
+    dev.provision(&b(&legacy, "legacy-sig", 1), &spec).unwrap();
+    let today = "2026-12-19";
+    let first = admin.evaluate_policy(today, &who).unwrap();
+    assert!(first.proposed > 0 && first.out_of_band > 0, "{first:?}");
+    let other = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'legacy-sig' AND finding_type = 'other'";
+    let due = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'legacy-sig' AND finding_type = 'milestone_due' AND internal_due_date = '2029-07-01'";
+    assert_eq!((e.count(other, &legacy), e.count(due, &legacy)), (1, 1));
+    let mek_id: String = e
+        .pol_pool
+        .get_conn()
+        .unwrap()
+        .exec_first("SELECT mek_id FROM security_keys.message_encryption_keys WHERE org_id = ? AND key_label = 'legacy-sig'", (&legacy,))
+        .unwrap()
+        .unwrap();
+    let oob = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE finding_type = 'out_of_band_change' AND description LIKE CONCAT('%', ?, '%')";
+    assert_eq!(e.count(oob, &mek_id), 1);
+    // A second run does not repeat open findings.
+    admin.evaluate_policy(today, &who).unwrap();
+    assert_eq!((e.count(other, &legacy), e.count(oob, &mek_id)), (1, 1));
+    // In 2031 the key is no longer permitted.
+    admin.evaluate_policy("2031-06-01", &who).unwrap();
+    let not_permitted = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'legacy-sig' AND finding_type = 'algorithm_not_permitted'";
+    assert_eq!(e.count(not_permitted, &legacy), 1);
+
+    // The action workflow, with history.
+    let action: String = e
+        .pol_pool
+        .get_conn()
+        .unwrap()
+        .exec_first(
+            "SELECT action_id FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'legacy-sig' AND finding_type = 'other'",
+            (&legacy,),
+        )
+        .unwrap()
+        .unwrap();
+    admin
+        .set_action_state(&action, "approved", "rotate to ML-DSA-65", &approver)
+        .unwrap();
+    assert!(matches!(
+        admin.set_action_state(&action, "proposed", "undo", &who),
+        Err(ProvisioningError::Transition(_))
+    ));
+    admin
+        .set_action_state(&action, "done", "version 2 provisioned", &who)
+        .unwrap();
+    assert_eq!(e.count("SELECT COUNT(*) FROM security_keys.crypto_transition_actions_history WHERE action_id = ?", &action), 3);
+    assert!(admin.verify_audit_chain().is_ok());
 }

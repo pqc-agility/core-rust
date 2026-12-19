@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub mod dev;
+pub mod policy;
 pub mod provisioning;
 mod time;
 
@@ -1063,6 +1064,7 @@ mod tests {
             ("lib.rs", include_str!("lib.rs")),
             ("dev.rs", include_str!("dev.rs")),
             ("provisioning.rs", include_str!("provisioning.rs")),
+            ("policy.rs", include_str!("policy.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
