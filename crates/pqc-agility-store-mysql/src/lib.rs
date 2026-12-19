@@ -15,7 +15,8 @@
 //!   loaded through the same port and checked against `public_key_fingerprint` (SHA-256).
 //! * **Concurrency:** subject-key insertion and replay recording rely on primary keys (a
 //!   duplicate reports `false`); re-wrapping is a compare-and-set on `wrapping_key_version`;
-//!   sequence advancement locks the row (`SELECT … FOR UPDATE`) in a transaction.
+//!   sequence advancement is one conditional `UPDATE` (row lock and comparison in one statement),
+//!   or an `INSERT` for a new stream, retried if InnoDB reports a deadlock.
 //! * **Errors** carry the MySQL error code only, never SQL text, values, or server messages.
 
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use mysql::prelude::Queryable;
-use mysql::{OptsBuilder, Pool, PoolConstraints, PoolOpts, SslOpts, TxOpts};
+use mysql::{OptsBuilder, Pool, PoolConstraints, PoolOpts, SslOpts};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
@@ -212,9 +213,16 @@ fn db(e: mysql::Error) -> StoreError {
 }
 
 const DUPLICATE_KEY: u16 = 1062;
+const DEADLOCK: u16 = 1213;
+/// Additional attempts after InnoDB resolves a deadlock by rolling a statement back.
+const DEADLOCK_RETRIES: u32 = 3;
 
 fn is_duplicate(e: &mysql::Error) -> bool {
     matches!(e, mysql::Error::MySqlError(e) if e.code == DUPLICATE_KEY)
+}
+
+fn is_deadlock(e: &mysql::Error) -> bool {
+    matches!(e, mysql::Error::MySqlError(e) if e.code == DEADLOCK)
 }
 
 fn status(s: &str) -> StoreResult<KeyStatus> {
@@ -246,7 +254,6 @@ struct Sql {
     replay_record: String,
     replay_purge: String,
     seq_last: String,
-    seq_lock: String,
     seq_insert: String,
     seq_update: String,
     dsk_find: String,
@@ -349,17 +356,13 @@ impl Sql {
                 "SELECT last_sequence FROM {a}.wire_sequence_state \
                  WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ?"
             ),
-            seq_lock: format!(
-                "SELECT last_sequence FROM {a}.wire_sequence_state \
-                 WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ? FOR UPDATE"
-            ),
             seq_insert: format!(
                 "INSERT INTO {a}.wire_sequence_state (sender_org_id, channel, session_id, stream_id, last_sequence, updated_at) \
                  VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(6))"
             ),
             seq_update: format!(
                 "UPDATE {a}.wire_sequence_state SET last_sequence = ?, updated_at = UTC_TIMESTAMP(6) \
-                 WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ?"
+                 WHERE sender_org_id = ? AND channel = ? AND session_id = ? AND stream_id = ? AND last_sequence < ?"
             ),
             dsk_find: format!(
                 "SELECT {dsk_cols} FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ?"
@@ -537,6 +540,31 @@ impl MySqlStore {
             signing_key_ref: signing,
             public_key: self.public_key(verify_ref.as_deref(), fp.as_deref())?,
         })
+    }
+
+    /// One attempt: a conditional `UPDATE` (row lock and comparison in one statement) for an
+    /// existing stream; for a new stream an `INSERT`, where the primary key admits one winner.
+    /// Each statement commits on its own, so no gap locks are held across statements (a locking
+    /// read of a missing row followed by an insert deadlocks under concurrent first frames).
+    fn try_advance(
+        &self,
+        key: (&str, &str, &str, u64),
+        sequence: u64,
+    ) -> Result<bool, mysql::Error> {
+        let mut c = self.pool.get_conn()?;
+        c.exec_drop(
+            &self.sql.seq_update,
+            (sequence, key.0, key.1, key.2, key.3, sequence),
+        )?;
+        if c.affected_rows() == 1 {
+            return Ok(true);
+        }
+        match c.exec_drop(&self.sql.seq_insert, (key.0, key.1, key.2, key.3, sequence)) {
+            Ok(()) => Ok(true),
+            // The row exists with an equal or greater sequence, or a concurrent receiver created it.
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Deletes replay records that left their window (run periodically).
@@ -858,32 +886,15 @@ impl ReplayGuardStore for MySqlStore {
     ) -> StoreResult<bool> {
         self.app()?;
         let key = (sender_org_id, channel.as_str(), session_id, stream_id);
-        let mut conn = self.conn()?;
-        let mut tx = conn.start_transaction(TxOpts::default()).map_err(db)?;
-        // Pessimistic lock on the session's row; concurrent receivers serialize here.
-        let last: Option<u64> = tx.exec_first(&self.sql.seq_lock, key).map_err(db)?;
-        let advanced = match last {
-            Some(last) if sequence <= last => false,
-            Some(_) => {
-                tx.exec_drop(&self.sql.seq_update, (sequence, key.0, key.1, key.2, key.3))
-                    .map_err(db)?;
-                true
-            }
-            None => {
-                match tx.exec_drop(&self.sql.seq_insert, (key.0, key.1, key.2, key.3, sequence)) {
-                    Ok(()) => true,
-                    // A concurrent receiver created the row first.
-                    Err(e) if is_duplicate(&e) => false,
-                    Err(e) => return Err(db(e)),
+        let mut attempt = 0;
+        loop {
+            match self.try_advance(key, sequence) {
+                Err(e) if is_deadlock(&e) && attempt < DEADLOCK_RETRIES => {
+                    attempt = attempt.saturating_add(1)
                 }
+                other => return other.map_err(db),
             }
-        };
-        if advanced {
-            tx.commit().map_err(db)?;
-        } else {
-            tx.rollback().map_err(db)?;
         }
-        Ok(advanced)
     }
 }
 

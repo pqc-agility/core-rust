@@ -473,7 +473,7 @@ fn concurrent_sequence_advance_accepts_one() {
     let store = e.rt.clone();
     let race = |seq: u64| -> usize {
         std::thread::scope(|s| {
-            let handles: Vec<_> = (0..8)
+            let handles: Vec<_> = (0..16)
                 .map(|_| {
                     let store = store.clone();
                     let (sender, session) = (sender.clone(), session.clone());
@@ -492,7 +492,7 @@ fn concurrent_sequence_advance_accepts_one() {
     };
     // First frame of a stream (row insert) and a later frame (locked row update): one winner each.
     assert_eq!(race(1), 1, "exactly one receiver accepts sequence 1");
-    for seq in 2..=6 {
+    for seq in 2..=20 {
         assert_eq!(race(seq), 1, "exactly one receiver accepts sequence {seq}");
     }
     assert!(
