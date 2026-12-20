@@ -1,0 +1,44 @@
+name: fuzz
+
+# Coverage-guided fuzzing (cargo-fuzz, libFuzzer, AddressSanitizer) of every parser and decoder
+# that handles untrusted bytes. Short runs on every change; longer runs weekly.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 4 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wire_envelope, file_open, field_open, text_decoding, policy_pack, key_import]
+    steps:
+      - uses: actions/checkout@v5
+      # Sanitizers need a nightly compiler; a dated one keeps runs reproducible.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-01
+      - run: cargo install cargo-fuzz@0.13.2 --locked
+      - name: Run for ${{ github.event_name == 'schedule' && '10 minutes' || '60 seconds' }}
+        working-directory: fuzz
+        run: |
+          seconds=${{ github.event_name == 'schedule' && 600 || 60 }}
+          cargo fuzz run ${{ matrix.target }} -- -max_total_time=$seconds -rss_limit_mb=4096 -max_len=1048576
+      - if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

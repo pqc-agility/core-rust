@@ -1,0 +1,61 @@
+[package]
+name = "pqc-agility-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+pqc-agility-core = { path = "../crates/pqc-agility-core" }
+pqc-agility-provider-aws-lc = { path = "../crates/pqc-agility-provider-aws-lc" }
+pqc-agility-provider-rustcrypto = { path = "../crates/pqc-agility-provider-rustcrypto" }
+
+# Not part of the main workspace (it needs a nightly toolchain); see .github/workflows/fuzz.yml.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "wire_envelope"
+path = "fuzz_targets/wire_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_open"
+path = "fuzz_targets/file_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "field_open"
+path = "fuzz_targets/field_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_decoding"
+path = "fuzz_targets/text_decoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_pack"
+path = "fuzz_targets/policy_pack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_import"
+path = "fuzz_targets/key_import.rs"
+test = false
+doc = false
+bench = false
