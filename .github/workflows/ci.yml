@@ -134,6 +134,30 @@ jobs:
           PQCA_TEST_MYSQL_HOST: 127.0.0.1
           PQCA_TEST_MYSQL_PORT: "13306"
 
+  mariadb:
+    name: MySQL store adapter on MariaDB 12.3 LTS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start MariaDB 12.3 and load the generated MariaDB schema and test users
+        run: |
+          PW=$(openssl rand -hex 16)
+          echo "::add-mask::$PW"
+          docker run -d --name pqca-mariadb -e MARIADB_ROOT_PASSWORD="$PW" -p 13307:3306 mariadb:12.3.3
+          for i in $(seq 1 90); do docker exec pqca-mariadb mariadb -h127.0.0.1 -uroot -p"$PW" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
+          # MariaDB writes SET DEFAULT ROLE ... FOR user (MySQL: TO user).
+          sed 's/^SET DEFAULT ROLE \(.*\) TO /SET DEFAULT ROLE \1 FOR /' ci/mysql-test-users.sql > /tmp/mariadb-test-users.sql
+          for f in spec/schema/mariadb/0*.sql spec/policy-packs/core/2026.12.3/pack.mysql.sql /tmp/mariadb-test-users.sql; do
+            docker exec -i pqca-mariadb mariadb -h127.0.0.1 -uroot -p"$PW" < "$f"
+          done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-store-mysql -- --nocapture
+        env:
+          PQCA_TEST_MYSQL_HOST: 127.0.0.1
+          PQCA_TEST_MYSQL_PORT: "13307"
+
   aws-kms:
     name: AWS KMS key-wrapping adapter (local-kms emulator)
     runs-on: ubuntu-latest

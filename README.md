@@ -94,6 +94,8 @@ Updating the pinned specification is an explicit, reviewed change: `git submodul
 
 [`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml) fuzzes every parser and decoder that handles untrusted bytes with `cargo fuzz` (libFuzzer, AddressSanitizer): wire envelopes, `FILE:v1` objects in both verification modes, database, log, and Mode C fields from arbitrary stored bytes and text, text decoders (encodings, record keys, inventory JSON, UUIDs, key labels, normalization), policy packs, and key import into each provider. Each target runs 60 seconds on every change and 10 minutes weekly; targets are in [`fuzz/`](fuzz).
 
+The `mariadb` CI job runs every `pqc-agility-store-mysql` test, including the adapter conformance suite, against MariaDB 12.3 LTS with the generated schema in `spec/schema/mariadb`: the MySQL store adapter supports both databases.
+
 ## Security
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 

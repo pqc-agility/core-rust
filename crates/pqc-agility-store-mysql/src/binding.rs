@@ -129,12 +129,8 @@ impl MySqlSidecarBinding {
         check_value(value, data_subject_id)?;
         let ms = time::now_ms();
         let b = &value.binding;
-        let params: Vec<Value> = vec![
-            self.uuid()?.into(),
-            self.service.as_str().into(),
-            ctx.table.as_str().into(),
-            pk.into(),
-            ctx.column.as_str().into(),
+        // The new field values, bound once for the insert and again for the update.
+        let fields: Vec<Value> = vec![
             b.org_id.as_deref().into(),
             b.key_label.as_str().into(),
             b.key_version.into(),
@@ -143,18 +139,28 @@ impl MySqlSidecarBinding {
             value.ciphertext.as_str().into(),
             value.signature.as_str().into(),
             value.blind_index.as_deref().into(),
-            time::datetime(ms).into(),
-            epoch(ms).into(),
         ];
+        let (now, now_epoch) = (Value::from(time::datetime(ms)), Value::from(epoch(ms)));
+        let mut params: Vec<Value> = vec![
+            self.uuid()?.into(),
+            self.service.as_str().into(),
+            ctx.table.as_str().into(),
+            pk.into(),
+            ctx.column.as_str().into(),
+        ];
+        params.extend(fields.iter().cloned());
+        params.extend([now.clone(), now_epoch.clone()]);
+        params.extend(fields);
+        params.extend([now, now_epoch]);
+        // Bound parameters in the update clause (no row alias or VALUES()): the same prepared
+        // statement runs on MySQL and MariaDB.
         q.exec_drop(
             format!(
                 "INSERT INTO {} (envelope_id, service_name, table_name, record_pk, column_name, org_id, key_label, \
                  key_version, data_subject_id, row_version, ciphertext_value, value_ds, value_bi, created_datetime, \
-                 created_datetime_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) AS n \
-                 ON DUPLICATE KEY UPDATE org_id = n.org_id, key_label = n.key_label, key_version = n.key_version, \
-                 data_subject_id = n.data_subject_id, row_version = n.row_version, ciphertext_value = n.ciphertext_value, \
-                 value_ds = n.value_ds, value_bi = n.value_bi, last_updated_datetime = n.created_datetime, \
-                 last_updated_datetime_epoch = n.created_datetime_epoch",
+                 created_datetime_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE org_id = ?, key_label = ?, key_version = ?, data_subject_id = ?, row_version = ?, \
+                 ciphertext_value = ?, value_ds = ?, value_bi = ?, last_updated_datetime = ?, last_updated_datetime_epoch = ?",
                 self.t
             ),
             params,
