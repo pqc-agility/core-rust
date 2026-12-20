@@ -416,16 +416,9 @@ impl MySqlProvisioning {
     }
 
     fn uuid(&self) -> ProvisioningResult<String> {
-        let p = self
-            .chain
-            .provider(0)
-            .ok_or(ProvisioningError::Store("no provider".into()))?;
-        let r: [u8; 10] = p
-            .random_bytes(10)
-            .map_err(|_| ProvisioningError::Store("random".into()))?
-            .try_into()
-            .map_err(|_| ProvisioningError::Store("random".into()))?;
-        Ok(pqc_agility_core::ids::uuid_v7(time::now_ms(), &r))
+        self.chain
+            .new_uuid_v7(time::now_ms())
+            .ok_or(ProvisioningError::Store("random".into()))
     }
 
     /// Starts a transaction and locks the audit chain head (serializing provisioning writers).

@@ -116,21 +116,11 @@ impl SecretKeyWriter for DevSecretWriter {
     }
 
     fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
-        let p = self
+        let id = self
             .chain
-            .provider(0)
-            .ok_or(StoreError("no provider".into()))?;
-        let r: [u8; 10] = p
-            .random_bytes(10)
-            .map_err(|_| StoreError("random".into()))?
-            .try_into()
-            .map_err(|_| StoreError("random".into()))?;
-        self.store.put(
-            kind,
-            algorithm,
-            material,
-            pqc_agility_core::ids::uuid_v7(time::now_ms(), &r),
-        )
+            .new_uuid_v7(time::now_ms())
+            .ok_or(StoreError("random".into()))?;
+        self.store.put(kind, algorithm, material, id)
     }
 
     fn destroy(&self, reference: &str) -> StoreResult<()> {
@@ -200,16 +190,9 @@ impl DevProvisioner {
     }
 
     fn uuid(&self) -> StoreResult<String> {
-        let p = self
-            .chain
-            .provider(0)
-            .ok_or(StoreError("no provider".into()))?;
-        let r: [u8; 10] = p
-            .random_bytes(10)
-            .map_err(|_| StoreError("random".into()))?
-            .try_into()
-            .map_err(|_| StoreError("random".into()))?;
-        Ok(pqc_agility_core::ids::uuid_v7(time::now_ms(), &r))
+        self.chain
+            .new_uuid_v7(time::now_ms())
+            .ok_or(StoreError("random".into()))
     }
 
     fn audit(&self) -> (String, i64, String) {

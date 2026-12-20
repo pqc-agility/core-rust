@@ -495,7 +495,7 @@ impl MySqlStore {
 
     /// Records what each provider serves on this node after the startup capability check
     /// (`crypto_provider_inventory`, CBOM evidence; input to validated-module findings). Returns
-    /// the number of rows written. `chain` supplies the randomness for the observation ids.
+    /// the number of rows written. `chain` supplies the randomness for the observation identifiers.
     pub fn record_inventory(
         &self,
         chain: &ProviderChain,
@@ -510,19 +510,14 @@ impl MySqlStore {
         let mut c = self.conn()?;
         let mut written: u64 = 0;
         for o in chain.observe(report) {
-            let p = chain.provider(0).ok_or(StoreError("no provider".into()))?;
-            let r: [u8; 10] = p
-                .random_bytes(10)
-                .map_err(|_| StoreError("random".into()))?
-                .try_into()
-                .map_err(|_| StoreError("random".into()))?;
             let ms = time::now_ms();
+            let id = chain.new_uuid_v7(ms).ok_or(StoreError("random".into()))?;
             let backend = match o.backend {
                 Backend::Native => "native",
                 Backend::Core => "core",
             };
             let params: Vec<mysql::Value> = vec![
-                pqc_agility_core::ids::uuid_v7(ms, &r).into(),
+                id.into(),
                 node_id.into(),
                 service_name.into(),
                 env!("CARGO_PKG_VERSION").into(),

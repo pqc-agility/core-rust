@@ -219,6 +219,21 @@ impl ProviderChain {
         }
     }
 
+    /// A new UUIDv7 from the [process-wide generator](crate::ids::process_generator), with
+    /// randomness from the first provider. `None` if no provider or randomness is available.
+    pub fn new_uuid_v7(&self, now_ms: u64) -> Option<String> {
+        let provider = self.provider(0)?;
+        crate::ids::process_generator().next(now_ms, &mut |buf: &mut [u8]| match provider
+            .random_bytes(buf.len())
+        {
+            Ok(r) if r.len() == buf.len() => {
+                buf.copy_from_slice(&r);
+                true
+            }
+            _ => false,
+        })
+    }
+
     /// Whether the chain was built to require a validated module.
     pub fn requires_validated_module(&self) -> bool {
         self.require_validated_module

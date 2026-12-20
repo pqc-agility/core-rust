@@ -576,6 +576,30 @@ fn typed_kem_dek_derivation() {
 // ----------------------------------------------------------------------------- identifiers
 
 #[test]
+fn uuid_v7_counter_layout_suite() {
+    let doc = load("identifiers-v1.json");
+    let cases = doc["uuid_v7_layout"]["cases"].as_array().unwrap();
+    assert!(cases.len() >= 5);
+    for c in cases {
+        let random: [u8; 6] = hex::decode(c["random_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let got = pqc_agility_core::ids::uuid_v7_with_counter(
+            c["unix_ms"].as_u64().unwrap(),
+            u32::try_from(c["counter"].as_u64().unwrap()).unwrap(),
+            &random,
+        );
+        assert_eq!(
+            got.as_deref(),
+            c["expected"].as_str(),
+            "uuid_v7_layout: {}",
+            c["description"]
+        );
+    }
+}
+
+#[test]
 fn identifiers_suite() {
     let doc = load("identifiers-v1.json");
     for c in doc["uuid_normalization"]["cases"].as_array().unwrap() {

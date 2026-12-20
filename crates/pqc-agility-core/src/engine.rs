@@ -1891,16 +1891,10 @@ impl AsyncEngine {
     }
 
     fn new_uuid_v7(&self) -> CoreResult<String> {
-        let provider = self
-            .resolver
+        self.resolver
             .chain
-            .provider(0)
-            .ok_or(CryptoError::new(Reason::ProviderUnavailable))?;
-        let random: [u8; 10] = provider
-            .random_bytes(10)?
-            .try_into()
-            .map_err(|_| CryptoError::new(Reason::ProviderFailure))?;
-        Ok(crate::ids::uuid_v7(self.clock.now_epoch_ms(), &random))
+            .new_uuid_v7(self.clock.now_epoch_ms())
+            .ok_or(CryptoError::new(Reason::ProviderFailure))
     }
 
     // ------------------------------------------------------------------------- Mode C
