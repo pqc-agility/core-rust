@@ -19,7 +19,10 @@ use mysql::prelude::Queryable;
 use mysql::{TxOpts, Value};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext, Reason};
-use pqc_agility_core::engine::{Engine, RotationBatch, SubjectPorts, SystemClock};
+use pqc_agility_core::engine::KeyMetadataRepository;
+use pqc_agility_core::engine::{
+    Engine, RotationBatch, SubjectPorts, SystemClock, ValidationReport,
+};
 use pqc_agility_core::memory::KeySetSpec;
 use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::storage::StorageBinding;
@@ -28,7 +31,8 @@ use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_mysql::binding::{
     InlineField, InlineTable, MySqlInlineBinding, MySqlSidecarBinding,
 };
-use pqc_agility_store_mysql::dev::{DevProvisioner, DevSecretStore};
+use pqc_agility_store_mysql::dev::{DevProvisioner, DevSecretStore, DevSecretWriter};
+use pqc_agility_store_mysql::provisioning::{ActorContext, MySqlProvisioning, ProvisioningConfig};
 use pqc_agility_store_mysql::{MySqlConfig, MySqlStore};
 
 const ACTOR: &str = "0190f1a2-0000-7000-8000-000000000001";
@@ -98,10 +102,10 @@ fn storage_binding_adapters() {
     // A searchable contact label and a Mode C label for dates of birth.
     let (org, service) = (uuid(), format!("crm-{}", &uuid()[24..]));
     let dev = DevProvisioner::new(
-        prov_pool,
+        prov_pool.clone(),
         "security_keys",
         ACTOR,
-        prov_secrets,
+        prov_secrets.clone(),
         chain.clone(),
     )
     .unwrap();
@@ -569,5 +573,94 @@ fn storage_binding_adapters() {
     assert_eq!(
         (again.rotated, again.next_after, again.done),
         (0, None, true)
+    );
+
+    // ------------------------------------------------------------------ validation and cutover
+    let actor = || ActorContext {
+        actor_id: uuid(),
+        request_ref: Some("CHG-ROT-1".into()),
+        correlation_id: uuid(),
+    };
+    let (planner, approver) = (actor(), actor());
+    let provisioning = MySqlProvisioning::new(
+        prov_pool,
+        "security_keys",
+        chain.clone(),
+        Arc::new(DevSecretWriter::new(prov_secrets, chain.clone(), "security_keys_dev").unwrap()),
+        ProvisioningConfig {
+            production: false,
+            ..ProvisioningConfig::default()
+        },
+    )
+    .unwrap();
+    let job = provisioning
+        .plan_rotation(
+            Some(&org),
+            "contact-pii",
+            1,
+            2,
+            "replica://crm-ro",
+            "mysql://crm-target",
+            &planner,
+        )
+        .unwrap();
+    provisioning.approve_rotation(&job, &approver).unwrap();
+    provisioning.start_rotation(&job, &planner).unwrap();
+    let mut report = ValidationReport::default();
+    let mut after = None;
+    loop {
+        let r = engine
+            .validate_batch(
+                source.clone(),
+                target.clone(),
+                &RotationBatch {
+                    table: "customers".into(),
+                    column: "email".into(),
+                    org_id: Some(org.clone()),
+                    target_version: 2,
+                    after,
+                    limit: 3,
+                },
+            )
+            .unwrap();
+        let done = r.done;
+        after = r.next_after.clone();
+        report.merge(r);
+        if done {
+            break;
+        }
+    }
+    let source_count = engine
+        .count_values(source.clone(), "customers", "email", Some(&org))
+        .unwrap();
+    let target_count = engine
+        .count_values(target.clone(), "customers", "email", Some(&org))
+        .unwrap();
+    assert_eq!(
+        (source_count, target_count, report.compared, report.verified),
+        (4, 4, 4, 4)
+    );
+    let checks = report.checks(source_count, target_count);
+    assert!(checks.iter().all(|c| c.passed), "{checks:?}");
+    provisioning
+        .record_checks(&job, "customers", &checks, &planner)
+        .unwrap();
+    assert!(provisioning.complete_validation(&job, &planner).unwrap());
+    provisioning
+        .cut_over(&job, "validated cutover", &planner)
+        .unwrap();
+    // After cutover the old version is disabled: it no longer opens values.
+    assert_eq!(
+        rt.encryption_key(&bind("contact-pii"))
+            .unwrap()
+            .unwrap()
+            .status,
+        pqc_agility_core::crypto_core::KeyStatus::Disabled
+    );
+    let old = source.read(&r0).unwrap().unwrap();
+    assert!(
+        engine
+            .open_field(&r0, &engine.from_stored(&old).unwrap())
+            .is_err()
     );
 }

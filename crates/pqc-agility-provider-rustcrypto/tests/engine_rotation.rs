@@ -16,7 +16,8 @@ use std::sync::Arc;
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext, KeyStatus, Reason};
 use pqc_agility_core::engine::{
-    BlindIndexMode, Engine, FieldPolicy, RotationBatch, RotationProgress, SubjectPorts, SystemClock,
+    BlindIndexMode, Engine, FieldPolicy, RotationBatch, RotationProgress, SubjectPorts,
+    SystemClock, ValidationReport,
 };
 use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
 use pqc_agility_core::storage::{MemoryStorageBinding, StorageBinding};
@@ -29,6 +30,7 @@ const ORG: &str = "0190f1a2-7b3c-7d4e-8f50-123456789abc";
 const ALICE: &str = "0190f1a2-8a00-7b11-9c22-00000000a11c";
 const BOB: &str = "0190f1a2-8a00-7b11-9c22-000000000b0b";
 const CAROL: &str = "0190f1a2-8a00-7b11-9c22-0000000ca201";
+const DAVE: &str = "0190f1a2-8a00-7b11-9c22-00000000da7e";
 
 fn binding(label: &str, version: u32) -> Binding {
     Binding {
@@ -171,10 +173,18 @@ fn rotation_batches() {
         let v = engine
             .protect_field(&c, format!("user{i}@example.com").as_bytes(), Some(ORG))
             .unwrap();
+        // Row 4 belongs to Dave, whose contact data was erased (blind index cleared).
+        let subject = (row == "row-04").then_some(DAVE);
         source
-            .write(&c, &engine.to_stored(&v).unwrap(), None)
+            .write(&c, &engine.to_stored(&v).unwrap(), subject)
             .unwrap();
     }
+    assert_eq!(
+        source
+            .clear_blind_indexes_for_subject(Some(ORG), DAVE, None)
+            .unwrap(),
+        1
+    );
     // An altered value: another row's signature.
     let mut altered = source.read(&ctx("email", "row-03")).unwrap().unwrap();
     altered.signature = source
@@ -247,6 +257,15 @@ fn rotation_batches() {
         b"user1@example.com"
     );
     assert!(target.read(&ctx("email", "row-03")).unwrap().is_none());
+    // A cleared blind index stays cleared.
+    assert!(
+        target
+            .read(&ctx("email", "row-04"))
+            .unwrap()
+            .unwrap()
+            .blind_index
+            .is_none()
+    );
     // The recomputed blind index is found in the target.
     let q = engine
         .blind_index_query_values("customers", "email", "USER4@example.com", Some(ORG))
@@ -286,4 +305,84 @@ fn rotation_batches() {
         0,
         "the date of birth has no blind index"
     );
+
+    // ---------------------------------------------------------------- validation (step 4)
+    // CDC also carried the unreadable row to the target unchanged.
+    let unreadable = source.read(&ctx("email", "row-03")).unwrap().unwrap();
+    target
+        .write(&ctx("email", "row-03"), &unreadable, None)
+        .unwrap();
+    let validate = |limit: u32| {
+        let mut report = ValidationReport::default();
+        let mut after = None;
+        loop {
+            let r = engine
+                .validate_batch(
+                    source.clone(),
+                    target.clone(),
+                    &batch("email", 2, after, limit),
+                )
+                .unwrap();
+            let done = r.done;
+            after = r.next_after.clone();
+            report.merge(r);
+            if done {
+                return report;
+            }
+        }
+    };
+    let counts = || {
+        (
+            engine
+                .count_values(source.clone(), "customers", "email", Some(ORG))
+                .unwrap(),
+            engine
+                .count_values(target.clone(), "customers", "email", Some(ORG))
+                .unwrap(),
+        )
+    };
+    let report = validate(2);
+    assert_eq!(
+        (report.source_values, report.compared, report.verified),
+        (5, 4, 4)
+    );
+    assert_eq!(
+        report.unreadable_at_source,
+        vec![(vec!["row-03".to_owned()], Reason::MacInvalid)]
+    );
+    let (s, t) = counts();
+    let checks = report.checks(s, t);
+    assert_eq!(
+        checks
+            .iter()
+            .map(|c| (c.check_type, c.passed))
+            .collect::<Vec<_>>(),
+        [
+            ("row_count", true),
+            ("signature_verification", true),
+            ("plaintext_hash_comparison", true),
+            ("blind_index_result_set", true),
+        ]
+    );
+    assert_eq!(
+        (checks[0].expected.as_str(), checks[0].actual.as_str()),
+        ("5", "5")
+    );
+
+    // Failures are detected: a value moved to another record, a missing value, a restored index.
+    let r1 = target.read(&ctx("email", "row-01")).unwrap().unwrap();
+    target.write(&ctx("email", "row-05"), &r1, None).unwrap();
+    target.delete(&ctx("email", "row-02")).unwrap();
+    let mut restored = target.read(&ctx("email", "row-04")).unwrap().unwrap();
+    restored.blind_index = Some(r1.blind_index.clone().unwrap());
+    target
+        .write(&ctx("email", "row-04"), &restored, Some(DAVE))
+        .unwrap();
+    let report = validate(100);
+    let pk = |r: &str| vec![r.to_owned()];
+    assert_eq!(report.signature_failures, vec![pk("row-05")]);
+    assert_eq!(report.not_rotated, vec![pk("row-02")]);
+    assert_eq!(report.blind_index_mismatches, vec![pk("row-04")]);
+    let (s, t) = counts();
+    assert!(report.checks(s, t).iter().all(|c| !c.passed));
 }

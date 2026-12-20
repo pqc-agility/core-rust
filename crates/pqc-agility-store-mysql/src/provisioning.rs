@@ -21,7 +21,7 @@ use mysql::{Pool, Transaction, TxOpts};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
-use pqc_agility_core::engine::{SecretKeyWriter, StoreError};
+use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{Finding, FindingType, KeyVersionUse, Severity, minus_months};
@@ -1730,6 +1730,28 @@ impl MySqlProvisioning {
             )
             .map_err(dbe)?;
         t.tx.commit().map_err(dbe)
+    }
+
+    /// Records every check of a validation report (`ValidationReport::checks`) for one table.
+    pub fn record_checks(
+        &self,
+        job_id: &str,
+        table_name: &str,
+        checks: &[ValidationCheck],
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        for c in checks {
+            self.record_validation(
+                job_id,
+                c.check_type,
+                Some(table_name),
+                Some(&c.expected),
+                Some(&c.actual),
+                c.passed,
+                actor,
+            )?;
+        }
+        Ok(())
     }
 
     /// Concludes validation: `ready_for_cutover` if at least one check was recorded and all

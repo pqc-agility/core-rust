@@ -43,6 +43,7 @@ use crate::subject::{
     DataSubjectKeyRepository, ErasureOutcome, KekBinding, KeyWrapper, WrappedSubjectKey,
 };
 use crate::wire::{Channel, WireEnvelope, WireHeader};
+use sha2::{Digest, Sha256};
 
 mod files;
 pub use files::{
@@ -87,6 +88,113 @@ pub struct RotationProgress {
     pub next_after: Option<RecordPk>,
     /// The source returned fewer values than requested: this pass is complete.
     pub done: bool,
+}
+
+/// Validation of one field before cutover (Section 11 step 4), for one batch or merged across
+/// batches. Never contains plaintext: plaintexts are compared as SHA-256 digests in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidationReport {
+    /// Values read from the source.
+    pub source_values: u64,
+    /// Source values that could be opened and were compared.
+    pub compared: u64,
+    /// Target values that verify under the target version.
+    pub verified: u64,
+    /// Values missing from the target or not under the target version.
+    pub not_rotated: Vec<RecordPk>,
+    /// Target values that fail verification (or cannot be decoded).
+    pub signature_failures: Vec<RecordPk>,
+    /// Target plaintext differs from the source plaintext.
+    pub plaintext_mismatches: Vec<RecordPk>,
+    /// A blind-index lookup for the plaintext would not find the row on both sides, or a cleared
+    /// index was restored.
+    pub blind_index_mismatches: Vec<RecordPk>,
+    /// Source values that cannot be opened (e.g., an erased data subject, an altered value);
+    /// reported, not compared.
+    pub unreadable_at_source: Vec<(RecordPk, Reason)>,
+    /// Whether the field has a standalone blind index (checked); compound indexes are not.
+    pub blind_index_checked: bool,
+    /// Continue after this record key.
+    pub next_after: Option<RecordPk>,
+    /// The source returned fewer values than requested.
+    pub done: bool,
+}
+
+/// One row for `rotation_validation_results`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationCheck {
+    /// `check_type`.
+    pub check_type: &'static str,
+    /// `expected_value`.
+    pub expected: String,
+    /// `actual_value`.
+    pub actual: String,
+    /// `passed`.
+    pub passed: bool,
+}
+
+impl ValidationReport {
+    /// Adds a later batch's results.
+    pub fn merge(&mut self, other: Self) {
+        self.source_values = self.source_values.saturating_add(other.source_values);
+        self.compared = self.compared.saturating_add(other.compared);
+        self.verified = self.verified.saturating_add(other.verified);
+        self.not_rotated.extend(other.not_rotated);
+        self.signature_failures.extend(other.signature_failures);
+        self.plaintext_mismatches.extend(other.plaintext_mismatches);
+        self.blind_index_mismatches
+            .extend(other.blind_index_mismatches);
+        self.unreadable_at_source.extend(other.unreadable_at_source);
+        self.blind_index_checked = other.blind_index_checked;
+        self.next_after = other.next_after.or(self.next_after.take());
+        self.done = other.done;
+    }
+
+    /// The checks to record, with the row counts of both sides ([`AsyncEngine::count_values`]).
+    pub fn checks(&self, source_count: u64, target_count: u64) -> Vec<ValidationCheck> {
+        let n = |v: &[RecordPk]| u64::try_from(v.len()).unwrap_or(u64::MAX);
+        let mut out = vec![
+            ValidationCheck {
+                check_type: "row_count",
+                expected: source_count.to_string(),
+                actual: target_count.to_string(),
+                passed: source_count == target_count,
+            },
+            ValidationCheck {
+                check_type: "signature_verification",
+                expected: self.compared.to_string(),
+                actual: self.verified.to_string(),
+                passed: self.not_rotated.is_empty()
+                    && self.signature_failures.is_empty()
+                    && self.verified == self.compared,
+            },
+            ValidationCheck {
+                check_type: "plaintext_hash_comparison",
+                expected: self.compared.to_string(),
+                actual: self
+                    .compared
+                    .saturating_sub(n(&self.plaintext_mismatches))
+                    .saturating_sub(n(&self.not_rotated))
+                    .saturating_sub(n(&self.signature_failures))
+                    .to_string(),
+                passed: self.plaintext_mismatches.is_empty()
+                    && self.not_rotated.is_empty()
+                    && self.signature_failures.is_empty(),
+            },
+        ];
+        if self.blind_index_checked {
+            out.push(ValidationCheck {
+                check_type: "blind_index_result_set",
+                expected: self.compared.to_string(),
+                actual: self
+                    .compared
+                    .saturating_sub(n(&self.blind_index_mismatches))
+                    .to_string(),
+                passed: self.blind_index_mismatches.is_empty(),
+            });
+        }
+        out
+    }
 }
 
 // ----------------------------------------------------------------------------- ports
@@ -1519,7 +1627,7 @@ impl AsyncEngine {
         org_id: Option<&str>,
     ) -> CoreResult<StoredValue> {
         let old = self.from_stored(&row.value).await?;
-        let new = if policy.data_subject_scope {
+        let mut new = if policy.data_subject_scope {
             let subject = row
                 .data_subject_id
                 .as_deref()
@@ -1540,7 +1648,164 @@ impl AsyncEngine {
             }
             new
         };
+        // A blind index cleared on erasure (Section 9.8) stays cleared.
+        if old.blind_index.is_none() {
+            new.blind_index = None;
+        }
         self.to_stored(&new).await
+    }
+
+    /// Validates one batch of a rotated field before cutover (Section 11 step 4). For each source
+    /// value, the target's value must be under the target version, verify, open to the same
+    /// plaintext (SHA-256 digests compared in memory), and, for standalone blind indexes, both
+    /// sides' stored indexes must be among the indexes a lookup for that plaintext uses (a cleared
+    /// index must stay cleared). Source values that cannot be opened are reported separately.
+    pub async fn validate_batch(
+        &self,
+        source: &dyn AsyncRotationSource,
+        target: &dyn AsyncStorageBinding,
+        batch: &RotationBatch,
+    ) -> CoreResult<ValidationReport> {
+        if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
+            return fail(Reason::InvalidInput);
+        }
+        let policy = self.policy(&batch.table, &batch.column).await?;
+        let org_id = batch.org_id.as_deref();
+        let rows = source
+            .scan_for_rotation(
+                &batch.table,
+                &batch.column,
+                org_id,
+                &policy.key_label,
+                u32::MAX,
+                batch.after.as_deref(),
+                batch.limit,
+            )
+            .await
+            .map_err(store)?;
+        let mut report = ValidationReport {
+            blind_index_checked: policy.blind_index == BlindIndexMode::Standalone,
+            next_after: rows.last().map(|r| r.record_pk.clone()),
+            done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
+            ..ValidationReport::default()
+        };
+        for row in rows {
+            report.source_values = report.source_values.saturating_add(1);
+            let pk = row.record_pk.clone();
+            let source_ctx = FieldContext {
+                table: batch.table.clone(),
+                column: batch.column.clone(),
+                record_pk: row.record_pk.clone(),
+                row_version: row.value.row_version,
+            };
+            let source_plain = match self
+                .open_any(
+                    &source_ctx,
+                    &policy,
+                    &row.value,
+                    row.data_subject_id.as_deref(),
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    report.unreadable_at_source.push((pk, e.reason()));
+                    continue;
+                }
+            };
+            report.compared = report.compared.saturating_add(1);
+            let found = target.read(&source_ctx).await.map_err(store)?;
+            let Some(value) = found.filter(|v| v.binding.key_version == batch.target_version)
+            else {
+                report.not_rotated.push(pk);
+                continue;
+            };
+            let target_ctx = FieldContext {
+                row_version: value.row_version,
+                ..source_ctx
+            };
+            let Ok(target_plain) = self
+                .open_any(&target_ctx, &policy, &value, row.data_subject_id.as_deref())
+                .await
+            else {
+                report.signature_failures.push(pk);
+                continue;
+            };
+            report.verified = report.verified.saturating_add(1);
+            if Sha256::digest(&*source_plain) != Sha256::digest(&*target_plain) {
+                report.plaintext_mismatches.push(pk);
+                continue;
+            }
+            if report.blind_index_checked {
+                let normalized = Self::normalized(&policy, &source_plain)?
+                    .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
+                let core = &self.core;
+                let (table, column) = (&batch.table, &batch.column);
+                let lookup = encoded(
+                    self.per_version(org_id, &policy.key_label, |keys| {
+                        core.blind_indexes(&keys.blind_index, table, column, &normalized)
+                    })
+                    .await?,
+                );
+                let consistent = match (&row.value.blind_index, &value.blind_index) {
+                    (None, None) => true,
+                    (Some(s), Some(t)) => lookup.contains(s) && lookup.contains(t),
+                    _ => false,
+                };
+                if !consistent {
+                    report.blind_index_mismatches.push(pk);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Counts the values of a field on one side (all key versions), for the row-count check.
+    pub async fn count_values(
+        &self,
+        side: &dyn AsyncRotationSource,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<u64> {
+        let policy = self.policy(table, column).await?;
+        let mut after: Option<RecordPk> = None;
+        let mut count: u64 = 0;
+        loop {
+            let rows = side
+                .scan_for_rotation(
+                    table,
+                    column,
+                    org_id,
+                    &policy.key_label,
+                    u32::MAX,
+                    after.as_deref(),
+                    MAX_ROTATION_BATCH,
+                )
+                .await
+                .map_err(store)?;
+            count = count.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+            if rows.len() < usize::try_from(MAX_ROTATION_BATCH).unwrap_or(usize::MAX) {
+                return Ok(count);
+            }
+            after = rows.last().map(|r| r.record_pk.clone());
+        }
+    }
+
+    async fn open_any(
+        &self,
+        ctx: &FieldContext,
+        policy: &FieldPolicy,
+        stored: &StoredValue,
+        data_subject_id: Option<&str>,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let value = self.from_stored(stored).await?;
+        if policy.data_subject_scope {
+            let subject = data_subject_id.ok_or(CryptoError::new(Reason::InvalidInput))?;
+            self.open_subject_field(ctx, &value, subject).await
+        } else {
+            self.open_field(ctx, &value).await
+        }
     }
 
     /// The stored text form of a protected value, in its key version's encodings (Section 10).
@@ -2302,6 +2567,31 @@ impl Engine {
     ) -> CoreResult<RotationProgress> {
         let (source, target) = (Inline(source), Inline(target));
         block_on(self.inner.rotate_batch(&source, &target, batch))
+    }
+
+    /// See [`AsyncEngine::validate_batch`]; blocking ports.
+    pub fn validate_batch(
+        &self,
+        source: Arc<dyn RotationSource>,
+        target: Arc<dyn StorageBinding>,
+        batch: &RotationBatch,
+    ) -> CoreResult<ValidationReport> {
+        let (source, target) = (Inline(source), Inline(target));
+        block_on(self.inner.validate_batch(&source, &target, batch))
+    }
+
+    /// See [`AsyncEngine::count_values`]; blocking port.
+    pub fn count_values(
+        &self,
+        side: Arc<dyn RotationSource>,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<u64> {
+        block_on(
+            self.inner
+                .count_values(&Inline(side), table, column, org_id),
+        )
     }
 
     /// See [`AsyncEngine::to_stored`].
