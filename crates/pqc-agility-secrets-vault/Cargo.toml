@@ -1,0 +1,23 @@
+[package]
+name = "pqc-agility-secrets-vault"
+description = "HashiCorp Vault / OpenBao KV version 2 adapter for the PQC Agility secrets-store ports (blocking I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+pqc-agility-core = { path = "../pqc-agility-core" }
+pqc-agility-vault-client = { path = "../pqc-agility-vault-client" }
+base64 = "0.22"
+serde_json = "1"
+zeroize = "1"
+
+[dev-dependencies]
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+
+[lints]
+workspace = true

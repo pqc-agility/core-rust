@@ -92,7 +92,7 @@ jobs:
         run: VALGRIND=1 bash ci/test-openssl.sh
 
   transit:
-    name: Transit key-wrapping adapter (OpenBao, HashiCorp Vault)
+    name: Vault / OpenBao adapters (Transit key wrapping, KV secrets store)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -109,7 +109,7 @@ jobs:
             for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$p/v1/sys/health" >/dev/null && break; sleep 2; done
           done
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p pqc-agility-keywrap-transit -- --nocapture
+      - run: cargo test --locked -p pqc-agility-keywrap-transit -p pqc-agility-vault-client -p pqc-agility-secrets-vault -- --nocapture
         env:
           PQCA_TEST_TRANSIT_ADDRS: http://127.0.0.1:18200,http://127.0.0.1:18201
 
@@ -191,6 +191,18 @@ jobs:
         env:
           PQCA_TEST_PG_HOST: 127.0.0.1
           PQCA_TEST_PG_PORT: "15432"
+      - name: Start OpenBao with TLS (production-profile tests keep key material in KV)
+        run: |
+          TOKEN=$(openssl rand -hex 16)
+          echo "::add-mask::$TOKEN"
+          echo "PQCA_TEST_VAULT_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          docker run -d --name openbao-tls -p 18210:8200 openbao/openbao:2.7.3 server -dev -dev-tls             -dev-tls-cert-dir=/tmp/certs -dev-root-token-id="$TOKEN" -dev-listen-address=0.0.0.0:8200
+          for i in $(seq 1 30); do curl -skf https://127.0.0.1:18210/v1/sys/health >/dev/null && break; sleep 2; done
+          docker exec openbao-tls sh -c 'ls /tmp/certs'
+          ca=$(docker exec openbao-tls sh -c 'ls /tmp/certs/*ca*.pem' | head -1)
+          docker cp "openbao-tls:$ca" /tmp/openbao-ca.pem
+          echo "PQCA_TEST_VAULT_CA_FILE=/tmp/openbao-ca.pem" >> "$GITHUB_ENV"
+          echo "PQCA_TEST_VAULT_TLS_ADDR=https://127.0.0.1:18210" >> "$GITHUB_ENV"
       - name: Python binding over the C ABI (cffi), against the same database
         run: |
           cargo build --locked -p pqc-agility-ffi

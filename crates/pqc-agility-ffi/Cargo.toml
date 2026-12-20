@@ -18,6 +18,7 @@ crate-type = ["cdylib", "rlib"]
 pqc-agility-core = { path = "../pqc-agility-core" }
 pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
 pqc-agility-provider-rustcrypto = { path = "../pqc-agility-provider-rustcrypto" }
+pqc-agility-secrets-vault = { path = "../pqc-agility-secrets-vault" }
 pqc-agility-store-mysql = { path = "../pqc-agility-store-mysql" }
 pqc-agility-store-postgres = { path = "../pqc-agility-store-postgres" }
 base64 = "0.22"

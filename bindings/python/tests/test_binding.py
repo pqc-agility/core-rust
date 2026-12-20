@@ -190,5 +190,62 @@ class WithPostgreSQL(unittest.TestCase):
         self.assertEqual(e.exception.reason, "closed")
 
 
+
+VAULT_ADDR = os.environ.get("PQCA_TEST_VAULT_TLS_ADDR")
+VAULT_TOKEN = os.environ.get("PQCA_TEST_VAULT_TOKEN")
+VAULT_CA = os.environ.get("PQCA_TEST_VAULT_CA_FILE")
+
+
+@unittest.skipUnless(
+    HOST and PORT and VAULT_ADDR and VAULT_TOKEN and VAULT_CA,
+    "PostgreSQL and a TLS-enabled OpenBao or Vault (PQCA_TEST_VAULT_TLS_ADDR, _TOKEN, _CA_FILE) not set",
+)
+class ProductionProfileWithVaultKv(unittest.TestCase):
+    """The production profile end to end: key material in OpenBao KV over TLS, never in the
+    database; the development store is refused."""
+
+    def test_production_keys_in_vault_kv(self):
+        role_env("PQCA_PY_POL", "pqca_pol", "pol-test-only")
+        role_env("PQCA_PY_PROV", "pqca_prov", "prov-test-only")
+        role_env("PQCA_PY_RT", "pqca_rt", "rt-test-only")
+        os.environ.update({"PQCA_PY_KV_ADDR": VAULT_ADDR, "PQCA_PY_KV_TOKEN": VAULT_TOKEN, "PQCA_PY_KV_CA_FILE": VAULT_CA})
+        org, service = uuid7(), f"py-prod-{uuid7()[24:]}"
+
+        def production(prefix: str, **extra) -> dict:
+            c = config(prefix, **extra)
+            c["profile"] = "production"
+            c["secrets"] = {"kind": "vault_kv", "env_prefix": "PQCA_PY_KV", "path_prefix": "pqc-agility-ci"}
+            return c
+
+        # The development store is refused in production.
+        with self.assertRaises(PqcaError) as e:
+            Engine(dict(config("PQCA_PY_RT", service_name=service), profile="production"))
+        self.assertIn("development", e.exception.message)
+
+        with Provisioning(production("PQCA_PY_POL")) as admin:
+            admin.assign_profile("NIST_FIPS", "2026-01-01", actor(), org_id=org)
+        with Provisioning(production("PQCA_PY_PROV")) as prov:
+            b = prov.add_key_version("py-prod", actor(), org_id=org, ds_algorithm="ML-DSA-65",
+                                     blind_index_algorithm="HMAC-SHA512")
+            self.assertEqual(b["key_version"], 1)
+            prov.upsert_field_policy(
+                actor(), service_name=service, table_name="accounts", column_name="iban",
+                classification="sensitive_searchable", key_label="py-prod",
+                blind_index_mode="standalone", normalization_rule="nfc_trim_lower",
+            )
+        with Engine(production("PQCA_PY_RT", service_name=service)) as engine:
+            row = uuid7()
+            stored = engine.protect_field("accounts", "iban", [row], b"DE89370400440532013000", org_id=org)
+            self.assertEqual(engine.open_field("accounts", "iban", [row], stored), b"DE89370400440532013000")
+            q = engine.blind_index_query("accounts", "iban", "de89370400440532013000", org_id=org)
+            self.assertIn(stored["blind_index"], q)
+
+        # A wrong token cannot read the key material: opening fails closed.
+        os.environ["PQCA_PY_KV_TOKEN"] = "not-the-token"
+        with Engine(production("PQCA_PY_RT", service_name=service)) as engine:
+            with self.assertRaises(PqcaError):
+                engine.open_field("accounts", "iban", [row], stored)
+
+
 if __name__ == "__main__":
     unittest.main()

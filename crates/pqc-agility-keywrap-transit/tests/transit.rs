@@ -344,7 +344,7 @@ fn unreachable_server_fails_closed_and_fast() {
     assert_eq!(err.reason(), Reason::StoreUnavailable);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(
-        TransitConfig::from_env("PQCA_UNSET_PREFIX").unwrap_err(),
+        TransitError::from(TransitConfig::from_env("PQCA_UNSET_PREFIX").unwrap_err()),
         TransitError::Config("ADDR is required")
     );
 }

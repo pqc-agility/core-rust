@@ -1520,6 +1520,7 @@ dependencies = [
  "pqc-agility-core",
  "pqc-agility-provider-aws-lc",
  "pqc-agility-provider-rustcrypto",
+ "pqc-agility-secrets-vault",
  "pqc-agility-store-mysql",
  "pqc-agility-store-postgres",
  "serde_json",
@@ -1547,7 +1548,7 @@ dependencies = [
  "base64 0.22.1",
  "pqc-agility-core",
  "pqc-agility-provider-aws-lc",
- "rustls",
+ "pqc-agility-vault-client",
  "serde_json",
  "ureq",
  "zeroize",
@@ -1626,6 +1627,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqc-agility-secrets-vault"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "pqc-agility-core",
+ "pqc-agility-provider-aws-lc",
+ "pqc-agility-vault-client",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "pqc-agility-store-mysql"
 version = "0.1.0"
 dependencies = [
@@ -1655,6 +1668,16 @@ dependencies = [
  "tokio-postgres-rustls",
  "uuid",
  "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "pqc-agility-vault-client"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde_json",
+ "ureq",
  "zeroize",
 ]
 

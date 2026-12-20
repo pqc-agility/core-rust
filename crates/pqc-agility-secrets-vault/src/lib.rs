@@ -1,0 +1,269 @@
+//! HashiCorp Vault / OpenBao **KV version 2** adapter for the secrets-store ports
+//! (`ISecretKeyStore` to read key material, `ISecretKeyWriter` for the provisioning service).
+//!
+//! * **Layout:** each secret is one KV entry `{mount}/data/{path_prefix}/{uuid}` holding
+//!   `material_b64`, `kind` (`symmetric_key`, `private_key`, `public_key`), and `algorithm`. The
+//!   reference recorded in the key metadata (`secret_key_ref` and similar) is the path below the
+//!   mount, `{path_prefix}/{uuid}`, so moving the mount does not rewrite the metadata.
+//! * **Writes never overwrite:** entries are created with check-and-set version 0, so a reference
+//!   always names the material it was created with.
+//! * **Confinement:** only references under the configured `path_prefix` are read or destroyed,
+//!   so a modified metadata row cannot make the library read other secrets.
+//! * **Destruction** removes every version and the metadata of the entry (`DELETE
+//!   {mount}/metadata/{path}`); an entry that is already gone counts as destroyed.
+//! * **Least privilege:** the runtime token needs `read` on `{mount}/data/{path_prefix}/*`; the
+//!   provisioning token needs `create` there and `delete` on `{mount}/metadata/{path_prefix}/*`.
+//! * **Transport and tokens:** see [`pqc_agility_vault_client`] (HTTPS with hybrid post-quantum
+//!   TLS, no redirects, bounded retries, token files for Vault Agent / OpenBao Agent sinks).
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
+use pqc_agility_vault_client::{Method, Response, VaultClient, env, valid_path, valid_segment};
+pub use pqc_agility_vault_client::{
+    StaticToken, TokenFile, TokenSource, VaultConfig, VaultError, token_from_env,
+};
+use zeroize::Zeroizing;
+
+/// `secret_store_provider` recorded for material stored by this adapter.
+pub const PROVIDER_ID: &str = "vault_kv";
+
+/// Largest secret accepted (well above any key in the registry).
+const MAX_MATERIAL: usize = 64 * 1024;
+
+/// KV settings. [`VaultKvConfig::from_env`] reads them from the environment.
+#[derive(Debug, Clone)]
+pub struct VaultKvConfig {
+    /// Server settings.
+    pub server: VaultConfig,
+    /// KV version 2 mount (default `secret`).
+    pub mount: String,
+    /// Path below the mount for this library's entries (default `pqc-agility`).
+    pub path_prefix: String,
+}
+
+impl VaultKvConfig {
+    /// Server settings with the default mount and prefix.
+    pub fn new(server: VaultConfig) -> Self {
+        Self {
+            server,
+            mount: "secret".into(),
+            path_prefix: "pqc-agility".into(),
+        }
+    }
+
+    /// Reads the server settings ([`VaultConfig::from_env`]) and `{prefix}_KV_MOUNT`,
+    /// `{prefix}_KV_PATH_PREFIX`.
+    pub fn from_env(prefix: &str) -> Result<Self, VaultError> {
+        let mut c = Self::new(VaultConfig::from_env(prefix)?);
+        if let Some(m) = env(prefix, "KV_MOUNT") {
+            c.mount = m;
+        }
+        if let Some(p) = env(prefix, "KV_PATH_PREFIX") {
+            c.path_prefix = p;
+        }
+        Ok(c)
+    }
+}
+
+/// The KV store (both ports).
+pub struct VaultKvStore {
+    client: VaultClient,
+    mount: String,
+    prefix: String,
+    chain: Arc<ProviderChain>,
+}
+
+impl std::fmt::Debug for VaultKvStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultKvStore")
+            .field("mount", &self.mount)
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+fn store_err(e: &VaultError) -> StoreError {
+    StoreError(format!("secrets store: {e}"))
+}
+
+impl VaultKvStore {
+    /// Creates the store. `chain` generates the identifiers of new entries (UUIDv7).
+    pub fn new(
+        config: &VaultKvConfig,
+        token: Arc<dyn TokenSource>,
+        chain: Arc<ProviderChain>,
+    ) -> Result<Self, VaultError> {
+        if !valid_path(&config.mount) || !valid_path(&config.path_prefix) {
+            return Err(VaultError::Config(
+                "mount or path prefix has invalid characters",
+            ));
+        }
+        Ok(Self {
+            client: VaultClient::new(&config.server, token, "pqc-agility-secrets-vault")?,
+            mount: config.mount.clone(),
+            prefix: config.path_prefix.clone(),
+            chain,
+        })
+    }
+
+    /// The reference must be `{path_prefix}/{segment}`.
+    fn checked<'a>(&self, reference: &'a str) -> StoreResult<&'a str> {
+        let rest = reference
+            .strip_prefix(self.prefix.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .ok_or(StoreError(
+                "secret reference outside the configured prefix".into(),
+            ))?;
+        if !valid_segment(rest) {
+            return Err(StoreError("invalid secret reference".into()));
+        }
+        Ok(reference)
+    }
+}
+
+impl SecretKeyStore for VaultKvStore {
+    fn load(&self, reference: &str) -> StoreResult<Zeroizing<Vec<u8>>> {
+        let r = self.checked(reference)?;
+        let path = format!("{}/data/{r}", self.mount);
+        match self
+            .client
+            .request(Method::Get, &path, None)
+            .map_err(|e| store_err(&e))?
+        {
+            Response::Ok(json) => {
+                let encoded = json
+                    .get("data")
+                    .and_then(|d| d.get("data"))
+                    .and_then(|d| d.get("material_b64"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(StoreError("secret entry without material".into()))?;
+                let material = Zeroizing::new(
+                    B64.decode(encoded)
+                        .map_err(|_| StoreError("secret material is not Base64".into()))?,
+                );
+                if material.is_empty() || material.len() > MAX_MATERIAL {
+                    return Err(StoreError("secret material has an invalid size".into()));
+                }
+                Ok(material)
+            }
+            Response::NotFound => Err(StoreError("secret not found".into())),
+            Response::Rejected(s) => Err(StoreError(format!(
+                "secrets store refused the request (HTTP {s})"
+            ))),
+        }
+    }
+}
+
+impl SecretKeyWriter for VaultKvStore {
+    fn provider_id(&self) -> &str {
+        PROVIDER_ID
+    }
+
+    fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
+        if !matches!(kind, "symmetric_key" | "private_key" | "public_key") {
+            return Err(StoreError("unknown secret kind".into()));
+        }
+        if material.is_empty() || material.len() > MAX_MATERIAL || algorithm.len() > 64 {
+            return Err(StoreError("secret material has an invalid size".into()));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let id = self
+            .chain
+            .new_uuid_v7(now)
+            .ok_or(StoreError("random".into()))?;
+        let reference = format!("{}/{id}", self.prefix);
+        let encoded = Zeroizing::new(B64.encode(material));
+        let body = serde_json::json!({
+            "options": { "cas": 0 },
+            "data": { "material_b64": encoded.as_str(), "kind": kind, "algorithm": algorithm },
+        });
+        let path = format!("{}/data/{reference}", self.mount);
+        match self
+            .client
+            .request(Method::Post, &path, Some(&body))
+            .map_err(|e| store_err(&e))?
+        {
+            Response::Ok(_) => Ok(reference),
+            Response::NotFound => Err(StoreError("KV mount not found".into())),
+            Response::Rejected(s) => Err(StoreError(format!(
+                "secrets store refused the request (HTTP {s})"
+            ))),
+        }
+    }
+
+    fn destroy(&self, reference: &str) -> StoreResult<()> {
+        let r = self.checked(reference)?;
+        let path = format!("{}/metadata/{r}", self.mount);
+        match self
+            .client
+            .request(Method::Delete, &path, None)
+            .map_err(|e| store_err(&e))?
+        {
+            Response::Ok(_) | Response::NotFound => Ok(()),
+            Response::Rejected(s) => Err(StoreError(format!(
+                "secrets store refused the request (HTTP {s})"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn store() -> VaultKvStore {
+        let mut server = VaultConfig::new("https://vault.internal:8200");
+        server.retries = 0;
+        let mut c = VaultKvConfig::new(server);
+        c.path_prefix = "team-a/pqc".into();
+        VaultKvStore::new(
+            &c,
+            Arc::new(StaticToken::new("t")),
+            Arc::new(ProviderChain::new(Vec::new(), false)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn references_are_confined_to_the_prefix() {
+        let s = store();
+        assert!(
+            s.checked("team-a/pqc/0190f1a2-0000-7000-8000-000000000001")
+                .is_ok()
+        );
+        for bad in [
+            "team-a/other/x",
+            "team-a/pqc",
+            "team-a/pqc/",
+            "team-a/pqc/../x",
+            "team-a/pqc/a/b",
+            "team-a/pqcx/y",
+            "/team-a/pqc/x",
+        ] {
+            assert!(s.checked(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn configuration_is_validated() {
+        let mut c = VaultKvConfig::new(VaultConfig::new("https://v:8200"));
+        c.mount = "../sys".into();
+        assert!(
+            VaultKvStore::new(
+                &c,
+                Arc::new(StaticToken::new("t")),
+                Arc::new(ProviderChain::new(Vec::new(), false))
+            )
+            .is_err()
+        );
+        assert!(store().store("password", "AES-256-CTR", &[1]).is_err());
+    }
+}
