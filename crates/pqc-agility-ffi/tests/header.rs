@@ -34,7 +34,10 @@ fn header_matches_exports() {
         ("PQCA_ERROR", 1),
         ("PQCA_INVALID_ARGUMENT", 2),
     ] {
-        assert!(header.contains(&format!("#define {name} {value}")), "{name}");
+        assert!(
+            header.contains(&format!("#define {name} {value}")),
+            "{name}"
+        );
         assert!(
             abi.contains(&format!("pub const {name}: c_int = {value};")),
             "{name}"

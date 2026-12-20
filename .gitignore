@@ -1,3 +1,6 @@
 /target
 # CycloneDX SBOMs are build outputs (CI artifacts, release assets).
 *.cdx.json
+__pycache__/
+*.pyc
+*.egg-info/
