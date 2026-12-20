@@ -20,55 +20,21 @@ use std::sync::Arc;
 use mysql::prelude::Queryable;
 use mysql::{Pool, Transaction, TxOpts};
 use pqc_agility_core::chain::ProviderChain;
-use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
+use pqc_agility_core::erasure::{
+    check_optional_label, check_ref, check_subject, deferral_outcome, retention_rule_columns,
+};
 use pqc_agility_core::retention::{
     LabelDecision, RetentionConstraint, RetentionRule, decide, is_date,
 };
 
 use crate::provisioning::{ActorContext, ProvisioningError, ProvisioningResult};
+
+// The result types are shared with the other store adapters.
 use crate::{ident, time};
+pub use pqc_agility_core::erasure::{Deferral, ErasedLabel, ErasureDecision};
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
     ProvisioningError::Store(crate::db(e).0)
-}
-
-/// Why a label is still kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Deferral {
-    /// Key label.
-    pub key_label: String,
-    /// Last retained day; `None` while a trigger or a legal hold is outstanding.
-    pub until: Option<String>,
-    /// Basis references of the constraints still in force.
-    pub bases: Vec<String>,
-    /// A legal hold applies.
-    pub legal_hold: bool,
-}
-
-/// A label erased by the scheduled job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ErasedLabel {
-    /// The request.
-    pub request_id: String,
-    /// Organization.
-    pub org_id: Option<String>,
-    /// Data subject.
-    pub data_subject_id: String,
-    /// Key label.
-    pub key_label: String,
-}
-
-/// Outcome of a request (or of processing it again).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ErasureDecision {
-    /// The request.
-    pub request_id: String,
-    /// Labels erased by this call.
-    pub erased: Vec<String>,
-    /// Labels still kept.
-    pub deferred: Vec<Deferral>,
-    /// Every label in scope has been erased.
-    pub completed: bool,
 }
 
 /// The erasure service.
@@ -94,25 +60,10 @@ type ConstraintRow = (
     Option<String>,
 );
 
-fn check_subject(org_id: Option<&str>, data_subject_id: &str) -> ProvisioningResult<()> {
-    if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {
-        return Err(ProvisioningError::Invalid("org_id or data_subject_id"));
-    }
-    Ok(())
-}
-
 fn check_actor(actor: &ActorContext) -> ProvisioningResult<()> {
-    if !is_canonical_uuid(&actor.actor_id) || !is_canonical_uuid(&actor.correlation_id) {
-        return Err(ProvisioningError::Invalid("actor_id or correlation_id"));
-    }
-    Ok(())
-}
-
-fn check_ref(r: &str, field: &'static str) -> ProvisioningResult<()> {
-    if r.trim().is_empty() || r.chars().count() > 200 {
-        return Err(ProvisioningError::Invalid(field));
-    }
-    Ok(())
+    actor
+        .check()
+        .map_err(|_| ProvisioningError::Invalid("actor_id or correlation_id"))
 }
 
 impl MySqlErasureService {
@@ -192,22 +143,8 @@ impl MySqlErasureService {
         check_actor(actor)?;
         check_subject(org_id, data_subject_id)?;
         check_ref(basis_ref, "basis_ref")?;
-        if let Some(l) = key_label {
-            validate_key_label(l).map_err(|_| ProvisioningError::Invalid("key_label"))?;
-        }
-        let (until, trigger, days): (Option<&str>, Option<&str>, Option<u32>) = match rule {
-            RetentionRule::Until(d) if is_date(d) => (Some(d.as_str()), None, None),
-            RetentionRule::AfterTrigger { trigger, days }
-                if !trigger.is_empty()
-                    && trigger.starts_with(|c: char| c.is_ascii_lowercase())
-                    && trigger
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
-            {
-                (None, Some(trigger.as_str()), Some(*days))
-            }
-            _ => return Err(ProvisioningError::Invalid("retention rule")),
-        };
+        check_optional_label(key_label)?;
+        let (until, trigger, days) = retention_rule_columns(rule)?;
         let k = &self.k;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
@@ -634,11 +571,7 @@ impl MySqlErasureService {
                         .map_err(dbe)?;
                     }
                     if initial {
-                        let outcome = if legal_hold {
-                            "deferred_legal_hold"
-                        } else {
-                            "deferred_retention"
-                        };
+                        let outcome = deferral_outcome(legal_hold);
                         self.event(
                             tx,
                             org_id,

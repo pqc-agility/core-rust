@@ -36,6 +36,7 @@ pub mod composite;
 pub mod crypto_core;
 pub mod encoding;
 pub mod engine;
+pub mod erasure;
 pub mod error;
 pub mod file_format;
 pub mod files;

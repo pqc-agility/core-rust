@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 pub mod binding;
 pub mod dev;
+pub mod erasure;
 pub mod policy;
 mod pool;
 pub mod provisioning;
