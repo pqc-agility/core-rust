@@ -19,6 +19,7 @@ mysql = { version = "28.0.4", default-features = false, features = ["minimal-rus
 
 [dev-dependencies]
 pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+pqc-agility-adapter-conformance = { path = "../pqc-agility-adapter-conformance" }
 
 [lints]
 workspace = true

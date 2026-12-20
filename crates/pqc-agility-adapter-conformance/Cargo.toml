@@ -1,0 +1,19 @@
+[package]
+name = "pqc-agility-adapter-conformance"
+description = "Language-neutral adapter conformance scenarios (spec conformance/adapters) run against any implementation of the storage ports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pqc-agility-core = { path = "../pqc-agility-core" }
+
+[dev-dependencies]
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+serde_json = "1"
+
+[lints]
+workspace = true

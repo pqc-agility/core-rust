@@ -1266,6 +1266,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqc-agility-adapter-conformance"
+version = "0.1.0"
+dependencies = [
+ "pqc-agility-core",
+ "pqc-agility-provider-aws-lc",
+ "serde_json",
+]
+
+[[package]]
 name = "pqc-agility-aws-sigv4"
 version = "0.1.0"
 dependencies = [
@@ -1390,6 +1399,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "mysql",
+ "pqc-agility-adapter-conformance",
  "pqc-agility-core",
  "pqc-agility-provider-aws-lc",
  "serde_json",
