@@ -58,11 +58,12 @@ impl TextEncoding {
             Self::Base64 => STANDARD.decode(text).ok(),
             Self::Hex => {
                 let bytes = text.as_bytes();
-                let pairs = bytes.chunks_exact(2);
-                if !pairs.remainder().is_empty() || !bytes.iter().all(u8::is_ascii_hexdigit) {
+                let (pairs, rest) = bytes.as_chunks::<2>();
+                if !rest.is_empty() || !bytes.iter().all(u8::is_ascii_hexdigit) {
                     return None;
                 }
                 pairs
+                    .iter()
                     .map(|p| {
                         std::str::from_utf8(p)
                             .ok()
