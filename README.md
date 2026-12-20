@@ -89,6 +89,8 @@ Updating the pinned specification is an explicit, reviewed change: `git submodul
 
 [`.github/workflows/supply-chain.yml`](.github/workflows/supply-chain.yml) runs on every change and weekly: `cargo deny` (RustSec advisories, licenses, registries and git sources, duplicate versions; exceptions documented in [`deny.toml`](deny.toml)), `cargo audit --deny warnings` ([`.cargo/audit.toml`](.cargo/audit.toml)), and a CycloneDX 1.6 SBOM per crate, published as a build artifact.
 
+[`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml) fuzzes every parser and decoder that handles untrusted bytes with `cargo fuzz` (libFuzzer, AddressSanitizer): wire envelopes, `FILE:v1` objects in both verification modes, database, log, and Mode C fields from arbitrary stored bytes and text, text decoders (encodings, record keys, inventory JSON, UUIDs, key labels, normalization), policy packs, and key import into each provider. Each target runs 60 seconds on every change and 10 minutes weekly; targets are in [`fuzz/`](fuzz).
+
 ## Security
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
