@@ -62,7 +62,7 @@ pub fn normalize_uuid(input: &str) -> Result<String, Error> {
     }
 }
 
-/// Validates a `key_label` against `^[a-z0-9][a-z0-9._:-]*$`.
+/// Validates a `key_label` against `^[a-z0-9][a-z0-9._:-]*$`, at most 200 bytes.
 pub fn validate_key_label(label: &str) -> Result<(), Error> {
     let mut chars = label.bytes();
     let first_ok = chars
@@ -71,10 +71,10 @@ pub fn validate_key_label(label: &str) -> Result<(), Error> {
     let rest_ok = chars.all(|c| {
         c.is_ascii_digit() || c.is_ascii_lowercase() || matches!(c, b'.' | b'_' | b':' | b'-')
     });
-    if first_ok && rest_ok {
+    if first_ok && rest_ok && label.len() <= crate::limits::MAX_KEY_LABEL {
         Ok(())
     } else {
-        Err(Error::InvalidKeyLabel(label.to_owned()))
+        Err(Error::InvalidKeyLabel(label.chars().take(64).collect()))
     }
 }
 

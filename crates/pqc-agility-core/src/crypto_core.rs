@@ -463,6 +463,7 @@ impl CryptoCore {
         normalized_for_index: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
         self.check_write(keys)?;
+        crate::limits::check_plaintext(plaintext)?;
         let parts = self.encrypt(&keys.encryption, plaintext)?;
         self.seal_field(keys, ctx, parts, normalized_for_index, None)
     }
@@ -479,6 +480,7 @@ impl CryptoCore {
         normalized_for_index: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
         self.check_write(keys)?;
+        crate::limits::check_plaintext(plaintext)?;
         if !matches!(keys.encryption.mode, EncryptionMode::Symmetric(_)) {
             return fail(Reason::PolicyNotSupported);
         }
@@ -523,6 +525,7 @@ impl CryptoCore {
         value: &ProtectedValue,
     ) -> CoreResult<VerifiedSubjectField> {
         self.check_read(keys, &value.binding)?;
+        crate::limits::check_value(value)?;
         if !matches!(keys.encryption.mode, EncryptionMode::Symmetric(_)) {
             return fail(Reason::PolicyNotSupported);
         }
@@ -586,6 +589,7 @@ impl CryptoCore {
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.check_read(keys, &value.binding)?;
+        crate::limits::check_value(value)?;
         let parts = split(&keys.encryption, &value.stored_ciphertext)?;
         let input = field_input(&value.binding, ctx, &parts, None)?;
         self.verify(&keys.authentication, &input, &value.signature)?;
@@ -649,6 +653,7 @@ impl CryptoCore {
         plaintext: &[u8],
     ) -> CoreResult<ProtectedValue> {
         self.check_write(keys)?;
+        crate::limits::check_plaintext(plaintext)?;
         let parts = self.encrypt(&keys.encryption, plaintext)?;
         let input = log_input(&keys.encryption.binding, ctx, &parts)?;
         let signature = self.authenticate(&keys.authentication, &input)?;
@@ -669,6 +674,7 @@ impl CryptoCore {
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.check_read(keys, &value.binding)?;
+        crate::limits::check_value(value)?;
         let parts = split(&keys.encryption, &value.stored_ciphertext)?;
         let input = log_input(&value.binding, ctx, &parts)?;
         self.verify(&keys.authentication, &input, &value.signature)?;
@@ -683,6 +689,9 @@ impl CryptoCore {
         payload: &[u8],
     ) -> CoreResult<WireEnvelope> {
         wire::validate_header(header).map_err(|_| CryptoError::new(Reason::EnvelopeMalformed))?;
+        if payload.len() > crate::limits::MAX_WIRE_PAYLOAD {
+            return fail(Reason::InvalidInput);
+        }
         let signer = binding_of(
             &header.sender_org_id,
             &header.signer_key_label,
@@ -1082,6 +1091,7 @@ fn field_input(
     parts: &Parts,
     subject: Option<SubjectKeyRef<'_>>,
 ) -> CoreResult<Vec<u8>> {
+    crate::limits::check_field_context(ctx)?;
     let field = DbField {
         key: binding.signed(),
         table: &ctx.table,
@@ -1102,6 +1112,7 @@ fn field_input(
 }
 
 fn log_input(binding: &Binding, ctx: &LogContext, parts: &Parts) -> CoreResult<Vec<u8>> {
+    crate::limits::check_log_context(ctx)?;
     Ok(LogField {
         key: binding.signed(),
         log_stream: &ctx.log_stream,

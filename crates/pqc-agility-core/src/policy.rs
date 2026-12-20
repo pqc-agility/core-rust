@@ -419,6 +419,9 @@ impl PolicySnapshot {
     /// Builds a snapshot from a policy data pack (`policy-packs/*/pack.json`), dropping superseded
     /// rules.
     pub fn from_pack_json(json: &str) -> Result<Self, PolicyError> {
+        if json.len() > crate::limits::MAX_POLICY_PACK {
+            return Err(malformed("pack exceeds the size limit"));
+        }
         let pack: serde_json::Value =
             serde_json::from_str(json).map_err(|_| malformed("pack is not JSON"))?;
         let arr = |k: &str| {

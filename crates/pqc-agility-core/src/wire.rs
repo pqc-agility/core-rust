@@ -233,6 +233,9 @@ impl Reader<'_> {
 impl WireEnvelope {
     /// Parses and validates an envelope (receiver step 1).
     pub fn parse(json: &str) -> Result<Self, EnvelopeError> {
+        if json.len() > crate::limits::MAX_WIRE_ENVELOPE {
+            return Err(EnvelopeError::Invalid("envelope size"));
+        }
         let value: Value = serde_json::from_str(json).map_err(|_| EnvelopeError::NotJson)?;
         let obj = value.as_object().ok_or(EnvelopeError::NotJson)?;
         if let Some(unknown) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {

@@ -114,6 +114,9 @@ pub const MAX_RECORD_PK_LEN: usize = 255;
 /// composite key (Section 10). A single part starting with `[` is refused, so the two forms never
 /// collide.
 pub fn record_pk_string(parts: &[String]) -> Option<String> {
+    if parts.len() > crate::limits::MAX_RECORD_PK_PARTS {
+        return None;
+    }
     let s = match parts {
         [] => return None,
         [one] if one.is_empty() || one.starts_with('[') => return None,

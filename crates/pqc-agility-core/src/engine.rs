@@ -1302,7 +1302,11 @@ impl AsyncEngine {
                 .iter()
                 .enumerate()
                 .all(|(i, c)| !cols.iter().skip(i.saturating_add(1)).any(|d| d == c));
-            if cols.len() < 2 || !unique || !cols.iter().any(|c| c == column) {
+            if cols.len() < 2
+                || cols.len() > crate::limits::MAX_COMPOUND_COLUMNS
+                || !unique
+                || !cols.iter().any(|c| c == column)
+            {
                 return fail(Reason::PolicyNotSupported);
             }
         }
@@ -1319,7 +1323,11 @@ impl AsyncEngine {
             .normalization_rule
             .as_deref()
             .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
-        if values.len() != policy.compound_columns.len() {
+        if values.len() != policy.compound_columns.len()
+            || values
+                .iter()
+                .any(|(_, v)| crate::limits::check_plaintext(v.as_bytes()).is_err())
+        {
             return fail(Reason::InvalidInput);
         }
         policy
@@ -1543,6 +1551,7 @@ impl AsyncEngine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<(Vec<u8>, TextEncoding)>> {
+        crate::limits::check_plaintext(value.as_bytes())?;
         let policy = self.policy(table, column).await?;
         if policy.blind_index == BlindIndexMode::Compound {
             return fail(Reason::PolicyNotSupported);
@@ -1826,6 +1835,12 @@ impl AsyncEngine {
     /// Decodes a stored value; text that is not valid in its key version's encodings fails
     /// closed.
     pub async fn from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
+        use crate::limits::{MAX_BLIND_INDEX, MAX_SIGNATURE, MAX_STORED_VALUE, check_encoded};
+        check_encoded(&value.ciphertext, MAX_STORED_VALUE)?;
+        check_encoded(&value.signature, MAX_SIGNATURE)?;
+        if let Some(b) = &value.blind_index {
+            check_encoded(b, MAX_BLIND_INDEX)?;
+        }
         let e = self.resolver.resolve(&value.binding).await?.encodings;
         let bad = || CryptoError::new(Reason::ValueMalformed);
         let blind_index = match &value.blind_index {
