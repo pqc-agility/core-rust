@@ -262,6 +262,7 @@ impl Fixture {
             },
             authentication: writer_auth,
             blind_index: vec![bi_key(bi)],
+            encodings: Default::default(),
         };
         let reader = ResolvedFieldKeys {
             encryption: EncryptionKey {
@@ -272,6 +273,7 @@ impl Fixture {
             },
             authentication: reader_auth,
             blind_index: vec![bi_key(self.aws.import_key("HMAC-SHA512", &bi_raw).unwrap())],
+            encodings: Default::default(),
         };
         (writer, reader)
     }

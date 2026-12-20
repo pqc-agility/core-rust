@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use zeroize::Zeroizing;
 
+use crate::crypto_core::FieldContext;
 use crate::crypto_core::{Binding, CoreResult};
 use crate::engine::BlindIndexKeyRecord;
 use crate::engine::{
@@ -25,6 +26,7 @@ use crate::engine::{
     StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
 };
 use crate::provider::KeyHandle;
+use crate::storage::{RecordPk, StorageBinding, StoredValue};
 use crate::subject::{DataSubjectKeyRepository, KekBinding, KeyWrapper, WrappedSubjectKey};
 use crate::wire::Channel;
 
@@ -899,6 +901,115 @@ pub(crate) fn block_on<T>(future: impl Future<Output = CoreResult<T>>) -> CoreRe
         std::task::Poll::Pending => {
             crate::crypto_core::fail(crate::crypto_core::Reason::StoreUnavailable)
         }
+    }
+}
+
+// ----------------------------------------------------------------------------- storage binding
+
+/// Asynchronous `IStorageBindingAdapter`.
+pub trait AsyncStorageBinding: Send + Sync {
+    /// See [`StorageBinding::write`].
+    fn write<'a>(
+        &'a self,
+        ctx: &'a FieldContext,
+        value: &'a StoredValue,
+        data_subject_id: Option<&'a str>,
+    ) -> PortFuture<'a, ()>;
+    /// See [`StorageBinding::read`].
+    fn read<'a>(&'a self, ctx: &'a FieldContext) -> PortFuture<'a, Option<StoredValue>>;
+    /// See [`StorageBinding::delete`].
+    fn delete<'a>(&'a self, ctx: &'a FieldContext) -> PortFuture<'a, u64>;
+    /// See [`StorageBinding::find_by_blind_index`].
+    fn find_by_blind_index<'a>(
+        &'a self,
+        table: &'a str,
+        column: &'a str,
+        blind_indexes: &'a [String],
+    ) -> PortFuture<'a, Vec<RecordPk>>;
+    /// See [`StorageBinding::clear_blind_indexes_for_subject`].
+    fn clear_blind_indexes_for_subject<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_labels: Option<&'a [String]>,
+    ) -> PortFuture<'a, u64>;
+}
+
+impl<T: StorageBinding + ?Sized> AsyncStorageBinding for Inline<T> {
+    fn write<'a>(
+        &'a self,
+        ctx: &'a FieldContext,
+        value: &'a StoredValue,
+        data_subject_id: Option<&'a str>,
+    ) -> PortFuture<'a, ()> {
+        ready(self.0.write(ctx, value, data_subject_id))
+    }
+    fn read<'a>(&'a self, ctx: &'a FieldContext) -> PortFuture<'a, Option<StoredValue>> {
+        ready(self.0.read(ctx))
+    }
+    fn delete<'a>(&'a self, ctx: &'a FieldContext) -> PortFuture<'a, u64> {
+        ready(self.0.delete(ctx))
+    }
+    fn find_by_blind_index<'a>(
+        &'a self,
+        table: &'a str,
+        column: &'a str,
+        blind_indexes: &'a [String],
+    ) -> PortFuture<'a, Vec<RecordPk>> {
+        ready(self.0.find_by_blind_index(table, column, blind_indexes))
+    }
+    fn clear_blind_indexes_for_subject<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_labels: Option<&'a [String]>,
+    ) -> PortFuture<'a, u64> {
+        ready(
+            self.0
+                .clear_blind_indexes_for_subject(org_id, data_subject_id, key_labels),
+        )
+    }
+}
+
+impl<T: StorageBinding + ?Sized + 'static> AsyncStorageBinding for Offload<T> {
+    fn write<'a>(
+        &'a self,
+        ctx: &'a FieldContext,
+        value: &'a StoredValue,
+        data_subject_id: Option<&'a str>,
+    ) -> PortFuture<'a, ()> {
+        let (c, v, d) = (ctx.clone(), value.clone(), own(data_subject_id));
+        self.run(move |s| s.write(&c, &v, d.as_deref()))
+    }
+    fn read<'a>(&'a self, ctx: &'a FieldContext) -> PortFuture<'a, Option<StoredValue>> {
+        let c = ctx.clone();
+        self.run(move |s| s.read(&c))
+    }
+    fn delete<'a>(&'a self, ctx: &'a FieldContext) -> PortFuture<'a, u64> {
+        let c = ctx.clone();
+        self.run(move |s| s.delete(&c))
+    }
+    fn find_by_blind_index<'a>(
+        &'a self,
+        table: &'a str,
+        column: &'a str,
+        blind_indexes: &'a [String],
+    ) -> PortFuture<'a, Vec<RecordPk>> {
+        let (t, c, b) = (table.to_owned(), column.to_owned(), blind_indexes.to_vec());
+        self.run(move |s| s.find_by_blind_index(&t, &c, &b))
+    }
+    fn clear_blind_indexes_for_subject<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_labels: Option<&'a [String]>,
+    ) -> PortFuture<'a, u64> {
+        let (o, d, l) = (
+            own(org_id),
+            data_subject_id.to_owned(),
+            key_labels.map(<[String]>::to_vec),
+        );
+        self.run(move |s| s.clear_blind_indexes_for_subject(o.as_deref(), &d, l.as_deref()))
     }
 }
 

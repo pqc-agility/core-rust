@@ -45,6 +45,19 @@ pub struct Deferral {
     pub legal_hold: bool,
 }
 
+/// A label erased by the scheduled job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErasedLabel {
+    /// The request.
+    pub request_id: String,
+    /// Organization.
+    pub org_id: Option<String>,
+    /// Data subject.
+    pub data_subject_id: String,
+    /// Key label.
+    pub key_label: String,
+}
+
 /// Outcome of a request (or of processing it again).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureDecision {
@@ -426,14 +439,15 @@ impl MySqlErasureService {
     }
 
     /// Erases what has become erasable in up to `limit` pending requests (run daily). Requests
-    /// waiting for a trigger or a legal hold are re-checked on every run. Returns the number of
-    /// labels erased.
+    /// waiting for a trigger or a legal hold are re-checked on every run. Returns what was
+    /// erased, so the application can clear the subject's blind indexes for those labels
+    /// (`StorageBinding::clear_blind_indexes_for_subject`) and erase its own mapping data.
     pub fn process_due(
         &self,
         today: &str,
         limit: u32,
         actor: &ActorContext,
-    ) -> ProvisioningResult<u64> {
+    ) -> ProvisioningResult<Vec<ErasedLabel>> {
         check_actor(actor)?;
         if !is_date(today) {
             return Err(ProvisioningError::Invalid("today"));
@@ -449,7 +463,7 @@ impl MySqlErasureService {
                 (today, limit),
             )
             .map_err(dbe)?;
-        let mut erased: u64 = 0;
+        let mut erased: Vec<ErasedLabel> = Vec::new();
         for request_id in due {
             let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
             // Lock the request; a concurrent run may have completed or cancelled it.
@@ -478,7 +492,12 @@ impl MySqlErasureService {
                 actor,
                 false,
             )?;
-            erased = erased.saturating_add(u64::try_from(d.erased.len()).unwrap_or(u64::MAX));
+            erased.extend(d.erased.into_iter().map(|key_label| ErasedLabel {
+                request_id: request_id.clone(),
+                org_id: org.clone(),
+                data_subject_id: subject.clone(),
+                key_label,
+            }));
             tx.commit().map_err(dbe)?;
         }
         Ok(erased)

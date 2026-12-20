@@ -34,6 +34,7 @@ use crate::crypto_core::{
 };
 use crate::hybrid;
 use crate::provider::KeyHandle;
+use crate::storage::{StoredValue, TextEncoding, ValueEncodings};
 use crate::subject::{
     DataSubjectKeyRepository, ErasureOutcome, KekBinding, KeyWrapper, WrappedSubjectKey,
 };
@@ -44,6 +45,14 @@ pub use files::{
     DEFAULT_CHUNK_SIZE, FileOpened, FileProtection, FileVerification, MAX_FOOTER_BYTES,
     RangeReader, SeekableReader,
 };
+
+/// Encodes tagged blind indexes, sorted and without duplicates.
+fn encoded(found: Vec<(Vec<u8>, TextEncoding)>) -> Vec<String> {
+    let mut v: Vec<String> = found.into_iter().map(|(b, e)| e.encode(&b)).collect();
+    v.sort();
+    v.dedup();
+    v
+}
 
 // ----------------------------------------------------------------------------- ports
 
@@ -72,6 +81,8 @@ pub struct EncryptionKeyRecord {
     pub public_key: Option<Vec<u8>>,
     /// `subject_kek_ref`: key-encryption key for Mode C subject keys (Mode A labels only).
     pub subject_kek_ref: Option<String>,
+    /// `output_encoding` of stored ciphertext.
+    pub output_encoding: TextEncoding,
 }
 
 /// Signature or MAC key metadata (`message_digital_signature_keys`).
@@ -87,6 +98,8 @@ pub struct SignatureKeyRecord {
     pub signing_key_ref: Option<String>,
     /// Verification public key (signatures).
     pub public_key: Option<Vec<u8>>,
+    /// `ds_output_encoding` of stored signatures and MACs.
+    pub output_encoding: TextEncoding,
 }
 
 /// Blind-index key metadata (`message_blind_index_keys`).
@@ -100,6 +113,8 @@ pub struct BlindIndexKeyRecord {
     pub algorithm: String,
     /// `bi_key_ref`.
     pub key_ref: String,
+    /// `bi_output_encoding` of stored blind indexes.
+    pub output_encoding: TextEncoding,
 }
 
 /// `IKeyMetadataRepository` (read side).
@@ -480,19 +495,39 @@ impl KeyResolver {
             .blind_index_key(binding)
             .await
             .map_err(store)?;
+        let mut encodings = ValueEncodings::default();
         let blind_index = match bi {
-            Some(b) => vec![BlindIndexKey {
-                key: self.import(&b.algorithm, &b.key_ref, None).await?,
-                binding: b.binding,
-                status: b.status,
-                algorithm: b.algorithm,
-            }],
+            Some(b) => {
+                encodings.blind_index = b.output_encoding;
+                vec![BlindIndexKey {
+                    key: self.import(&b.algorithm, &b.key_ref, None).await?,
+                    binding: b.binding,
+                    status: b.status,
+                    algorithm: b.algorithm,
+                }]
+            }
             None => Vec::new(),
         };
+        let not_found = || CryptoError::new(Reason::KeyNotFound);
+        let enc = self
+            .metadata
+            .encryption_key(binding)
+            .await
+            .map_err(store)?
+            .ok_or_else(not_found)?;
+        let sig = self
+            .metadata
+            .signature_key(binding)
+            .await
+            .map_err(store)?
+            .ok_or_else(not_found)?;
+        encodings.value = enc.output_encoding;
+        encodings.signature = sig.output_encoding;
         Ok(ResolvedFieldKeys {
-            encryption: self.own_encryption(binding).await?,
-            authentication: self.own_authentication(binding).await?,
+            encryption: self.encryption_from(enc).await?,
+            authentication: self.authentication_from(sig).await?,
             blind_index,
+            encodings,
         })
     }
 
@@ -1245,6 +1280,34 @@ impl AsyncEngine {
         values: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
+        let found = self
+            .compound_query_indexes(table, column, values, org_id)
+            .await?;
+        Ok(found.into_iter().map(|(b, _)| b).collect())
+    }
+
+    /// [`Self::compound_blind_indexes_for_query`] in stored text form, for a storage binding
+    /// lookup.
+    pub async fn compound_blind_index_query_values(
+        &self,
+        table: &str,
+        column: &str,
+        values: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<String>> {
+        let found = self
+            .compound_query_indexes(table, column, values, org_id)
+            .await?;
+        Ok(encoded(found))
+    }
+
+    async fn compound_query_indexes(
+        &self,
+        table: &str,
+        column: &str,
+        values: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<(Vec<u8>, TextEncoding)>> {
         let policy = self.policy(table, column).await?;
         if policy.blind_index != BlindIndexMode::Compound {
             return fail(Reason::PolicyNotSupported);
@@ -1254,23 +1317,36 @@ impl AsyncEngine {
             .iter()
             .map(|(c, v)| (c.as_str(), v.as_str()))
             .collect();
-        let mut out = Vec::new();
-        for version in self
+        let core = &self.core;
+        self.per_version(org_id, &policy.key_label, |keys| {
+            core.compound_blind_indexes(&keys.blind_index, table, &borrowed)
+        })
+        .await
+    }
+
+    /// Runs `f` for every usable key version of a label and tags the results with that version's
+    /// blind-index encoding.
+    async fn per_version(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        f: impl Fn(&ResolvedFieldKeys) -> CoreResult<Vec<Vec<u8>>> + Send,
+    ) -> CoreResult<Vec<(Vec<u8>, TextEncoding)>> {
+        let versions = self
             .metadata
-            .usable_versions(org_id, &policy.key_label)
+            .usable_versions(org_id, key_label)
             .await
-            .map_err(store)?
-        {
+            .map_err(store)?;
+        let mut out = Vec::new();
+        for version in versions {
             let binding = Binding {
                 org_id: org_id.map(str::to_owned),
-                key_label: policy.key_label.clone(),
+                key_label: key_label.to_owned(),
                 key_version: version,
             };
             let keys = self.resolver.resolve(&binding).await?;
-            out.extend(
-                self.core
-                    .compound_blind_indexes(&keys.blind_index, table, &borrowed)?,
-            );
+            let encoding = keys.encodings.blind_index;
+            out.extend(f(&keys)?.into_iter().map(|b| (b, encoding)));
         }
         Ok(out)
     }
@@ -1301,31 +1377,73 @@ impl AsyncEngine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
+        let found = self.query_indexes(table, column, value, org_id).await?;
+        Ok(found.into_iter().map(|(b, _)| b).collect())
+    }
+
+    /// [`Self::blind_indexes_for_query`] in stored text form, for a storage binding lookup.
+    pub async fn blind_index_query_values(
+        &self,
+        table: &str,
+        column: &str,
+        value: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<String>> {
+        let found = self.query_indexes(table, column, value, org_id).await?;
+        Ok(encoded(found))
+    }
+
+    async fn query_indexes(
+        &self,
+        table: &str,
+        column: &str,
+        value: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<(Vec<u8>, TextEncoding)>> {
         let policy = self.policy(table, column).await?;
         if policy.blind_index == BlindIndexMode::Compound {
             return fail(Reason::PolicyNotSupported);
         }
         let normalized = Self::normalized(&policy, value.as_bytes())?
             .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
-        let versions = self
-            .metadata
-            .usable_versions(org_id, &policy.key_label)
-            .await
-            .map_err(store)?;
-        let mut out = Vec::new();
-        for version in versions {
-            let binding = Binding {
-                org_id: org_id.map(str::to_owned),
-                key_label: policy.key_label.clone(),
-                key_version: version,
-            };
-            let keys = self.resolver.resolve(&binding).await?;
-            out.extend(
-                self.core
-                    .blind_indexes(&keys.blind_index, table, column, &normalized)?,
-            );
-        }
-        Ok(out)
+        let core = &self.core;
+        self.per_version(org_id, &policy.key_label, |keys| {
+            core.blind_indexes(&keys.blind_index, table, column, &normalized)
+        })
+        .await
+    }
+
+    /// The stored text form of a protected value, in its key version's encodings (Section 10).
+    pub async fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
+        let e = self.resolver.resolve(&value.binding).await?.encodings;
+        Ok(StoredValue {
+            binding: value.binding.clone(),
+            ciphertext: e.value.encode(&value.stored_ciphertext),
+            signature: e.signature.encode(&value.signature),
+            blind_index: value
+                .blind_index
+                .as_deref()
+                .map(|b| e.blind_index.encode(b)),
+            row_version: value.row_version,
+        })
+    }
+
+    /// Decodes a stored value; text that is not valid in its key version's encodings fails
+    /// closed.
+    pub async fn from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
+        let e = self.resolver.resolve(&value.binding).await?.encodings;
+        let bad = || CryptoError::new(Reason::ValueMalformed);
+        let blind_index = match &value.blind_index {
+            Some(b) => Some(e.blind_index.decode(b).ok_or_else(bad)?),
+            None => None,
+        };
+        Ok(ProtectedValue {
+            binding: value.binding.clone(),
+            stored_ciphertext: e.value.decode(&value.ciphertext).ok_or_else(bad)?,
+            signature: e.signature.decode(&value.signature).ok_or_else(bad)?,
+            blind_index,
+            row_version: value.row_version,
+        })
     }
 
     /// Protects a log field with the current version of a logging-purpose key label.
@@ -2042,6 +2160,44 @@ impl Engine {
         block_on(
             self.inner
                 .reinstate_data_subject(org_id, data_subject_id, key_label),
+        )
+    }
+
+    /// See [`AsyncEngine::to_stored`].
+    pub fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
+        block_on(self.inner.to_stored(value))
+    }
+
+    /// See [`AsyncEngine::from_stored`].
+    pub fn from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
+        block_on(self.inner.from_stored(value))
+    }
+
+    /// See [`AsyncEngine::blind_index_query_values`].
+    pub fn blind_index_query_values(
+        &self,
+        table: &str,
+        column: &str,
+        value: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<String>> {
+        block_on(
+            self.inner
+                .blind_index_query_values(table, column, value, org_id),
+        )
+    }
+
+    /// See [`AsyncEngine::compound_blind_index_query_values`].
+    pub fn compound_blind_index_query_values(
+        &self,
+        table: &str,
+        column: &str,
+        values: &[(&str, &str)],
+        org_id: Option<&str>,
+    ) -> CoreResult<Vec<String>> {
+        block_on(
+            self.inner
+                .compound_blind_index_query_values(table, column, values, org_id),
         )
     }
 

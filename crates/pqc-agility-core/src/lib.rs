@@ -47,6 +47,7 @@ pub mod policy;
 pub mod provider;
 pub mod retention;
 pub mod signed_inputs;
+pub mod storage;
 pub mod subject;
 pub mod wire;
 

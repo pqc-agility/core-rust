@@ -391,6 +391,7 @@ fn mismatched_key_material_is_rejected() {
             secret_key_ref: Some(format!("{ORG}/customer-pii/v1/enc")),
             public_key: None,
             subject_kek_ref: None,
+            output_encoding: Default::default(),
         },
         SignatureKeyRecord {
             binding: binding("customer-pii", 2),
@@ -398,6 +399,7 @@ fn mismatched_key_material_is_rejected() {
             algorithm: "ML-DSA-65".into(),
             signing_key_ref: Some(format!("{ORG}/customer-pii/v1/ds")),
             public_key: Some(wrong_public),
+            output_encoding: Default::default(),
         },
         None,
     );

@@ -281,6 +281,8 @@ pub struct ResolvedFieldKeys {
     pub authentication: AuthenticationKey,
     /// Blind-index keys (searchable fields only), one per usable key version.
     pub blind_index: Vec<BlindIndexKey>,
+    /// Stored-text encodings of the key version (Section 9.1: encoding at the edge).
+    pub encodings: crate::storage::ValueEncodings,
 }
 
 // ----------------------------------------------------------------------------- contexts and values

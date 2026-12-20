@@ -17,6 +17,9 @@ SET DEFAULT ROLE 'pqca_policy_admin' TO 'pqca_pol'@'%';
 -- Application schema: wire replay state (owned by the application, Section 9.5).
 GRANT SELECT, INSERT, UPDATE, DELETE ON `app_service_example`.`wire_replay_guard` TO 'pqca_rt'@'%';
 GRANT SELECT, INSERT, UPDATE ON `app_service_example`.`wire_sequence_state` TO 'pqca_rt'@'%';
+-- Application schema: storage binding (sidecar envelopes and an inline business table, Section 10).
+GRANT SELECT, INSERT, UPDATE, DELETE ON `app_service_example`.`crypto_envelopes` TO 'pqca_rt'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE ON `app_service_example`.`customers_example` TO 'pqca_rt'@'%';
 -- Development secret store: read by every service, written by the provisioner.
 GRANT SELECT ON `security_keys_dev`.`dev_secret_store` TO 'pqca_rt'@'%';
 GRANT SELECT, INSERT, DELETE ON `security_keys_dev`.`dev_secret_store` TO 'pqca_prov'@'%';

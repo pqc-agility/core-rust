@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::storage::TextEncoding;
+
 use zeroize::Zeroizing;
 
 use crate::chain::{ProviderChain, Resolution};
@@ -229,6 +231,7 @@ impl MemoryStore {
                     status: KeyStatus::Active,
                     algorithm: alg.clone(),
                     key_ref: bi_ref,
+                    output_encoding: TextEncoding::default(),
                 })
             }
             None => None,
@@ -242,6 +245,7 @@ impl MemoryStore {
                 secret_key_ref: Some(enc_ref),
                 public_key,
                 subject_kek_ref,
+                output_encoding: TextEncoding::default(),
             },
             SignatureKeyRecord {
                 binding: binding.clone(),
@@ -253,6 +257,7 @@ impl MemoryStore {
                 } else {
                     Some(ds_public)
                 },
+                output_encoding: TextEncoding::default(),
             },
             bi,
         );

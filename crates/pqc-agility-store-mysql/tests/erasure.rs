@@ -251,7 +251,9 @@ fn retention_aware_erasure() {
 
     // The loan is settled; the later of the two retention ends applies.
     assert_eq!(
-        svc.process_due("2026-12-21", 100, &actor("JOB")).unwrap(),
+        svc.process_due("2026-12-21", 100, &actor("JOB"))
+            .unwrap()
+            .len(),
         0
     );
     assert_eq!(
@@ -270,7 +272,8 @@ fn retention_aware_erasure() {
     let due = add_days(&retained_until, 1).unwrap();
     assert_eq!(
         svc.process_due(&retained_until, 100, &actor("JOB"))
-            .unwrap(),
+            .unwrap()
+            .len(),
         0,
         "the last retained day is kept"
     );
@@ -281,7 +284,14 @@ fn retention_aware_erasure() {
         .unwrap()
         .unwrap();
     assert_eq!(next_due.as_deref(), Some(due.as_str()));
-    assert!(svc.process_due(&due, 100, &actor("JOB")).unwrap() >= 1);
+    // The job reports what it erased, so the application clears those blind indexes.
+    let erased = svc.process_due(&due, 100, &actor("JOB")).unwrap();
+    let mine: Vec<&str> = erased
+        .iter()
+        .filter(|e| e.data_subject_id == alice)
+        .map(|e| e.key_label.as_str())
+        .collect();
+    assert_eq!(mine, ["kyc-pii"]);
     assert_eq!(
         reason(engine().open_subject_field(&ctx("pan_number", &alice), &vk, &alice)),
         Reason::KeyNotFound
@@ -352,9 +362,14 @@ fn retention_aware_erasure() {
         )
         .unwrap();
     assert!(d.erased.is_empty() && d.deferred[0].legal_hold);
-    assert_eq!(svc.process_due(today, 100, &actor("JOB")).unwrap(), 0);
+    assert_eq!(svc.process_due(today, 100, &actor("JOB")).unwrap().len(), 0);
     erase_store.set_legal_hold(Some(&org), &bob, None).unwrap();
-    assert!(svc.process_due(today, 100, &actor("JOB")).unwrap() >= 1);
+    assert!(
+        svc.process_due(today, 100, &actor("JOB"))
+            .unwrap()
+            .iter()
+            .any(|e| e.data_subject_id == bob)
+    );
     assert_eq!(
         reason(engine().open_subject_field(&ctx("pan_number", &bob), &vb, &bob)),
         Reason::KeyNotFound

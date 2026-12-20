@@ -39,6 +39,7 @@ use pqc_agility_core::wire::Channel;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+pub mod binding;
 pub mod dev;
 pub mod erasure;
 pub mod policy;
@@ -276,7 +277,7 @@ impl Sql {
     fn new(k: &str, s: &str, a: &str) -> Self {
         let enc = format!(
             "SELECT e.key_version, e.is_active_status, ea.algorithm_name, ka.algorithm_name, e.secret_key_ref, \
-             e.public_key_ref, e.public_key_fingerprint, e.subject_kek_ref, {{org}} \
+             e.public_key_ref, e.public_key_fingerprint, e.subject_kek_ref, {{org}}, e.output_encoding \
              FROM {k}.message_encryption_keys e \
              JOIN {k}.crypto_algorithm_registry ea ON ea.algorithm_id = e.encryption_algorithm_id \
              LEFT JOIN {k}.crypto_algorithm_registry ka ON ka.algorithm_id = e.kem_algorithm_id {{join}} \
@@ -284,7 +285,7 @@ impl Sql {
         );
         let sig = format!(
             "SELECT d.key_version, d.is_active_status, da.algorithm_name, d.signing_key_ref, \
-             d.verification_key_ref, d.public_key_fingerprint, {{org}} \
+             d.verification_key_ref, d.public_key_fingerprint, {{org}}, d.ds_output_encoding \
              FROM {k}.message_digital_signature_keys d \
              JOIN {k}.crypto_algorithm_registry da ON da.algorithm_id = d.ds_algorithm_id {{join}} \
              WHERE {{owner}} AND d.key_label = ? AND d.key_version = ?"
@@ -318,7 +319,7 @@ impl Sql {
             sig_self: own(&sig, "d"),
             sig_cp: partner(&sig, "d"),
             bi_self: format!(
-                "SELECT b.is_active_status, ba.algorithm_name, b.bi_key_ref FROM {k}.message_blind_index_keys b \
+                "SELECT b.is_active_status, ba.algorithm_name, b.bi_key_ref, b.bi_output_encoding FROM {k}.message_blind_index_keys b \
                  JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id \
                  WHERE b.org_id <=> ? AND b.key_label = ? AND b.key_version = ?"
             ),
@@ -435,6 +436,11 @@ impl std::fmt::Debug for MySqlStore {
     }
 }
 
+fn text_encoding(s: &str) -> StoreResult<pqc_agility_core::storage::TextEncoding> {
+    pqc_agility_core::storage::TextEncoding::parse(s)
+        .ok_or(StoreError(format!("unknown output encoding {s}")))
+}
+
 type EncRow = (
     u32,
     String,
@@ -445,6 +451,7 @@ type EncRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    String,
 );
 type SigRow = (
     u32,
@@ -454,6 +461,7 @@ type SigRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    String,
 );
 type CpRow = (String, Option<String>, String, String);
 type DskRow = (
@@ -529,7 +537,7 @@ impl MySqlStore {
     }
 
     fn enc_record(&self, r: EncRow, label: &str) -> StoreResult<EncryptionKeyRecord> {
-        let (version, st, cipher, kem, secret, pk_ref, fp, kek, org) = r;
+        let (version, st, cipher, kem, secret, pk_ref, fp, kek, org, encoding) = r;
         Ok(EncryptionKeyRecord {
             binding: Binding {
                 org_id: org,
@@ -542,11 +550,12 @@ impl MySqlStore {
             secret_key_ref: secret,
             public_key: self.public_key(pk_ref.as_deref(), fp.as_deref())?,
             subject_kek_ref: kek,
+            output_encoding: text_encoding(&encoding)?,
         })
     }
 
     fn sig_record(&self, r: SigRow, label: &str) -> StoreResult<SignatureKeyRecord> {
-        let (version, st, algorithm, signing, verify_ref, fp, org) = r;
+        let (version, st, algorithm, signing, verify_ref, fp, org, encoding) = r;
         Ok(SignatureKeyRecord {
             binding: Binding {
                 org_id: org,
@@ -557,6 +566,7 @@ impl MySqlStore {
             algorithm,
             signing_key_ref: signing,
             public_key: self.public_key(verify_ref.as_deref(), fp.as_deref())?,
+            output_encoding: text_encoding(&encoding)?,
         })
     }
 
@@ -681,19 +691,20 @@ impl KeyMetadataRepository for MySqlStore {
     }
 
     fn blind_index_key(&self, b: &Binding) -> StoreResult<Option<BlindIndexKeyRecord>> {
-        let row: Option<(String, String, String)> = self
+        let row: Option<(String, String, String, String)> = self
             .conn()?
             .exec_first(
                 &self.sql.bi_self,
                 (b.org_id.as_deref(), &b.key_label, b.key_version),
             )
             .map_err(db)?;
-        row.map(|(st, algorithm, key_ref)| {
+        row.map(|(st, algorithm, key_ref, encoding)| {
             Ok(BlindIndexKeyRecord {
                 binding: b.clone(),
                 status: status(&st)?,
                 algorithm,
                 key_ref,
+                output_encoding: text_encoding(&encoding)?,
             })
         })
         .transpose()
@@ -1126,6 +1137,7 @@ mod tests {
             ("provisioning.rs", include_str!("provisioning.rs")),
             ("policy.rs", include_str!("policy.rs")),
             ("erasure.rs", include_str!("erasure.rs")),
+            ("binding.rs", include_str!("binding.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             for forbidden in [
