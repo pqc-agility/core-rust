@@ -15,11 +15,13 @@ base64 = "0.22"
 serde_json = "1"
 sha2 = "0.10"
 zeroize = "1"
-mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls-ring"] }
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls"] }
 
 [dev-dependencies]
 pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
 pqc-agility-adapter-conformance = { path = "../pqc-agility-adapter-conformance" }
+# Same version and backend as the driver's rustls (feature `rustls-tls`); used to check its provider.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [lints]
 workspace = true
