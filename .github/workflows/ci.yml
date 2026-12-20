@@ -206,6 +206,11 @@ jobs:
           PQCA_TEST_PG_PORT: "15432"
       - name: OpenBao with TLS, KV, and the database secrets engine (production-profile tests)
         run: bash ci/openbao-tls.sh
+      - name: Start the AWS Secrets Manager emulator (moto)
+        run: |
+          docker run -d --name moto -p 15000:5000 motoserver/moto:5.2.6
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:15000/ && break; sleep 1; done
+          echo "PQCA_TEST_AWS_SM_ENDPOINT=http://127.0.0.1:15000" >> "$GITHUB_ENV"
       - name: Python binding over the C ABI (cffi), against the same database
         run: |
           cargo build --locked -p pqc-agility-ffi
@@ -231,6 +236,22 @@ jobs:
       - run: cargo test --locked -p pqc-agility-keywrap-awskms -- --nocapture
         env:
           PQCA_TEST_AWS_KMS_ENDPOINT: http://127.0.0.1:18080
+
+  aws-secrets-manager:
+    name: AWS Secrets Manager secrets store (moto emulator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start the AWS Secrets Manager emulator
+        run: |
+          docker run -d --name moto -p 15000:5000 motoserver/moto:5.2.6
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:15000/ && break; sleep 1; done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-aws-client -p pqc-agility-secrets-aws -- --nocapture
+        env:
+          PQCA_TEST_AWS_SM_ENDPOINT: http://127.0.0.1:15000
 
   s3:
     name: S3 object reader (SeaweedFS, SigV4 verified)

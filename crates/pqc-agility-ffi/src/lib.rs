@@ -267,7 +267,16 @@ enum Secrets {
         mount: Option<String>,
         path_prefix: Option<String>,
     },
+    /// AWS Secrets Manager.
+    AwsSecretsManager {
+        env_prefix: String,
+        name_prefix: String,
+    },
 }
+
+/// Both secrets-store ports of an external store (reading for the engine, writing for
+/// provisioning).
+type ExternalStore = (Arc<dyn SecretKeyStore>, Arc<dyn SecretKeyWriter>);
 
 fn kv_path(v: &Value, key: &str) -> FfiResult<Option<String>> {
     match cfg(opt_str(v, key))? {
@@ -478,10 +487,21 @@ impl Deployment {
                 }
             }
             "aws_secrets_manager" => {
-                return Err(FfiError::config(format!(
-                    "secrets.kind {} is not available in this build",
-                    cfg(str_field(secrets, "kind"))?
-                )));
+                only_keys(secrets, "secrets", &["kind", "env_prefix", "name_prefix"])?;
+                let name_prefix = cfg(opt_str(secrets, "name_prefix"))?.unwrap_or("pqc-agility/");
+                let ok = !name_prefix.is_empty()
+                    && name_prefix.len() <= 128
+                    && name_prefix.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'/' | b'_' | b'+' | b'=' | b'.' | b'@' | b'-')
+                    });
+                if !ok {
+                    return Err(FfiError::config("secrets.name_prefix is invalid"));
+                }
+                Secrets::AwsSecretsManager {
+                    env_prefix: env_prefix(secrets, "secrets")?,
+                    name_prefix: name_prefix.to_owned(),
+                }
             }
             other => return Err(FfiError::config(format!("secrets.kind {other}"))),
         };
@@ -565,40 +585,63 @@ impl Deployment {
         Ok(cfg)
     }
 
-    /// The Vault / OpenBao KV store, when configured.
-    fn vault_kv(
-        &self,
-        chain: &Arc<ProviderChain>,
-    ) -> FfiResult<Option<Arc<pqc_agility_secrets_vault::VaultKvStore>>> {
-        let Secrets::VaultKv {
-            env_prefix,
-            mount,
-            path_prefix,
-        } = &self.secrets
-        else {
-            return Ok(None);
-        };
-        let vault = |e: pqc_agility_secrets_vault::VaultError| {
-            FfiError::config(format!("secrets ({env_prefix}): {e}"))
-        };
-        let mut c =
-            pqc_agility_secrets_vault::VaultKvConfig::from_env(env_prefix).map_err(vault)?;
-        if let Some(m) = mount {
-            c.mount.clone_from(m);
+    /// The external secrets store (Vault / OpenBao KV or AWS Secrets Manager), when configured.
+    fn external_store(&self, chain: &Arc<ProviderChain>) -> FfiResult<Option<ExternalStore>> {
+        match &self.secrets {
+            Secrets::DevDatabase(_) => Ok(None),
+            Secrets::VaultKv {
+                env_prefix,
+                mount,
+                path_prefix,
+            } => {
+                let vault = |e: pqc_agility_secrets_vault::VaultError| {
+                    FfiError::config(format!("secrets ({env_prefix}): {e}"))
+                };
+                let mut c = pqc_agility_secrets_vault::VaultKvConfig::from_env(env_prefix)
+                    .map_err(vault)?;
+                if let Some(m) = mount {
+                    c.mount.clone_from(m);
+                }
+                if let Some(p) = path_prefix {
+                    c.path_prefix.clone_from(p);
+                }
+                if !self.development && c.server.allow_plain_http {
+                    return Err(FfiError::config(
+                        "secrets: plain HTTP is refused in the production profile",
+                    ));
+                }
+                let token = pqc_agility_secrets_vault::token_from_env(env_prefix).map_err(vault)?;
+                let store = Arc::new(
+                    pqc_agility_secrets_vault::VaultKvStore::new(&c, token, chain.clone())
+                        .map_err(vault)?,
+                );
+                Ok(Some((store.clone(), store)))
+            }
+            Secrets::AwsSecretsManager {
+                env_prefix,
+                name_prefix,
+            } => {
+                let aws = |e: pqc_agility_secrets_aws::AwsError| {
+                    FfiError::config(format!("secrets ({env_prefix}): {e}"))
+                };
+                let c = pqc_agility_secrets_aws::AwsConfig::from_env(env_prefix).map_err(aws)?;
+                if !self.development && c.allow_plain_http {
+                    return Err(FfiError::config(
+                        "secrets: plain HTTP is refused in the production profile",
+                    ));
+                }
+                let store = Arc::new(
+                    pqc_agility_secrets_aws::AwsSecretsStore::new(
+                        &c,
+                        Arc::new(pqc_agility_secrets_aws::EnvCredentials),
+                        name_prefix,
+                        chain.clone(),
+                    )
+                    .map_err(aws)?,
+                );
+                Ok(Some((store.clone(), store)))
+            }
         }
-        if let Some(p) = path_prefix {
-            c.path_prefix.clone_from(p);
-        }
-        if !self.development && c.server.allow_plain_http {
-            return Err(FfiError::config(
-                "secrets: plain HTTP is refused in the production profile",
-            ));
-        }
-        let token = pqc_agility_secrets_vault::token_from_env(env_prefix).map_err(vault)?;
-        Ok(Some(Arc::new(
-            pqc_agility_secrets_vault::VaultKvStore::new(&c, token, chain.clone())
-                .map_err(vault)?,
-        )))
     }
 
     /// The provider chain, with the startup capability check (Section 6.1).
@@ -683,7 +726,7 @@ impl EngineHandle {
             .ok_or_else(|| FfiError::config("service_name is required to open an engine"))?;
         let ttl = d.key_ttl_seconds;
         let chain = d.chain()?;
-        let vault = d.vault_kv(&chain)?;
+        let external = d.external_store(&chain)?;
         let (kind, prefix) = (d.database, d.database_prefix.clone());
         type Ports = (
             Arc<dyn KeyMetadataRepository>,
@@ -693,12 +736,12 @@ impl EngineHandle {
         let (metadata, secrets, policies): Ports = if kind == DatabaseKind::Postgres {
             let cfg = d.pg_config()?;
             let pool = cfg.pool()?;
-            let secrets: Arc<dyn SecretKeyStore> = match (&vault, &d.secrets) {
-                (Some(v), _) => v.clone(),
+            let secrets: Arc<dyn SecretKeyStore> = match (&external, &d.secrets) {
+                (Some((reader, _)), _) => reader.clone(),
                 (None, Secrets::DevDatabase(schema)) => Arc::new(
                     pqc_agility_store_postgres::dev::DevSecretStore::new(pool.clone(), schema)?,
                 ),
-                (None, Secrets::VaultKv { .. }) => return Err(FfiError::config("secrets")),
+                (None, _) => return Err(FfiError::config("secrets")),
             };
             let store = Arc::new(pqc_agility_store_postgres::PgStore::with_pool(
                 pool,
@@ -709,12 +752,12 @@ impl EngineHandle {
         } else {
             let cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&prefix)?;
             let pool = cfg.pool()?;
-            let secrets: Arc<dyn SecretKeyStore> = match (&vault, &d.secrets) {
-                (Some(v), _) => v.clone(),
+            let secrets: Arc<dyn SecretKeyStore> = match (&external, &d.secrets) {
+                (Some((reader, _)), _) => reader.clone(),
                 (None, Secrets::DevDatabase(schema)) => Arc::new(
                     pqc_agility_store_mysql::dev::DevSecretStore::new(pool.clone(), schema)?,
                 ),
-                (None, Secrets::VaultKv { .. }) => return Err(FfiError::config("secrets")),
+                (None, _) => return Err(FfiError::config("secrets")),
             };
             let store = Arc::new(pqc_agility_store_mysql::MySqlStore::with_pool(
                 pool,
@@ -846,19 +889,19 @@ impl ProvisioningHandle {
             enforce_policy: cfg(bool_field(&p, "enforce_policy", true))?,
             inventory_window_days: cfg(opt_u32(&p, "inventory_window_days"))?.unwrap_or(7),
         };
-        let vault = d.vault_kv(&chain)?;
+        let external = d.external_store(&chain)?;
         let (kind, prefix) = (d.database, d.database_prefix.clone());
         let inner = if kind == DatabaseKind::Postgres {
             use pqc_agility_store_postgres as pg;
             let cfg = d.pg_config()?;
             let pool = cfg.pool()?;
-            let writer: Arc<dyn SecretKeyWriter> = match (&vault, &d.secrets) {
-                (Some(v), _) => v.clone(),
+            let writer: Arc<dyn SecretKeyWriter> = match (&external, &d.secrets) {
+                (Some((_, writer)), _) => writer.clone(),
                 (None, Secrets::DevDatabase(schema)) => {
                     let store = Arc::new(pg::dev::DevSecretStore::new(pool.clone(), schema)?);
                     Arc::new(pg::dev::DevSecretWriter::new(store, chain.clone(), schema)?)
                 }
-                (None, Secrets::VaultKv { .. }) => return Err(FfiError::config("secrets")),
+                (None, _) => return Err(FfiError::config("secrets")),
             };
             Provisioning::Postgres(pg::provisioning::PgProvisioning::new(
                 pool,
@@ -871,13 +914,13 @@ impl ProvisioningHandle {
             use pqc_agility_store_mysql as my;
             let cfg = my::MySqlConfig::from_env(&prefix)?;
             let pool = cfg.pool()?;
-            let writer: Arc<dyn SecretKeyWriter> = match (&vault, &d.secrets) {
-                (Some(v), _) => v.clone(),
+            let writer: Arc<dyn SecretKeyWriter> = match (&external, &d.secrets) {
+                (Some((_, writer)), _) => writer.clone(),
                 (None, Secrets::DevDatabase(schema)) => {
                     let store = Arc::new(my::dev::DevSecretStore::new(pool.clone(), schema)?);
                     Arc::new(my::dev::DevSecretWriter::new(store, chain.clone(), schema)?)
                 }
-                (None, Secrets::VaultKv { .. }) => return Err(FfiError::config("secrets")),
+                (None, _) => return Err(FfiError::config("secrets")),
             };
             Provisioning::MySql(my::provisioning::MySqlProvisioning::new(
                 pool,
@@ -1085,9 +1128,17 @@ mod tests {
             "SLH-DSA",
         );
         refused(&|c| c["io"] = json!("native"), "sans-I/O");
+        // AWS Secrets Manager is available: without its environment, the missing region is reported.
         refused(
-            &|c| c["secrets"] = json!({"kind": "aws_secrets_manager", "env_prefix": "PQCA_AWS"}),
-            "not available",
+            &|c| {
+                c["secrets"] =
+                    json!({"kind": "aws_secrets_manager", "env_prefix": "PQCA_FFI_UNSET_AWS"})
+            },
+            "REGION is required",
+        );
+        refused(
+            &|c| c["secrets"] = json!({"kind": "aws_secrets_manager", "env_prefix": "PQCA_AWS", "name_prefix": "bad prefix"}),
+            "name_prefix",
         );
         // Vault KV is available: without its environment, the missing address is reported.
         refused(

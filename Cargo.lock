@@ -1490,6 +1490,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqc-agility-aws-client"
+version = "0.1.0"
+dependencies = [
+ "pqc-agility-aws-sigv4",
+ "rustls",
+ "serde_json",
+ "ureq",
+ "zeroize",
+]
+
+[[package]]
 name = "pqc-agility-aws-sigv4"
 version = "0.1.0"
 dependencies = [
@@ -1520,6 +1531,7 @@ dependencies = [
  "pqc-agility-core",
  "pqc-agility-provider-aws-lc",
  "pqc-agility-provider-rustcrypto",
+ "pqc-agility-secrets-aws",
  "pqc-agility-secrets-vault",
  "pqc-agility-store-mysql",
  "pqc-agility-store-postgres",
@@ -1532,10 +1544,9 @@ name = "pqc-agility-keywrap-awskms"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "pqc-agility-aws-sigv4",
+ "pqc-agility-aws-client",
  "pqc-agility-core",
  "pqc-agility-provider-aws-lc",
- "rustls",
  "serde_json",
  "ureq",
  "zeroize",
@@ -1623,6 +1634,18 @@ dependencies = [
  "subtle",
  "tokio",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "pqc-agility-secrets-aws"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "pqc-agility-aws-client",
+ "pqc-agility-core",
+ "pqc-agility-provider-aws-lc",
+ "serde_json",
  "zeroize",
 ]
 

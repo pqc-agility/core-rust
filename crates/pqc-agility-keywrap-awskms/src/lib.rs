@@ -11,14 +11,13 @@
 //!   KMS records encryption contexts in CloudTrail in plain text; they contain identifiers only.
 //! * **Least privilege:** the principal needs only `kms:Encrypt` and `kms:Decrypt` on the version's
 //!   key; a key policy condition on `kms:EncryptionContext:pqca-purpose` can restrict it further.
-//! * **Transport:** HTTPS only unless [`AwsKmsConfig::allow_plain_http`] is set (local emulators);
-//!   FIPS endpoints (`kms-fips.{region}.amazonaws.com`) on request; no redirects; size-limited
-//!   responses; a global timeout and bounded retries (server errors and throttling).
+//! * **Transport:** the shared [`pqc_agility_aws_client`] (HTTPS only unless `allow_plain_http`
+//!   is set for local emulators; hybrid post-quantum TLS; FIPS endpoints on request; no
+//!   redirects; size-limited responses; a global timeout and bounded retries).
 //! * **Blocking I/O:** call from a thread that may block (an asynchronous host uses the engine's
 //!   blocking form on its blocking pool).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -28,14 +27,11 @@ use pqc_agility_core::provider::KeyHandle;
 use pqc_agility_core::subject::{KekBinding, KeyWrapper};
 use zeroize::Zeroizing;
 
-pub use pqc_agility_aws_sigv4::{CredentialSource, Credentials, EnvCredentials};
-use pqc_agility_aws_sigv4::{SigningError, SigningRequest, amz_date, now_secs, sign_v4};
+use pqc_agility_aws_client::{AwsError, AwsJsonClient, KMS};
+pub use pqc_agility_aws_client::{CredentialSource, Credentials, EnvCredentials};
 
 /// `wrap_algorithm_name` recorded for keys wrapped by this adapter.
 pub const ALGORITHM: &str = "KMS-AWS";
-
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
-const SERVICE: &str = "kms";
 
 /// Failures (mapped to the uniform `CryptoError` at the port).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +65,19 @@ impl std::fmt::Display for AwsKmsError {
 
 impl std::error::Error for AwsKmsError {}
 
-impl From<SigningError> for AwsKmsError {
-    fn from(e: SigningError) -> Self {
+impl From<AwsError> for AwsKmsError {
+    fn from(e: AwsError) -> Self {
         match e {
-            SigningError::Credentials => Self::Credentials,
-            SigningError::Key | SigningError::Date => Self::Config("request signing"),
+            AwsError::Config(m) => Self::Config(m),
+            AwsError::Credentials => Self::Credentials,
+            AwsError::Unavailable => Self::Unavailable,
+            AwsError::Refused(kind)
+                if kind == "InvalidCiphertextException" || kind == "IncorrectKeyException" =>
+            {
+                Self::Rejected
+            }
+            AwsError::Refused(kind) => Self::Refused(kind),
+            AwsError::Malformed => Self::Malformed,
         }
     }
 }
@@ -88,75 +92,21 @@ impl From<AwsKmsError> for CryptoError {
     }
 }
 
-/// Settings. [`AwsKmsConfig::from_env`] reads them from the environment.
-#[derive(Debug, Clone)]
-pub struct AwsKmsConfig {
-    /// Region, e.g. `eu-west-2`.
-    pub region: String,
-    /// Endpoint override (e.g., a VPC endpoint or a local emulator); `None` uses the regional one.
-    pub endpoint: Option<String>,
-    /// Use the FIPS endpoint (`kms-fips.{region}.amazonaws.com`).
-    pub use_fips_endpoint: bool,
-    /// Timeout for one request.
-    pub timeout: Duration,
-    /// Additional attempts after a transport failure, throttling, or a 5xx response.
-    pub retries: u32,
-    /// Permit `http://` endpoints (local emulators only).
-    pub allow_plain_http: bool,
-}
-
-impl AwsKmsConfig {
-    /// Defaults: regional HTTPS endpoint, 5-second timeout, 2 retries.
-    pub fn new(region: impl Into<String>) -> Self {
-        Self {
-            region: region.into(),
-            endpoint: None,
-            use_fips_endpoint: false,
-            timeout: Duration::from_secs(5),
-            retries: 2,
-            allow_plain_http: false,
-        }
-    }
-
-    /// Reads `{prefix}_REGION` (required), `{prefix}_ENDPOINT`, `{prefix}_USE_FIPS` (`true`),
-    /// `{prefix}_TIMEOUT_MS`, `{prefix}_RETRIES`, `{prefix}_ALLOW_PLAIN_HTTP` (`true`), for example
-    /// with the prefix `PQCA_AWS_KMS`.
-    pub fn from_env(prefix: &str) -> Result<Self, AwsKmsError> {
-        let var = |name: &str| {
-            std::env::var(format!("{prefix}_{name}"))
-                .ok()
-                .filter(|v| !v.is_empty())
-        };
-        let mut c = Self::new(var("REGION").ok_or(AwsKmsError::Config("REGION is required"))?);
-        c.endpoint = var("ENDPOINT");
-        c.use_fips_endpoint = var("USE_FIPS").is_some_and(|v| v == "true");
-        if let Some(ms) = var("TIMEOUT_MS") {
-            c.timeout =
-                Duration::from_millis(ms.parse().map_err(|_| AwsKmsError::Config("TIMEOUT_MS"))?);
-        }
-        if let Some(r) = var("RETRIES") {
-            c.retries = r.parse().map_err(|_| AwsKmsError::Config("RETRIES"))?;
-        }
-        c.allow_plain_http = var("ALLOW_PLAIN_HTTP").is_some_and(|v| v == "true");
-        Ok(c)
-    }
-}
+/// Settings (the shared AWS client settings). [`AwsKmsConfig::from_env`] reads `{prefix}_REGION`
+/// (required), `{prefix}_ENDPOINT`, `{prefix}_USE_FIPS`, `{prefix}_TIMEOUT_MS`, `{prefix}_RETRIES`,
+/// and `{prefix}_ALLOW_PLAIN_HTTP`, for example with the prefix `PQCA_AWS_KMS`.
+pub type AwsKmsConfig = pqc_agility_aws_client::AwsConfig;
 
 /// The AWS KMS key-wrapping adapter.
 pub struct AwsKmsKeyWrapper {
-    agent: ureq::Agent,
-    endpoint: String,
-    host: String,
-    region: String,
-    retries: u32,
-    credentials: Arc<dyn CredentialSource>,
+    client: AwsJsonClient,
     chain: Arc<ProviderChain>,
 }
 
 impl std::fmt::Debug for AwsKmsKeyWrapper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AwsKmsKeyWrapper")
-            .field("endpoint", &self.endpoint)
+            .field("client", &self.client)
             .finish_non_exhaustive()
     }
 }
@@ -168,55 +118,8 @@ impl AwsKmsKeyWrapper {
         credentials: Arc<dyn CredentialSource>,
         chain: Arc<ProviderChain>,
     ) -> Result<Self, AwsKmsError> {
-        let region_ok = !config.region.is_empty()
-            && config
-                .region
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !region_ok {
-            return Err(AwsKmsError::Config("region"));
-        }
-        let endpoint = match &config.endpoint {
-            Some(e) => e.trim_end_matches('/').to_owned(),
-            None if config.use_fips_endpoint => {
-                format!("https://kms-fips.{}.amazonaws.com", config.region)
-            }
-            None => format!("https://kms.{}.amazonaws.com", config.region),
-        };
-        let plain_ok = config.allow_plain_http && endpoint.starts_with("http://");
-        if !(endpoint.starts_with("https://") || plain_ok) {
-            return Err(AwsKmsError::Config("endpoint must use https://"));
-        }
-        let host = endpoint
-            .split_once("://")
-            .map(|(_, rest)| rest.split('/').next().unwrap_or_default().to_owned())
-            .filter(|h| !h.is_empty())
-            .ok_or(AwsKmsError::Config("endpoint host"))?;
-        if config.timeout.is_zero() || config.retries > 10 {
-            return Err(AwsKmsError::Config(
-                "timeout must be positive and retries at most 10",
-            ));
-        }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .https_only(!config.allow_plain_http)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(config.timeout))
-            .user_agent("pqc-agility-keywrap-awskms")
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(tls_provider())
-                    .build(),
-            )
-            .build()
-            .into();
         Ok(Self {
-            agent,
-            endpoint,
-            host,
-            region: config.region.clone(),
-            retries: config.retries,
-            credentials,
+            client: AwsJsonClient::new(config, credentials, KMS, "pqc-agility-keywrap-awskms")?,
             chain,
         })
     }
@@ -227,87 +130,7 @@ impl AwsKmsKeyWrapper {
         action: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, AwsKmsError> {
-        let payload = Zeroizing::new(body.to_string());
-        let target = format!("TrentService.{action}");
-        let mut attempt: u32 = 0;
-        loop {
-            let creds = self.credentials.credentials()?;
-            let amz_date = amz_date(now_secs());
-            let mut headers: Vec<(String, String)> = vec![
-                ("content-type".into(), "application/x-amz-json-1.1".into()),
-                ("host".into(), self.host.clone()),
-                ("x-amz-date".into(), amz_date.clone()),
-                ("x-amz-target".into(), target.clone()),
-            ];
-            if let Some(t) = &creds.session_token {
-                headers.push(("x-amz-security-token".into(), t.as_str().to_owned()));
-            }
-            let authorization = sign_v4(&SigningRequest {
-                method: "POST",
-                path: "/",
-                query: "",
-                headers: &headers,
-                payload: payload.as_bytes(),
-                credentials: &creds,
-                region: &self.region,
-                service: SERVICE,
-                amz_date: &amz_date,
-            })?;
-            let mut req = self
-                .agent
-                .post(format!("{}/", self.endpoint))
-                .header("Authorization", authorization.as_str());
-            for (name, value) in &headers {
-                if name != "host" {
-                    req = req.header(name.as_str(), value.as_str());
-                }
-            }
-            let retryable = match req.send(payload.as_bytes()) {
-                Ok(mut resp) => {
-                    let status = resp.status().as_u16();
-                    let text = Zeroizing::new(
-                        resp.body_mut()
-                            .with_config()
-                            .limit(MAX_RESPONSE_BYTES)
-                            .read_to_string()
-                            .unwrap_or_default(),
-                    );
-                    let json: serde_json::Value =
-                        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-                    if (200..300).contains(&status) {
-                        return Ok(json);
-                    }
-                    let kind = json
-                        .get("__type")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or_default();
-                    let kind = kind.rsplit('#').next().unwrap_or(kind).to_owned();
-                    if kind == "InvalidCiphertextException" || kind == "IncorrectKeyException" {
-                        return Err(AwsKmsError::Rejected);
-                    }
-                    if status >= 500
-                        || kind.contains("Throttling")
-                        || kind == "KMSInternalException"
-                    {
-                        true
-                    } else {
-                        return Err(AwsKmsError::Refused(if kind.is_empty() {
-                            format!("HTTP {status}")
-                        } else {
-                            kind
-                        }));
-                    }
-                }
-                Err(_) => true,
-            };
-            if !retryable || attempt >= self.retries {
-                return Err(AwsKmsError::Unavailable);
-            }
-            attempt = attempt.saturating_add(1);
-            std::thread::sleep(Duration::from_millis(
-                100_u64.saturating_mul(u64::from(attempt)),
-            ));
-        }
+        Ok(self.client.call(action, body)?)
     }
 }
 
@@ -416,15 +239,17 @@ mod tests {
         assert_eq!(
             AwsKmsKeyWrapper::new(&c, creds.clone(), chain.clone())
                 .unwrap()
-                .endpoint,
+                .client
+                .endpoint(),
             "https://kms.eu-west-2.amazonaws.com"
         );
         c.use_fips_endpoint = true;
         assert_eq!(
             AwsKmsKeyWrapper::new(&c, creds.clone(), chain.clone())
                 .unwrap()
-                .host,
-            "kms-fips.eu-west-2.amazonaws.com"
+                .client
+                .endpoint(),
+            "https://kms-fips.eu-west-2.amazonaws.com"
         );
         c.endpoint = Some("http://127.0.0.1:8080".into());
         assert!(
@@ -435,32 +260,16 @@ mod tests {
         assert_eq!(
             AwsKmsKeyWrapper::new(&c, creds.clone(), chain.clone())
                 .unwrap()
-                .host,
-            "127.0.0.1:8080"
+                .client
+                .endpoint(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            AwsKmsError::from(AwsError::Refused("InvalidCiphertextException".into())),
+            AwsKmsError::Rejected
         );
         assert!(AwsKmsKeyWrapper::new(&AwsKmsConfig::new("EU WEST"), creds, chain).is_err());
         assert!(check_key_ref("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab").is_ok());
         assert!(check_key_ref("alias/x?y").is_err());
-    }
-}
-
-/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the hybrid
-/// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
-/// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
-/// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.
-fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-}
-
-#[cfg(test)]
-mod tls_tests {
-    #[test]
-    fn hybrid_post_quantum_key_exchange_is_preferred() {
-        let groups: Vec<_> = super::tls_provider()
-            .kx_groups
-            .iter()
-            .map(|g| g.name())
-            .collect();
-        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
     }
 }

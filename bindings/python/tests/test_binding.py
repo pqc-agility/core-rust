@@ -73,6 +73,7 @@ class WithoutDatabase(unittest.TestCase):
 
 
 HOST = os.environ.get("PQCA_TEST_PG_HOST")
+AWS_SM = os.environ.get("PQCA_TEST_AWS_SM_ENDPOINT")
 PORT = os.environ.get("PQCA_TEST_PG_PORT")
 
 
@@ -297,6 +298,45 @@ class ProductionProfileWithDynamicDatabaseUsers(unittest.TestCase):
         with self.assertRaises(PqcaError):
             with Engine(production("PQCA_PY_DRT", "no-such-role", service_name=service)) as engine:
                 engine.protect_field("patients", "mrn", [uuid7()], b"x", org_id=org)
+
+
+@unittest.skipUnless(HOST and PORT and AWS_SM, "PostgreSQL and the Secrets Manager emulator not set")
+class KeysInAwsSecretsManager(unittest.TestCase):
+    """Key material in AWS Secrets Manager (moto emulator, plain HTTP, so the development profile);
+    the production profile refuses a plain-HTTP endpoint."""
+
+    def test_keys_in_secrets_manager(self):
+        role_env("PQCA_PY_SPOL", "pqca_pol", "pol-test-only")
+        role_env("PQCA_PY_SPROV", "pqca_prov", "prov-test-only")
+        role_env("PQCA_PY_SRT", "pqca_rt", "rt-test-only")
+        os.environ.update({
+            "PQCA_PY_SM_REGION": "eu-west-2", "PQCA_PY_SM_ENDPOINT": AWS_SM,
+            "PQCA_PY_SM_ALLOW_PLAIN_HTTP": "true",
+            "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "emulator-only",
+        })
+        org, service = uuid7(), f"py-sm-{uuid7()[24:]}"
+
+        def with_sm(prefix: str, **extra) -> dict:
+            c = config(prefix, **extra)
+            c["secrets"] = {"kind": "aws_secrets_manager", "env_prefix": "PQCA_PY_SM", "name_prefix": "pqc-agility-ci/"}
+            return c
+
+        with self.assertRaises(PqcaError) as e:
+            Engine(dict(with_sm("PQCA_PY_SRT", service_name=service), profile="production"))
+        self.assertIn("plain HTTP", e.exception.message)
+
+        with Provisioning(with_sm("PQCA_PY_SPOL")) as admin:
+            admin.assign_profile("NIST_FIPS", "2026-01-01", actor(), org_id=org)
+        with Provisioning(with_sm("PQCA_PY_SPROV")) as prov:
+            prov.add_key_version("py-sm", actor(), org_id=org, ds_algorithm="ML-DSA-65")
+            prov.upsert_field_policy(
+                actor(), service_name=service, table_name="patients", column_name="mrn",
+                classification="sensitive", key_label="py-sm",
+            )
+        with Engine(with_sm("PQCA_PY_SRT", service_name=service)) as engine:
+            row = uuid7()
+            stored = engine.protect_field("patients", "mrn", [row], b"MRN-0001", org_id=org)
+            self.assertEqual(engine.open_field("patients", "mrn", [row], stored), b"MRN-0001")
 
 
 if __name__ == "__main__":
