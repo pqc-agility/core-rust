@@ -86,6 +86,9 @@ pub enum Reason {
     PolicyNotSupported,
     /// Reading the input or writing the output stream failed.
     IoFailed,
+    /// The data subject was erased for this key label (tombstone); new subject keys are refused
+    /// until the application reinstates the identifier.
+    SubjectErased,
 }
 
 /// The uniform error of every core operation. Its `Display` form is always the public code.

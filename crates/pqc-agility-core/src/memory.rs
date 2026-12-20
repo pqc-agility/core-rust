@@ -37,6 +37,7 @@ struct Inner {
     replay_ids: HashMap<(String, &'static str, String), u64>,
     sequences: HashMap<(String, &'static str, String, u64), u64>,
     subject_keys: HashMap<(Option<String>, String, String), WrappedSubjectKey>,
+    tombstones: std::collections::HashSet<(Option<String>, String, String)>,
 }
 
 /// In-memory store implementing [`KeyMetadataRepository`], [`SecretKeyStore`], and [`FieldPolicyRepository`].
@@ -661,5 +662,46 @@ impl DataSubjectKeyRepository for MemoryStore {
                 && key_label.is_none_or(|l| k.key_label == l))
         });
         Ok(u64::try_from(before.saturating_sub(i.subject_keys.len())).unwrap_or(u64::MAX))
+    }
+    fn is_tombstoned(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<bool> {
+        Ok(self.inner().tombstones.contains(&(
+            org_id.map(Into::into),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+        )))
+    }
+
+    fn tombstone(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+        _tombstone_id: &str,
+    ) -> StoreResult<()> {
+        self.inner().tombstones.insert((
+            org_id.map(Into::into),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+        ));
+        Ok(())
+    }
+
+    fn reinstate(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<u64> {
+        let removed = self.inner().tombstones.remove(&(
+            org_id.map(Into::into),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+        ));
+        Ok(u64::from(removed))
     }
 }

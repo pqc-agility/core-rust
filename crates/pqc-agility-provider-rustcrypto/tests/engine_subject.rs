@@ -244,8 +244,19 @@ fn erasure_and_cache_lifetime() {
         Reason::KeyNotFound
     );
 
-    // A new write after erasure creates a new key. Old values name the erased key's identifier,
-    // so they fail verification instead of decrypting to wrong plaintext under the new key.
+    // The erased identifier is tombstoned: no new subject key until the application reinstates it.
+    assert_eq!(
+        reason(writer.protect_subject_field(&ctx(ROW_A), b"2000-01-01", ALICE, Some(ORG))),
+        Reason::SubjectErased
+    );
+    assert_eq!(
+        writer
+            .reinstate_data_subject(Some(ORG), ALICE, LABEL)
+            .unwrap(),
+        1
+    );
+    // After reinstatement a new write creates a new key. Old values name the erased key's
+    // identifier, so they fail verification instead of decrypting to wrong plaintext.
     let fresh = writer
         .protect_subject_field(&ctx(ROW_A), b"2000-01-01", ALICE, Some(ORG))
         .unwrap();

@@ -93,6 +93,28 @@ pub trait DataSubjectKeyRepository: Send + Sync {
         data_subject_id: &str,
         key_label: Option<&str>,
     ) -> StoreResult<u64>;
+    /// Whether the identifier was erased for a label and not reinstated.
+    fn is_tombstoned(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<bool>;
+    /// Records an erasure tombstone (keeps the surrogate identifier, refuses new subject keys).
+    fn tombstone(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+        tombstone_id: &str,
+    ) -> StoreResult<()>;
+    /// Lifts the tombstone of a label (the application explicitly reinstates the identifier).
+    fn reinstate(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<u64>;
 }
 
 /// The KEK of a purpose key version.

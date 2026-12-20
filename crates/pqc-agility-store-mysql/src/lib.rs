@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub mod dev;
+pub mod erasure;
 pub mod policy;
 pub mod provisioning;
 mod time;
@@ -266,6 +267,9 @@ struct Sql {
     dsk_hold: String,
     dsk_defer: String,
     dsk_delete: String,
+    tomb_check: String,
+    tomb_insert: String,
+    tomb_reinstate: String,
 }
 
 impl Sql {
@@ -394,6 +398,18 @@ impl Sql {
                 "UPDATE {s}.data_subject_keys SET status = 'erasure_deferred', \
                  last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
                  WHERE org_id <=> ? AND data_subject_id = ?"
+            ),
+            tomb_check: format!(
+                "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? \
+                 AND reinstated_datetime IS NULL LIMIT 1"
+            ),
+            tomb_insert: format!(
+                "INSERT INTO {k}.data_subject_tombstones (tombstone_id, org_id, data_subject_id, key_label, erased_datetime, \
+                 created_by_sm_memb_id) VALUES (?, ?, ?, ?, ?, ?)"
+            ),
+            tomb_reinstate: format!(
+                "UPDATE {k}.data_subject_tombstones SET reinstated_datetime = ?, reinstated_by_sm_memb_id = ? \
+                 WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? AND reinstated_datetime IS NULL"
             ),
             dsk_delete: format!(
                 "DELETE FROM {s}.data_subject_keys WHERE org_id <=> ? AND data_subject_id = ? \
@@ -1051,6 +1067,50 @@ impl DataSubjectKeyRepository for MySqlStore {
         .map_err(db)?;
         Ok(c.affected_rows())
     }
+    fn is_tombstoned(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<bool> {
+        let row: Option<u8> = self
+            .conn()?
+            .exec_first(&self.sql.tomb_check, (org_id, data_subject_id, key_label))
+            .map_err(db)?;
+        Ok(row.is_some())
+    }
+
+    fn tombstone(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+        tombstone_id: &str,
+    ) -> StoreResult<()> {
+        let (now, _, actor) = self.audit_now();
+        self.conn()?
+            .exec_drop(
+                &self.sql.tomb_insert,
+                (tombstone_id, org_id, data_subject_id, key_label, now, actor),
+            )
+            .map_err(db)
+    }
+
+    fn reinstate(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> StoreResult<u64> {
+        let (now, _, actor) = self.audit_now();
+        let mut c = self.conn()?;
+        c.exec_drop(
+            &self.sql.tomb_reinstate,
+            (now, actor, org_id, data_subject_id, key_label),
+        )
+        .map_err(db)?;
+        Ok(c.affected_rows())
+    }
 }
 
 #[cfg(test)]
@@ -1065,6 +1125,7 @@ mod tests {
             ("dev.rs", include_str!("dev.rs")),
             ("provisioning.rs", include_str!("provisioning.rs")),
             ("policy.rs", include_str!("policy.rs")),
+            ("erasure.rs", include_str!("erasure.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             for forbidden in [

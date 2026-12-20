@@ -1540,6 +1540,19 @@ impl AsyncEngine {
             Err(e) => return Err(e),
         }
         let ports = self.subject_ports()?;
+        // An erased identifier gets no new key until the application reinstates it.
+        if ports
+            .keys
+            .is_tombstoned(
+                current.org_id.as_deref(),
+                data_subject_id,
+                &current.key_label,
+            )
+            .await
+            .map_err(store)?
+        {
+            return fail(Reason::SubjectErased);
+        }
         let kek_ref = self.kek_ref(current, true).await?;
         let provider = match self.resolver.chain.resolve(cipher)? {
             Resolution::Direct(i) => self
@@ -1691,9 +1704,11 @@ impl AsyncEngine {
             .map_err(store)
     }
 
-    /// Erases a data subject (Section 9.8): deletes the wrapped subject keys and evicts them from
-    /// this engine's cache, or defers while a legal hold applies. Other processes drop cached keys
-    /// within the key-cache lifetime.
+    /// Erases a data subject (Section 9.8): deletes the wrapped subject keys, writes a tombstone per
+    /// label, and evicts the keys from this engine's cache, or defers while a legal hold applies.
+    /// Other processes drop cached keys within the key-cache lifetime. Retention constraints are
+    /// not consulted here; deployments with retention use the erasure service, which applies them
+    /// per label.
     pub async fn erase_data_subject(
         &self,
         org_id: Option<&str>,
@@ -1721,9 +1736,32 @@ impl AsyncEngine {
             .delete(org_id, data_subject_id, None)
             .await
             .map_err(store)?;
+        for label in keys.iter().map(|k| k.key_label.as_str()) {
+            let id = self.new_uuid_v7()?;
+            ports
+                .keys
+                .tombstone(org_id, data_subject_id, label, &id)
+                .await
+                .map_err(store)?;
+        }
         self.subject_cache()
             .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
         Ok(ErasureOutcome::Executed { deleted })
+    }
+
+    /// Lifts the erasure tombstone of a label so the identifier can receive a new subject key (an
+    /// explicit application decision, e.g. a returning customer keeping the same identifier).
+    pub async fn reinstate_data_subject(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> CoreResult<u64> {
+        self.subject_ports()?
+            .keys
+            .reinstate(org_id, data_subject_id, key_label)
+            .await
+            .map_err(store)
     }
 
     /// Re-wraps up to `limit` subject keys of a label under the current version's KEK after
@@ -1992,6 +2030,19 @@ impl Engine {
         data_subject_id: &str,
     ) -> CoreResult<ErasureOutcome> {
         block_on(self.inner.erase_data_subject(org_id, data_subject_id))
+    }
+
+    /// See [`AsyncEngine::reinstate_data_subject`].
+    pub fn reinstate_data_subject(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        key_label: &str,
+    ) -> CoreResult<u64> {
+        block_on(
+            self.inner
+                .reinstate_data_subject(org_id, data_subject_id, key_label),
+        )
     }
 
     /// See [`AsyncEngine::rewrap_subject_keys`].

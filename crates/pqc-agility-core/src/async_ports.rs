@@ -216,6 +216,28 @@ pub trait AsyncDataSubjectKeyRepository: Send + Sync {
         data_subject_id: &'a str,
         key_label: Option<&'a str>,
     ) -> PortFuture<'a, u64>;
+    /// See [`DataSubjectKeyRepository::is_tombstoned`].
+    fn is_tombstoned<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+    ) -> PortFuture<'a, bool>;
+    /// See [`DataSubjectKeyRepository::tombstone`].
+    fn tombstone<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+        tombstone_id: &'a str,
+    ) -> PortFuture<'a, ()>;
+    /// See [`DataSubjectKeyRepository::reinstate`].
+    fn reinstate<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+    ) -> PortFuture<'a, u64>;
 }
 
 /// Asynchronous `IKeyWrapper` (KMS adapters implement it natively).
@@ -472,6 +494,34 @@ impl<T: DataSubjectKeyRepository + ?Sized> AsyncDataSubjectKeyRepository for Inl
         key_label: Option<&'a str>,
     ) -> PortFuture<'a, u64> {
         ready(self.0.delete(org_id, data_subject_id, key_label))
+    }
+    fn is_tombstoned<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+    ) -> PortFuture<'a, bool> {
+        ready(self.0.is_tombstoned(org_id, data_subject_id, key_label))
+    }
+    fn tombstone<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+        tombstone_id: &'a str,
+    ) -> PortFuture<'a, ()> {
+        ready(
+            self.0
+                .tombstone(org_id, data_subject_id, key_label, tombstone_id),
+        )
+    }
+    fn reinstate<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+    ) -> PortFuture<'a, u64> {
+        ready(self.0.reinstate(org_id, data_subject_id, key_label))
     }
 }
 
@@ -795,6 +845,47 @@ impl<T: DataSubjectKeyRepository + ?Sized + 'static> AsyncDataSubjectKeyReposito
     ) -> PortFuture<'a, u64> {
         let (o, d, l) = (own(org_id), data_subject_id.to_owned(), own(key_label));
         self.run(move |s| s.delete(o.as_deref(), &d, l.as_deref()))
+    }
+    fn is_tombstoned<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+    ) -> PortFuture<'a, bool> {
+        let (o, d, l) = (
+            own(org_id),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+        );
+        self.run(move |s| s.is_tombstoned(o.as_deref(), &d, &l))
+    }
+    fn tombstone<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+        tombstone_id: &'a str,
+    ) -> PortFuture<'a, ()> {
+        let (o, d, l, t) = (
+            own(org_id),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+            tombstone_id.to_owned(),
+        );
+        self.run(move |s| s.tombstone(o.as_deref(), &d, &l, &t))
+    }
+    fn reinstate<'a>(
+        &'a self,
+        org_id: Option<&'a str>,
+        data_subject_id: &'a str,
+        key_label: &'a str,
+    ) -> PortFuture<'a, u64> {
+        let (o, d, l) = (
+            own(org_id),
+            data_subject_id.to_owned(),
+            key_label.to_owned(),
+        );
+        self.run(move |s| s.reinstate(o.as_deref(), &d, &l))
     }
 }
 
