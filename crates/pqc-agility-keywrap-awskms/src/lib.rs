@@ -203,6 +203,11 @@ impl AwsKmsKeyWrapper {
             .max_redirects(0)
             .timeout_global(Some(config.timeout))
             .user_agent("pqc-agility-keywrap-awskms")
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(tls_provider())
+                    .build(),
+            )
             .build()
             .into();
         Ok(Self {
@@ -436,5 +441,26 @@ mod tests {
         assert!(AwsKmsKeyWrapper::new(&AwsKmsConfig::new("EU WEST"), creds, chain).is_err());
         assert!(check_key_ref("arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab").is_ok());
         assert!(check_key_ref("alias/x?y").is_err());
+    }
+}
+
+/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the hybrid
+/// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
+/// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
+/// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+#[cfg(test)]
+mod tls_tests {
+    #[test]
+    fn hybrid_post_quantum_key_exchange_is_preferred() {
+        let groups: Vec<_> = super::tls_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
     }
 }

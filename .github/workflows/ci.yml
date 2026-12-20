@@ -125,7 +125,7 @@ jobs:
           docker run -d --name pqca-mysql -e MYSQL_ROOT_PASSWORD="$PW" -p 13306:3306 mysql:8.4
           # Wait for the final server on TCP (the initialization server listens on the socket only).
           for i in $(seq 1 90); do docker exec pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
-          for f in spec/schema/mysql/0*.sql spec/policy-packs/core/2026.12.3/pack.mysql.sql ci/mysql-test-users.sql; do
+          for f in spec/schema/mysql/0*.sql spec/policy-packs/core/2026.12.4/pack.mysql.sql ci/mysql-test-users.sql; do
             docker exec -i pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" < "$f"
           done
       - uses: dtolnay/rust-toolchain@stable
@@ -149,7 +149,7 @@ jobs:
           for i in $(seq 1 90); do docker exec pqca-mariadb mariadb -h127.0.0.1 -uroot -p"$PW" -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           # MariaDB writes SET DEFAULT ROLE ... FOR user (MySQL: TO user).
           sed 's/^SET DEFAULT ROLE \(.*\) TO /SET DEFAULT ROLE \1 FOR /' ci/mysql-test-users.sql > /tmp/mariadb-test-users.sql
-          for f in spec/schema/mariadb/0*.sql spec/policy-packs/core/2026.12.3/pack.mysql.sql /tmp/mariadb-test-users.sql; do
+          for f in spec/schema/mariadb/0*.sql spec/policy-packs/core/2026.12.4/pack.mysql.sql /tmp/mariadb-test-users.sql; do
             docker exec -i pqca-mariadb mariadb -h127.0.0.1 -uroot -p"$PW" < "$f"
           done
       - uses: dtolnay/rust-toolchain@stable
@@ -171,7 +171,7 @@ jobs:
           echo "::add-mask::$PW"
           docker run -d --name pqca-postgres -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=pqca -p 15432:5432 postgres:19.0
           for i in $(seq 1 90); do docker exec pqca-postgres env PGPASSWORD="$PW" psql -h127.0.0.1 -U postgres -d pqca -c "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
-          for f in spec/schema/postgresql/0*.sql spec/policy-packs/core/2026.12.3/pack.postgresql.sql ci/postgres-test-users.sql; do
+          for f in spec/schema/postgresql/0*.sql spec/policy-packs/core/2026.12.4/pack.postgresql.sql ci/postgres-test-users.sql; do
             docker exec -i pqca-postgres env PGPASSWORD="$PW" psql -q -v ON_ERROR_STOP=1 -h127.0.0.1 -U postgres -d pqca < "$f"
           done
       - uses: dtolnay/rust-toolchain@stable

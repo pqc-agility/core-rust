@@ -905,3 +905,139 @@ fn policy_checks_and_findings() {
         );
     }
 }
+
+#[test]
+fn security_categories_and_profile_minimums() {
+    use pqc_agility_core::policy::{
+        FindingType, KeyVersionUse, PolicyError, PolicySnapshot, nist_security_category,
+        registry_algorithm_type,
+    };
+    let doc = load("policy-resolution-v1.json");
+    let pack_path = spec_dir().join(doc["pack"]["path"].as_str().unwrap());
+    let snap =
+        PolicySnapshot::from_pack_json(&std::fs::read_to_string(pack_path).unwrap()).unwrap();
+    let today = "2026-12-20";
+
+    // The core's table matches the registry (as published in the vectors).
+    let cases = doc["security_category_cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 29);
+    for c in cases {
+        let alg = c["algorithm"].as_str().unwrap();
+        let expected = c["nist_security_category"]
+            .as_u64()
+            .map(|v| u8::try_from(v).unwrap());
+        assert_eq!(nist_security_category(alg), expected, "{alg}");
+        assert_eq!(
+            registry_algorithm_type(alg),
+            Some(c["algorithm_type"].as_str().unwrap()),
+            "{alg}"
+        );
+    }
+    for (name, minimum) in doc["profile_minimums"].as_object().unwrap() {
+        assert_eq!(
+            u64::from(snap.profile(name).unwrap().minimum_security_category),
+            minimum.as_u64().unwrap(),
+            "{name}"
+        );
+    }
+
+    // The floor: for each minimum, an algorithm is refused for its category exactly when the
+    // vectors say it does not meet the minimum (other refusals, e.g. not enabled, are separate).
+    let mut probe = snap.profile("NIST_FIPS").unwrap().clone();
+    for c in cases {
+        probe
+            .enabled
+            .insert(c["algorithm"].as_str().unwrap().to_owned());
+    }
+    probe.minimum_security_category = 1;
+    let otherwise_permitted: Vec<&str> = cases
+        .iter()
+        .map(|c| c["algorithm"].as_str().unwrap())
+        .filter(|alg| snap.check_new_key(&[&probe], alg, today).is_ok())
+        .collect();
+    assert!(otherwise_permitted.contains(&"SLH-DSA-SHA2-128s"));
+    for minimum in [1u8, 3, 5] {
+        probe.minimum_security_category = minimum;
+        for c in cases {
+            let alg = c["algorithm"].as_str().unwrap();
+            if !otherwise_permitted.contains(&alg) {
+                continue;
+            }
+            let meets = c["meets_minimum"][minimum.to_string()].as_bool().unwrap();
+            let below = matches!(
+                snap.check_new_key(&[&probe], alg, today),
+                Err(PolicyError::BelowMinimumCategory { .. })
+            );
+            assert_eq!(below, !meets, "{alg} at minimum {minimum}");
+        }
+    }
+
+    // Preloaded profiles: Category 1 SLH-DSA is disabled; a profile that enables it while
+    // keeping the minimum gets the category refusal.
+    let nist = snap.profile("NIST_FIPS").unwrap();
+    assert!(!nist.enabled.contains("SLH-DSA-SHA2-128s"));
+    let mut enabled_128s = nist.clone();
+    enabled_128s.enabled.insert("SLH-DSA-SHA2-128s".into());
+    assert!(matches!(
+        snap.check_new_key(&[&enabled_128s], "SLH-DSA-SHA2-128s", today),
+        Err(PolicyError::BelowMinimumCategory {
+            category: 1,
+            minimum: 3,
+            ..
+        })
+    ));
+    enabled_128s.minimum_security_category = 1;
+    snap.check_new_key(&[&enabled_128s], "SLH-DSA-SHA2-128s", today)
+        .unwrap();
+
+    // With several profiles, the highest minimum applies.
+    let mut cat5 = nist.clone();
+    cat5.name = "CAT5".into();
+    cat5.minimum_security_category = 5;
+    snap.check_new_key(&[nist], "ML-KEM-768", today).unwrap();
+    assert!(
+        matches!(snap.check_new_key(&[nist, &cat5], "ML-KEM-768", today), Err(PolicyError::BelowMinimumCategory { profile, .. }) if profile == "CAT5")
+    );
+    snap.check_new_key(&[nist, &cat5], "ML-KEM-1024", today)
+        .unwrap();
+    snap.check_new_key(&[&cat5], "HMAC-SHA512", today).unwrap();
+
+    // Findings: a key version below the minimum, and enabled algorithms below it.
+    let keys = [KeyVersionUse {
+        org_id: None,
+        key_label: "customer-pii".into(),
+        key_version: 2,
+        algorithms: vec![
+            "AES-256-CTR".into(),
+            "ML-DSA-65".into(),
+            "HMAC-SHA512".into(),
+        ],
+    }];
+    let findings = snap.evaluate(&[&cat5], today, &keys);
+    let below: Vec<_> = findings
+        .iter()
+        .filter(|f| f.finding_type == FindingType::BelowMinimumSecurityCategory)
+        .collect();
+    assert!(
+        below
+            .iter()
+            .any(|f| f.key_label.as_deref() == Some("customer-pii")
+                && f.algorithm.as_deref() == Some("ML-DSA-65"))
+    );
+    assert!(!below.iter().any(|f| f.key_label.is_some()
+        && matches!(f.algorithm.as_deref(), Some("AES-256-CTR" | "HMAC-SHA512"))));
+    assert!(
+        below
+            .iter()
+            .any(|f| f.key_label.is_none() && f.algorithm.as_deref() == Some("ML-KEM-768"))
+    );
+    assert_eq!(
+        FindingType::BelowMinimumSecurityCategory.as_str(),
+        "below_minimum_security_category"
+    );
+    assert!(
+        snap.evaluate(&[nist], today, &keys)
+            .iter()
+            .all(|f| f.finding_type != FindingType::BelowMinimumSecurityCategory)
+    );
+}

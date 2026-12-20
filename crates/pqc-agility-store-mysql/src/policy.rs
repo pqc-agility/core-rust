@@ -118,10 +118,10 @@ pub fn load_snapshot(conn: &mut impl Queryable, k: &str) -> ProvisioningResult<P
         )
         .collect();
 
-    let profile_rows: Vec<(String, String, u32, bool)> = conn
+    let profile_rows: Vec<(String, String, u32, bool, u8)> = conn
         .exec(
             format!(
-                "SELECT profile_id, profile_name, planning_lead_time_months, require_validated_module \
+                "SELECT profile_id, profile_name, planning_lead_time_months, require_validated_module, minimum_security_category \
                  FROM {k}.crypto_policy_profiles WHERE status = 'active'"
             ),
             (),
@@ -156,7 +156,7 @@ pub fn load_snapshot(conn: &mut impl Queryable, k: &str) -> ProvisioningResult<P
         .map_err(dbe)?;
     let profiles = profile_rows
         .into_iter()
-        .map(|(id, name, lead, validated)| Profile {
+        .map(|(id, name, lead, validated, minimum)| Profile {
             publications: followed
                 .iter()
                 .filter(|(p, _)| *p == id)
@@ -176,6 +176,7 @@ pub fn load_snapshot(conn: &mut impl Queryable, k: &str) -> ProvisioningResult<P
             name,
             planning_lead_time_months: lead,
             require_validated_module: validated,
+            minimum_security_category: minimum,
         })
         .collect();
     Ok(PolicySnapshot {

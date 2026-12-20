@@ -793,3 +793,82 @@ fn validated_module_findings_from_the_provider_inventory() {
     admin.evaluate_policy(&today, &who).unwrap();
     assert_eq!((e.count(deployment, &service), e.count(keys, &org)), (1, 3));
 }
+
+#[test]
+fn minimum_security_category_governs_new_keys_and_evaluation() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, who) = (uuid(), actor());
+    let admin = e.policy_admin();
+    let p = e.dev();
+
+    // A tenant profile with minimum category 5, following NIST IR 8547 and enabling ML-DSA-65
+    // (Category 3) and ML-DSA-87 (Category 5).
+    let name = format!("CAT5_{}", &uuid()[..8]).to_uppercase();
+    let profile_id = uuid();
+    let mut conn = e.pol_pool.get_conn().unwrap();
+    conn.exec_drop(
+        "INSERT INTO security_keys.crypto_policy_profiles (profile_id, profile_name, minimum_security_category, created_datetime, created_datetime_epoch, created_by_sm_memb_id) \
+         VALUES (?, ?, 5, UTC_TIMESTAMP(6), 0, ?)",
+        (&profile_id, &name, &who.actor_id),
+    )
+    .unwrap();
+    conn.exec_drop(
+        "INSERT INTO security_keys.crypto_policy_profile_publications (profile_id, publication_id, created_datetime, created_by_sm_memb_id) \
+         SELECT ?, publication_id, UTC_TIMESTAMP(6), ? FROM security_keys.policy_publications WHERE short_ref IN ('NIST IR 8547', 'FIPS 204')",
+        (&profile_id, &who.actor_id),
+    )
+    .unwrap();
+    conn.exec_drop(
+        "INSERT INTO security_keys.crypto_policy_profile_algorithm_settings (profile_id, algorithm_id, enabled, last_updated_datetime, last_updated_datetime_epoch, last_updated_by_sm_memb_id) \
+         SELECT ?, algorithm_id, 1, UTC_TIMESTAMP(6), 0, ? FROM security_keys.crypto_algorithm_registry \
+         WHERE algorithm_name IN ('AES-256-CTR', 'ML-DSA-65', 'ML-DSA-87', 'HMAC-SHA512')",
+        (&profile_id, &who.actor_id),
+    )
+    .unwrap();
+    admin
+        .assign_profile(
+            &AssignmentSubject::Tenant(org.clone()),
+            &name,
+            "2026-01-01",
+            &who,
+        )
+        .unwrap();
+
+    // ML-DSA-65 is refused for its category; ML-DSA-87 is accepted.
+    let mut req = request(&org, "cat5-records");
+    let refused = p.add_key_version(&req, &who);
+    assert!(
+        matches!(&refused, Err(ProvisioningError::Policy(m)) if m.contains("ML-DSA-65") && m.contains("category 3")),
+        "{refused:?}"
+    );
+    req.ds_algorithm = "ML-DSA-87".into();
+    assert_eq!(p.add_key_version(&req, &who).unwrap().key_version, 1);
+
+    // A Category 3 key created outside the check is reported, and so is the enabled ML-DSA-65.
+    let dev = pqc_agility_store_mysql::dev::DevProvisioner::new(
+        e.prov_pool.clone(),
+        "security_keys",
+        "0190f1a2-0000-7000-8000-000000000001",
+        e.prov_secrets.clone(),
+        e.chain.clone(),
+    )
+    .unwrap();
+    let spec = pqc_agility_core::memory::KeySetSpec {
+        cipher: "AES-256-CTR".into(),
+        kem: None,
+        ds_algorithm: "ML-DSA-65".into(),
+        blind_index: None,
+        subject_kek: false,
+    };
+    dev.provision(&b(&org, "cat3-legacy", 1), &spec).unwrap();
+    admin.evaluate_policy("2026-12-20", &who).unwrap();
+    let key = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'cat3-legacy' AND finding_type = 'below_minimum_security_category'";
+    assert_eq!(e.count(key, &org), 1);
+    let enabled = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE profile_id = ? AND key_label IS NULL AND finding_type = 'below_minimum_security_category'";
+    assert_eq!(e.count(enabled, &profile_id), 1);
+    let none = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'cat5-records' AND finding_type = 'below_minimum_security_category'";
+    assert_eq!(e.count(none, &org), 0);
+}

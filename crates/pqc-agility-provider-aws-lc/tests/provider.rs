@@ -531,7 +531,7 @@ fn unsupported_algorithms_are_reported() {
 
 #[test]
 fn startup_capability_check_against_the_nist_fips_profile() {
-    let pack = spec("policy-packs/core/2026.12.3/pack.json");
+    let pack = spec("policy-packs/core/2026.12.4/pack.json");
     let enabled: Vec<String> = pack["algorithm_setting_sets"]["nist_default"]["enabled"]
         .as_array()
         .unwrap()
@@ -544,8 +544,9 @@ fn startup_capability_check_against_the_nist_fips_profile() {
     let report = chain.check(&enabled_refs);
     let unresolved: BTreeSet<&str> = report.unresolved.iter().map(|(a, _)| a.as_str()).collect();
     // aws-lc-rs alone cannot serve these; the chain needs a second backend (e.g., RustCrypto).
+    // SLH-DSA-SHA2-128s (Category 1) is disabled by default from pack 2026.12.4.
+    assert!(!enabled_refs.contains(&"SLH-DSA-SHA2-128s"));
     let mut expected: BTreeSet<&str> = [
-        "SLH-DSA-SHA2-128s",
         "SLH-DSA-SHA2-192s",
         "SLH-DSA-SHA2-256s",
         "KMAC256",

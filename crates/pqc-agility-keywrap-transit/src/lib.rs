@@ -219,7 +219,8 @@ impl TransitKeyWrapper {
                 "timeout must be positive and retries at most 10",
             ));
         }
-        let mut tls = ureq::tls::TlsConfig::builder();
+        let mut tls =
+            ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(tls_provider());
         if let Some(path) = &config.ca_file {
             let pem =
                 std::fs::read(path).map_err(|_| TransitError::Config("CA_FILE unreadable"))?;
@@ -439,5 +440,26 @@ mod tests {
         ] {
             assert!(w.endpoint(bad, "encrypt").is_err(), "{bad}");
         }
+    }
+}
+
+/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the hybrid
+/// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
+/// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
+/// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+#[cfg(test)]
+mod tls_tests {
+    #[test]
+    fn hybrid_post_quantum_key_exchange_is_preferred() {
+        let groups: Vec<_> = super::tls_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
     }
 }

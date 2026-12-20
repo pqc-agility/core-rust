@@ -554,7 +554,7 @@ fn interoperates_with_rustcrypto() {
 // ----------------------------------------------------------------------------- provider chain
 
 fn nist_default() -> Vec<String> {
-    spec("policy-packs/core/2026.12.3/pack.json")["algorithm_setting_sets"]["nist_default"]["enabled"]
+    spec("policy-packs/core/2026.12.4/pack.json")["algorithm_setting_sets"]["nist_default"]["enabled"]
         .as_array()
         .unwrap()
         .iter()

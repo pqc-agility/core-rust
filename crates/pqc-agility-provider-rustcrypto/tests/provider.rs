@@ -336,7 +336,7 @@ fn conformance_vectors() {
 
 #[test]
 fn two_provider_chain_serves_the_full_nist_profile() {
-    let pack = spec("policy-packs/core/2026.12.3/pack.json");
+    let pack = spec("policy-packs/core/2026.12.4/pack.json");
     let enabled: Vec<String> = pack["algorithm_setting_sets"]["nist_default"]["enabled"]
         .as_array()
         .unwrap()

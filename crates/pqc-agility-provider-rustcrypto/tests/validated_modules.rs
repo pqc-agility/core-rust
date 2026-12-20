@@ -24,7 +24,7 @@ fn snapshot() -> PolicySnapshot {
     let dir = std::env::var_os("PQCA_SPEC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec"));
-    let pack = dir.join("policy-packs/core/2026.12.3/pack.json");
+    let pack = dir.join("policy-packs/core/2026.12.4/pack.json");
     PolicySnapshot::from_pack_json(&std::fs::read_to_string(pack).unwrap()).unwrap()
 }
 

@@ -11,10 +11,78 @@
 //!   publications that address the algorithm (`approved` < `acceptable` < `approved_hybrid_only`
 //!   < `legacy_use` < `deprecated` < `disallowed`); the earliest milestone wins.
 //! * **New key versions** need an algorithm that every assigned profile enables and whose
-//!   effective status is `approved` or `acceptable` under each.
+//!   effective status is `approved` or `acceptable` under each, and whose NIST security category
+//!   reaches each profile's minimum ([`nist_security_category`], Blueprint Section 7.7).
 //! * **Severity** follows the deciding publication's legal force (Section 7.5).
 
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Registry algorithms with their type and NIST IR 8547 security category (Tables 1-8), as in
+/// `crypto_algorithm_registry` (`schema/mysql/05_seed_algorithm_registry.sql`; checked against the
+/// conformance vectors). Hybrids and composites take their post-quantum component's category;
+/// hashes their collision category; classical algorithms, MACs, and KDFs have none.
+const REGISTRY_CATEGORIES: &[(&str, &str, Option<u8>)] = &[
+    ("AES-256-CTR", "cipher", Some(5)),
+    ("XCHACHA20", "cipher", None),
+    ("ML-KEM-768", "kem", Some(3)),
+    ("ML-KEM-1024", "kem", Some(5)),
+    ("X25519", "kem", None),
+    ("X25519MLKEM768", "kem", Some(3)),
+    ("X-WING", "kem", Some(3)),
+    ("HQC-KEM", "kem", None),
+    ("ML-DSA-65", "signature", Some(3)),
+    ("ML-DSA-87", "signature", Some(5)),
+    ("SLH-DSA-SHA2-128s", "signature", Some(1)),
+    ("SLH-DSA-SHA2-192s", "signature", Some(3)),
+    ("SLH-DSA-SHA2-256s", "signature", Some(5)),
+    ("Ed25519", "signature", None),
+    ("Ed448", "signature", None),
+    ("ECDSA-P384", "signature", None),
+    ("RSA-4096", "signature", None),
+    ("MLDSA65-Ed25519-SHA512", "signature", Some(3)),
+    ("MLDSA87-ECDSA-P384-SHA512", "signature", Some(5)),
+    ("MLDSA87-Ed448-SHAKE256", "signature", Some(5)),
+    ("HMAC-SHA256", "mac", None),
+    ("HMAC-SHA384", "mac", None),
+    ("HMAC-SHA512", "mac", None),
+    ("KMAC256", "mac", None),
+    ("HKDF-SHA-256", "kdf", None),
+    ("AES-256-KW", "key_wrap", Some(5)),
+    ("SHA-512", "hash", Some(5)),
+    ("SHA-384", "hash", Some(4)),
+    ("SHA-256", "hash", Some(2)),
+];
+
+/// Algorithm types a profile's minimum security category applies to (Blueprint Section 7.7).
+const FLOORED_TYPES: &[&str] = &["cipher", "kem", "signature", "key_wrap"];
+
+/// The minimum security category of a profile that does not declare one.
+pub const DEFAULT_MINIMUM_SECURITY_CATEGORY: u8 = 3;
+
+/// The NIST IR 8547 security category (1-5) of a registry algorithm, or `None` when NIST assigns
+/// none (classical, MAC, KDF, not NIST-standardized) or the algorithm is not in the registry.
+pub fn nist_security_category(algorithm: &str) -> Option<u8> {
+    REGISTRY_CATEGORIES
+        .iter()
+        .find(|(n, _, _)| *n == algorithm)
+        .and_then(|(_, _, c)| *c)
+}
+
+/// The registry type of an algorithm (`cipher`, `kem`, `signature`, `mac`, `kdf`, `key_wrap`,
+/// `hash`), or `None` when it is not in the registry.
+pub fn registry_algorithm_type(algorithm: &str) -> Option<&'static str> {
+    REGISTRY_CATEGORIES
+        .iter()
+        .find(|(n, _, _)| *n == algorithm)
+        .map(|(_, t, _)| *t)
+}
+
+/// The category of an algorithm that is below `minimum`, when the minimum applies to its type.
+fn below_minimum(algorithm: &str, minimum: u8) -> Option<u8> {
+    let ty = registry_algorithm_type(algorithm)?;
+    let category = nist_security_category(algorithm)?;
+    (FLOORED_TYPES.contains(&ty) && category < minimum).then_some(category)
+}
 
 /// Rule status, ordered from least to most restrictive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,6 +210,9 @@ pub struct Profile {
     pub planning_lead_time_months: u32,
     /// Validated cryptographic modules required.
     pub require_validated_module: bool,
+    /// Lowest NIST security category for a new key version's cipher, KEM, signature, and key
+    /// wrap (Blueprint Section 7.7).
+    pub minimum_security_category: u8,
     /// Algorithms enabled for new key versions.
     pub enabled: BTreeSet<String>,
     /// Default algorithm per purpose.
@@ -184,6 +255,17 @@ pub enum PolicyError {
         /// Effective status, or `None` when no followed publication addresses it.
         status: Option<RuleStatus>,
     },
+    /// The algorithm's NIST security category is below the profile's minimum.
+    BelowMinimumCategory {
+        /// Profile.
+        profile: String,
+        /// Algorithm.
+        algorithm: String,
+        /// The algorithm's category.
+        category: u8,
+        /// The profile's minimum.
+        minimum: u8,
+    },
 }
 
 impl std::fmt::Display for PolicyError {
@@ -204,6 +286,15 @@ impl std::fmt::Display for PolicyError {
                     "no publication followed by profile {profile} addresses {algorithm}"
                 ),
             },
+            Self::BelowMinimumCategory {
+                profile,
+                algorithm,
+                category,
+                minimum,
+            } => write!(
+                f,
+                "{algorithm} is NIST security category {category}, below the minimum {minimum} of profile {profile}"
+            ),
         }
     }
 }
@@ -240,6 +331,8 @@ pub enum FindingType {
     NonEndorsedAlgorithmEnabled,
     /// A profile requires a validated module, and a deployment or key version does not use one.
     ValidatedModuleRequired,
+    /// A key version or an enabled algorithm is below the profile's minimum security category.
+    BelowMinimumSecurityCategory,
     /// A row was changed outside the library.
     OutOfBandChange,
     /// Other (e.g., a key uses an algorithm the profile no longer enables).
@@ -256,6 +349,7 @@ impl FindingType {
             Self::RequirementDue => "requirement_due",
             Self::NonEndorsedAlgorithmEnabled => "non_endorsed_algorithm_enabled",
             Self::ValidatedModuleRequired => "validated_module_required",
+            Self::BelowMinimumSecurityCategory => "below_minimum_security_category",
             Self::OutOfBandChange => "out_of_band_change",
             Self::Other => "other",
         }
@@ -559,6 +653,14 @@ impl PolicySnapshot {
                         .get("require_validated_module")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    minimum_security_category: match p.get("minimum_security_category") {
+                        None => DEFAULT_MINIMUM_SECURITY_CATEGORY,
+                        Some(v) => v
+                            .as_u64()
+                            .and_then(|v| u8::try_from(v).ok())
+                            .filter(|v| (1..=5).contains(v))
+                            .ok_or_else(|| malformed("minimum_security_category"))?,
+                    },
                     enabled: strings(set.get("enabled")),
                     defaults,
                 })
@@ -658,6 +760,14 @@ impl PolicySnapshot {
                     status: r.effective_status,
                 });
             }
+            if let Some(category) = below_minimum(algorithm, p.minimum_security_category) {
+                return Err(PolicyError::BelowMinimumCategory {
+                    profile: p.name.clone(),
+                    algorithm: algorithm.to_owned(),
+                    category,
+                    minimum: p.minimum_security_category,
+                });
+            }
         }
         Ok(())
     }
@@ -711,6 +821,28 @@ impl PolicySnapshot {
         for profile in profiles {
             for key in keys {
                 for alg in &key.algorithms {
+                    if let Some(category) = below_minimum(alg, profile.minimum_security_category) {
+                        let mut f = self.finding(
+                            profile,
+                            FindingType::BelowMinimumSecurityCategory,
+                            None,
+                            format!(
+                                "key label {} version {} uses {alg}, NIST security category {category}, below the minimum {} of profile {}",
+                                key.key_label,
+                                key.key_version,
+                                profile.minimum_security_category,
+                                profile.name
+                            ),
+                        );
+                        f.proposed_change = Some(format!(
+                            "provision {} version {} with algorithms of category {} or higher, and rotate",
+                            key.key_label,
+                            key.key_version.saturating_add(1),
+                            profile.minimum_security_category
+                        ));
+                        Self::attach_key(&mut f, key, alg);
+                        out.push(f);
+                    }
                     let r = self.resolve(profile, alg, date);
                     let deciding = r.deciding_rule.map(|x| x.publication.as_str());
                     let label = format!("key label {} version {}", key.key_label, key.key_version);
@@ -841,6 +973,20 @@ impl PolicySnapshot {
                 out.push(f);
             }
             for alg in &profile.enabled {
+                if let Some(category) = below_minimum(alg, profile.minimum_security_category) {
+                    let mut f = self.finding(
+                        profile,
+                        FindingType::BelowMinimumSecurityCategory,
+                        None,
+                        format!(
+                            "profile {} enables {alg}, NIST security category {category}, below its minimum {}",
+                            profile.name, profile.minimum_security_category
+                        ),
+                    );
+                    f.algorithm = Some(alg.clone());
+                    f.proposed_change = Some(format!("disable {alg} in profile {}", profile.name));
+                    out.push(f);
+                }
                 let r = self.resolve(profile, alg, date);
                 if !r.effective_status.is_some_and(RuleStatus::permits_new_keys) {
                     let description = match r.effective_status {
