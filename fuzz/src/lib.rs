@@ -114,16 +114,15 @@ pub fn log() -> LogContext {
     }
 }
 
-/// Splits `data` into up to `n` pieces at the positions its leading bytes name.
+/// Splits `data` into exactly `n` pieces (some possibly empty): its first `n - 1` bytes name the
+/// cut positions within the rest.
 pub fn pieces(data: &[u8], n: usize) -> Vec<&[u8]> {
-    let (head, mut rest) = data.split_at(n.min(data.len()));
+    let cuts = n.saturating_sub(1);
+    let (head, mut rest) = data.split_at(cuts.min(data.len()));
     let mut out = Vec::with_capacity(n);
-    for (i, b) in head.iter().enumerate() {
-        if i + 1 == n {
-            out.push(rest);
-            return out;
-        }
-        let cut = if rest.is_empty() { 0 } else { usize::from(*b) * rest.len() / 256 };
+    for i in 0..cuts {
+        let b = head.get(i).copied().unwrap_or(0);
+        let cut = usize::from(b) * rest.len() / 256;
         let (piece, tail) = rest.split_at(cut);
         out.push(piece);
         rest = tail;
