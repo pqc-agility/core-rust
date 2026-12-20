@@ -87,5 +87,10 @@ Updating the pinned specification is an explicit, reviewed change: `git submodul
 ## Continuous Integration
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting, Clippy with warnings as errors, and the full test suite on Linux, Windows, and macOS, plus a build and test on the minimum supported Rust version and a Linux build and test of the `aws-lc-rs` backend in FIPS mode. A separate job builds OpenSSL 3.5.9 with its FIPS provider and runs the OpenSSL backend in the default configuration, with the FIPS provider enforced, and under Valgrind.
 
+[`.github/workflows/supply-chain.yml`](.github/workflows/supply-chain.yml) runs on every change and weekly: `cargo deny` (RustSec advisories, licenses, registries and git sources, duplicate versions; exceptions documented in [`deny.toml`](deny.toml)), `cargo audit --deny warnings` ([`.cargo/audit.toml`](.cargo/audit.toml)), and a CycloneDX 1.6 SBOM per crate, published as a build artifact.
+
+## Security
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
 ## License
 [Apache License 2.0](LICENSE).

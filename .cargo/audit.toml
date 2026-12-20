@@ -1,0 +1,6 @@
+# cargo-audit configuration, run in CI with `--deny warnings`. Keep in step with deny.toml.
+[advisories]
+ignore = [
+    # rustls-pemfile is unmaintained; no vulnerability. Only via the mysql driver's PEM loading.
+    "RUSTSEC-2025-0134",
+]

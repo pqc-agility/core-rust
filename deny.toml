@@ -1,0 +1,63 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/), run in CI.
+# Every exception below names its reason; review them when dependencies change.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisory database (the same database `cargo audit` uses).
+version = 2
+yanked = "deny"
+ignore = [
+    # rustls-pemfile is unmaintained (its parsers moved to rustls-pki-types); no vulnerability.
+    # Used only by the `mysql` driver (28.0.4, the latest release) to read PEM files for the
+    # database TLS connection. Remove when the driver drops it.
+    { id = "RUSTSEC-2025-0134", reason = "unmaintained, no vulnerability; only via mysql 28 PEM loading" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Permissive licenses compatible with distributing this Apache-2.0 library.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+# The OpenSSL license appears in AWS-LC's license expression (AWS-LC derives from OpenSSL and
+# BoringSSL); permissive, allowed for that crate only.
+[[licenses.exceptions]]
+crate = "aws-lc-fips-sys"
+allow = ["OpenSSL"]
+
+# webpki 0.22 has no license field; its LICENSE file is ISC, with BSD-3-Clause for the bundled
+# third-party/chromium files. Used by the `mysql` driver for error types only (certificate
+# verification is done by rustls through rustls-webpki).
+[[licenses.clarify]]
+crate = "webpki@0.22.4"
+expression = "ISC AND BSD-3-Clause"
+license-files = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# The workspace's own crates use path dependencies.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
