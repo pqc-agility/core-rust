@@ -43,6 +43,7 @@ pub mod hybrid;
 pub mod ids;
 pub mod kem_dek;
 pub mod limits;
+pub mod logging;
 pub mod memory;
 pub mod policy;
 pub mod provider;

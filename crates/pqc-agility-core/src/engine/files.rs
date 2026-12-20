@@ -173,58 +173,62 @@ impl Engine {
         org_id: Option<&str>,
         chunk_size: Option<u32>,
     ) -> CoreResult<FileProtection> {
-        let size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
-        if size == 0 || size > MAX_CHUNK_SIZE {
-            return fail(Reason::InvalidInput);
-        }
-        let binding = block_on(self.inner.current(org_id, key_label))?;
-        let keys = block_on(self.inner.resolver.resolve(&binding))?;
-        let file_id = self.new_file_id()?;
-        let mut sealer = self.inner.core.seal_file(&keys, &file_id, size)?;
-        let mut written: u64 = 0;
-        let mut emit = |bytes: &[u8]| -> CoreResult<()> {
-            output.write_all(bytes).map_err(io)?;
-            written = written
-                .checked_add(
-                    u64::try_from(bytes.len()).map_err(|_| CryptoError::new(Reason::IoFailed))?,
-                )
-                .ok_or(CryptoError::new(Reason::IoFailed))?;
-            Ok(())
-        };
-        emit(&sealer.prefix()?)?;
-        let len = usize::try_from(size).map_err(|_| CryptoError::new(Reason::InvalidInput))?;
-        let (mut cur, mut next) = (
-            Zeroizing::new(vec![0u8; len]),
-            Zeroizing::new(vec![0u8; len]),
-        );
-        let mut n = fill(&mut input, &mut cur)?;
-        loop {
-            if n < len {
-                let last = cur.get(..n).ok_or(CryptoError::new(Reason::InvalidInput))?;
-                emit(&sealer.seal_chunk(last, true)?)?;
-                break;
+        let result = (|| {
+            let size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+            if size == 0 || size > MAX_CHUNK_SIZE {
+                return fail(Reason::InvalidInput);
             }
-            // One chunk of lookahead tells whether the current chunk is the final one.
-            let m = fill(&mut input, &mut next)?;
-            if m == 0 {
-                emit(&sealer.seal_chunk(&cur, true)?)?;
-                break;
+            let binding = block_on(self.inner.current(org_id, key_label))?;
+            let keys = block_on(self.inner.resolver.resolve(&binding))?;
+            let file_id = self.new_file_id()?;
+            let mut sealer = self.inner.core.seal_file(&keys, &file_id, size)?;
+            let mut written: u64 = 0;
+            let mut emit = |bytes: &[u8]| -> CoreResult<()> {
+                output.write_all(bytes).map_err(io)?;
+                written = written
+                    .checked_add(
+                        u64::try_from(bytes.len())
+                            .map_err(|_| CryptoError::new(Reason::IoFailed))?,
+                    )
+                    .ok_or(CryptoError::new(Reason::IoFailed))?;
+                Ok(())
+            };
+            emit(&sealer.prefix()?)?;
+            let len = usize::try_from(size).map_err(|_| CryptoError::new(Reason::InvalidInput))?;
+            let (mut cur, mut next) = (
+                Zeroizing::new(vec![0u8; len]),
+                Zeroizing::new(vec![0u8; len]),
+            );
+            let mut n = fill(&mut input, &mut cur)?;
+            loop {
+                if n < len {
+                    let last = cur.get(..n).ok_or(CryptoError::new(Reason::InvalidInput))?;
+                    emit(&sealer.seal_chunk(last, true)?)?;
+                    break;
+                }
+                // One chunk of lookahead tells whether the current chunk is the final one.
+                let m = fill(&mut input, &mut next)?;
+                if m == 0 {
+                    emit(&sealer.seal_chunk(&cur, true)?)?;
+                    break;
+                }
+                emit(&sealer.seal_chunk(&cur, false)?)?;
+                std::mem::swap(&mut cur, &mut next);
+                n = m;
             }
-            emit(&sealer.seal_chunk(&cur, false)?)?;
-            std::mem::swap(&mut cur, &mut next);
-            n = m;
-        }
-        let sealed = sealer.finish()?;
-        emit(&sealed.suffix)?;
-        output.flush().map_err(io)?;
-        Ok(FileProtection {
-            file_id: sealed.file_id,
-            binding: sealed.binding,
-            file_signature: sealed.file_signature,
-            chunk_count: sealed.chunk_count,
-            plaintext_length: sealed.plaintext_length,
-            object_length: written,
-        })
+            let sealed = sealer.finish()?;
+            emit(&sealed.suffix)?;
+            output.flush().map_err(io)?;
+            Ok(FileProtection {
+                file_id: sealed.file_id,
+                binding: sealed.binding,
+                file_signature: sealed.file_signature,
+                chunk_count: sealed.chunk_count,
+                plaintext_length: sealed.plaintext_length,
+                object_length: written,
+            })
+        })();
+        self.inner.note("protect_file", result)
     }
 
     /// Reads the prefix and footer (bounded sizes) and resolves the keys the header names. The
@@ -282,34 +286,38 @@ impl Engine {
         key_label: &str,
         mode: FileVerification,
     ) -> CoreResult<FileOpened> {
-        let loc = self.locate(reader, key_label)?;
-        let opener = self
-            .inner
-            .core
-            .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
-        Self::check_object_length(&opener, &loc)?;
-        let chunk = |i: u64| -> CoreResult<Vec<u8>> {
-            let (offset, len) = opener.chunk_location(i)?;
-            reader.read_at(offset, len).map_err(io)
-        };
-        if mode == FileVerification::WholeFile {
-            for i in 0..opener.chunk_count() {
-                opener.verify_chunk(i, &chunk(i)?)?;
+        let result = (|| {
+            let loc = self.locate(reader, key_label)?;
+            let opener = self
+                .inner
+                .core
+                .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
+            Self::check_object_length(&opener, &loc)?;
+            let chunk = |i: u64| -> CoreResult<Vec<u8>> {
+                let (offset, len) = opener.chunk_location(i)?;
+                reader.read_at(offset, len).map_err(io)
+            };
+            if mode == FileVerification::WholeFile {
+                for i in 0..opener.chunk_count() {
+                    opener.verify_chunk(i, &chunk(i)?)?;
+                }
             }
-        }
-        let mut written: u64 = 0;
-        for i in 0..opener.chunk_count() {
-            let plaintext = opener.open_chunk(i, &chunk(i)?)?;
-            output.write_all(&plaintext).map_err(io)?;
-            written = written.saturating_add(u64::try_from(plaintext.len()).unwrap_or(u64::MAX));
-        }
-        output.flush().map_err(io)?;
-        Ok(FileOpened {
-            file_id: opener.file_id().to_owned(),
-            binding: opener.binding().clone(),
-            plaintext_length: opener.plaintext_length(),
-            bytes_written: written,
-        })
+            let mut written: u64 = 0;
+            for i in 0..opener.chunk_count() {
+                let plaintext = opener.open_chunk(i, &chunk(i)?)?;
+                output.write_all(&plaintext).map_err(io)?;
+                written =
+                    written.saturating_add(u64::try_from(plaintext.len()).unwrap_or(u64::MAX));
+            }
+            output.flush().map_err(io)?;
+            Ok(FileOpened {
+                file_id: opener.file_id().to_owned(),
+                binding: opener.binding().clone(),
+                plaintext_length: opener.plaintext_length(),
+                bytes_written: written,
+            })
+        })();
+        self.inner.note("open_file", result)
     }
 
     /// Verifies and decrypts `length` plaintext bytes from `offset`, reading only the chunks that
@@ -322,44 +330,47 @@ impl Engine {
         mut output: W,
         key_label: &str,
     ) -> CoreResult<FileOpened> {
-        let loc = self.locate(reader, key_label)?;
-        let opener = self
-            .inner
-            .core
-            .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
-        Self::check_object_length(&opener, &loc)?;
-        let (first, last) = opener.chunks_for_range(offset, length)?;
-        let size = u64::from(opener.chunk_size());
-        let end = offset
-            .checked_add(length)
-            .ok_or(CryptoError::new(Reason::InvalidInput))?;
-        let mut written: u64 = 0;
-        for i in first..=last {
-            let (at, len) = opener.chunk_location(i)?;
-            let plaintext = opener.open_chunk(i, &reader.read_at(at, len).map_err(io)?)?;
-            let chunk_start = i
-                .checked_mul(size)
+        let result = (|| {
+            let loc = self.locate(reader, key_label)?;
+            let opener = self
+                .inner
+                .core
+                .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
+            Self::check_object_length(&opener, &loc)?;
+            let (first, last) = opener.chunks_for_range(offset, length)?;
+            let size = u64::from(opener.chunk_size());
+            let end = offset
+                .checked_add(length)
                 .ok_or(CryptoError::new(Reason::InvalidInput))?;
-            let from = offset.saturating_sub(chunk_start);
-            let to = end
-                .saturating_sub(chunk_start)
-                .min(u64::try_from(plaintext.len()).unwrap_or(0));
-            let (from, to) = (
-                usize::try_from(from).map_err(|_| CryptoError::new(Reason::InvalidInput))?,
-                usize::try_from(to).map_err(|_| CryptoError::new(Reason::InvalidInput))?,
-            );
-            let part = plaintext
-                .get(from..to)
-                .ok_or(CryptoError::new(Reason::InvalidInput))?;
-            output.write_all(part).map_err(io)?;
-            written = written.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
-        }
-        output.flush().map_err(io)?;
-        Ok(FileOpened {
-            file_id: opener.file_id().to_owned(),
-            binding: opener.binding().clone(),
-            plaintext_length: opener.plaintext_length(),
-            bytes_written: written,
-        })
+            let mut written: u64 = 0;
+            for i in first..=last {
+                let (at, len) = opener.chunk_location(i)?;
+                let plaintext = opener.open_chunk(i, &reader.read_at(at, len).map_err(io)?)?;
+                let chunk_start = i
+                    .checked_mul(size)
+                    .ok_or(CryptoError::new(Reason::InvalidInput))?;
+                let from = offset.saturating_sub(chunk_start);
+                let to = end
+                    .saturating_sub(chunk_start)
+                    .min(u64::try_from(plaintext.len()).unwrap_or(0));
+                let (from, to) = (
+                    usize::try_from(from).map_err(|_| CryptoError::new(Reason::InvalidInput))?,
+                    usize::try_from(to).map_err(|_| CryptoError::new(Reason::InvalidInput))?,
+                );
+                let part = plaintext
+                    .get(from..to)
+                    .ok_or(CryptoError::new(Reason::InvalidInput))?;
+                output.write_all(part).map_err(io)?;
+                written = written.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
+            }
+            output.flush().map_err(io)?;
+            Ok(FileOpened {
+                file_id: opener.file_id().to_owned(),
+                binding: opener.binding().clone(),
+                plaintext_length: opener.plaintext_length(),
+                bytes_written: written,
+            })
+        })();
+        self.inner.note("open_file_range", result)
     }
 }

@@ -91,10 +91,43 @@ pub enum Reason {
     SubjectErased,
 }
 
+impl Reason {
+    /// The stable reason code written to logs (contracts Section 6, `InternalReason`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SignatureInvalid => "signature_invalid",
+            Self::MacInvalid => "mac_invalid",
+            Self::DecryptionFailed => "decryption_failed",
+            Self::KeyStatusNotUsable => "key_status_not_usable",
+            Self::BindingMismatch => "binding_mismatch",
+            Self::AlgorithmMismatch => "algorithm_mismatch",
+            Self::ValueMalformed => "value_malformed",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::InvalidInput => "invalid_input",
+            Self::ProviderFailure => "provider_failure",
+            Self::EnvelopeMalformed => "envelope_malformed",
+            Self::ContextMismatch => "context_mismatch",
+            Self::StaleTimestamp => "stale_timestamp",
+            Self::SequenceNotIncreasing => "sequence_not_increasing",
+            Self::ReplayDetected => "replay_detected",
+            Self::KeyNotFound => "key_not_found",
+            Self::StoreUnavailable => "store_unavailable",
+            Self::FingerprintMismatch => "fingerprint_mismatch",
+            Self::PolicyNotFound => "policy_not_found",
+            Self::PolicyNotSupported => "policy_not_supported",
+            Self::IoFailed => "io_failed",
+            Self::SubjectErased => "subject_erased",
+        }
+    }
+}
+
 /// The uniform error of every core operation. Its `Display` form is always the public code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CryptoError {
     reason: Reason,
+    /// Correlation identifier (a UUID as a 128-bit number), assigned by the engine when the
+    /// failure is recorded.
+    correlation: Option<u128>,
 }
 
 impl CryptoError {
@@ -103,12 +136,46 @@ impl CryptoError {
 
     /// Creates the uniform error with an internal reason (for adapters implementing ports).
     pub fn new(reason: Reason) -> Self {
-        Self { reason }
+        Self {
+            reason,
+            correlation: None,
+        }
     }
 
     /// The internal reason, for logs.
     pub fn reason(&self) -> Reason {
         self.reason
+    }
+
+    /// The same error with a correlation identifier (canonical UUID); an identifier that is not
+    /// a UUID is ignored.
+    #[must_use]
+    pub fn with_correlation(self, correlation_id: &str) -> Self {
+        let hex: String = correlation_id.chars().filter(|c| *c != '-').collect();
+        let parsed = (hex.len() == 32 && crate::ids::is_canonical_uuid(correlation_id))
+            .then(|| u128::from_str_radix(&hex, 16).ok())
+            .flatten();
+        Self {
+            correlation: parsed.or(self.correlation),
+            ..self
+        }
+    }
+
+    /// The correlation identifier returned to the caller with the error and written to the
+    /// security event log under the same value.
+    pub fn correlation_id(&self) -> Option<String> {
+        self.correlation.map(|c| {
+            let h = format!("{c:032x}");
+            let part = |a: usize, b: usize| h.get(a..b).unwrap_or_default().to_owned();
+            format!(
+                "{}-{}-{}-{}-{}",
+                part(0, 8),
+                part(8, 12),
+                part(12, 16),
+                part(16, 20),
+                part(20, 32)
+            )
+        })
     }
 }
 

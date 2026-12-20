@@ -34,6 +34,7 @@ use crate::crypto_core::{
     ResolvedWireKeys, SubjectKeyRef, WireOpenContext, WireOpened, fail,
 };
 use crate::hybrid;
+use crate::logging::{AUDITED_OPERATIONS, EventSink, NoopSink, Outcome, SecurityEvent};
 use crate::provider::KeyHandle;
 use crate::storage::{
     MAX_ROTATION_BATCH, RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue,
@@ -818,6 +819,7 @@ pub struct AsyncEngine {
     subject_cache: Mutex<HashMap<SubjectCacheKey, SubjectCacheEntry>>,
     cache_ttl_ms: u64,
     wire_cache: WireCache,
+    events: Arc<dyn EventSink>,
 }
 
 /// `ICryptoAgilityEngine`, blocking form: the same engine driven over blocking ports (each port
@@ -938,6 +940,44 @@ impl AsyncEngine {
             subject_cache: Mutex::new(HashMap::new()),
             cache_ttl_ms: ttl_ms,
             wire_cache: WireCache::new(ttl_ms),
+            events: Arc::new(NoopSink),
+        }
+    }
+
+    /// Records security events (failures, and changes of protection state) in `sink`
+    /// (Section 9.6). Without a sink, events are discarded.
+    pub fn with_events(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.events = sink;
+        self
+    }
+
+    /// Records the outcome of a public operation: every failure (assigning the correlation
+    /// identifier the caller receives) and the success of an audited operation.
+    pub(crate) fn note<T>(&self, operation: &'static str, result: CoreResult<T>) -> CoreResult<T> {
+        let (outcome, error) = match &result {
+            Ok(_) if AUDITED_OPERATIONS.contains(&operation) => (Outcome::Success, None),
+            Ok(_) => return result,
+            Err(e) => (Outcome::Failure, Some(*e)),
+        };
+        let now = self.clock.now_epoch_ms();
+        let error = error.map(|e| match e.correlation_id() {
+            Some(_) => e,
+            None => match self.resolver.chain.new_uuid_v7(now) {
+                Some(id) => e.with_correlation(&id),
+                None => e,
+            },
+        });
+        self.events.record(&SecurityEvent {
+            time_ms: now,
+            service: self.service_name.clone(),
+            operation,
+            outcome,
+            reason: error.map(|e| e.reason()),
+            correlation_id: error.and_then(|e| e.correlation_id()),
+        });
+        match error {
+            Some(e) => Err(e),
+            None => result,
         }
     }
 
@@ -1064,199 +1104,207 @@ impl AsyncEngine {
 
     /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
     pub async fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
-        let policy = self
-            .wire_policy(
-                &req.org_id,
-                req.counterparty_id.as_deref(),
-                req.channel,
-                true,
-            )
-            .await?;
-        let signer_binding = self
-            .current(Some(&req.org_id), &policy.signer_key_label)
-            .await?;
-        let signer = self.resolver.cached_authentication(&signer_binding).await?;
-        let (receiver_org_id, recipient) = match &req.counterparty_id {
-            Some(cp_id) => {
-                let cp = self.counterparty_by_id(cp_id).await?;
-                if !cp.active || cp.org_id.as_deref() != Some(req.org_id.as_str()) {
-                    return fail(Reason::KeyStatusNotUsable);
+        let result = async {
+            let policy = self
+                .wire_policy(
+                    &req.org_id,
+                    req.counterparty_id.as_deref(),
+                    req.channel,
+                    true,
+                )
+                .await?;
+            let signer_binding = self
+                .current(Some(&req.org_id), &policy.signer_key_label)
+                .await?;
+            let signer = self.resolver.cached_authentication(&signer_binding).await?;
+            let (receiver_org_id, recipient) = match &req.counterparty_id {
+                Some(cp_id) => {
+                    let cp = self.counterparty_by_id(cp_id).await?;
+                    if !cp.active || cp.org_id.as_deref() != Some(req.org_id.as_str()) {
+                        return fail(Reason::KeyStatusNotUsable);
+                    }
+                    let key = self
+                        .partner_encryption_key(cp_id, &policy.recipient_key_label)
+                        .await?;
+                    (cp.partner_org_id, key)
                 }
-                let key = self
-                    .partner_encryption_key(cp_id, &policy.recipient_key_label)
-                    .await?;
-                (cp.partner_org_id, key)
-            }
-            None => {
-                let receiver = req
-                    .internal_receiver_org_id
-                    .clone()
-                    .unwrap_or_else(|| req.org_id.clone());
-                let binding = self
-                    .current(Some(&receiver), &policy.recipient_key_label)
-                    .await?;
-                let key = self.resolver.cached_encryption(&binding).await?;
-                (receiver, key)
-            }
-        };
-        let header = WireHeader {
-            channel: req.channel,
-            sender_org_id: req.org_id.clone(),
-            receiver_org_id,
-            signer_key_label: signer.binding.key_label.clone(),
-            signer_key_version: signer.binding.key_version,
-            recipient_key_label: recipient.binding.key_label.clone(),
-            recipient_key_version: recipient.binding.key_version,
-            message_id: req.message_id.clone(),
-            endpoint: req.endpoint.clone(),
-            session_id: req.session_id.clone(),
-            stream_id: req.stream_id,
-            sequence: req.sequence,
-            timestamp_epoch_ms: self.clock.now_epoch_ms(),
-        };
-        let keys = ResolvedWireKeys { signer, recipient };
-        Ok(self.core.seal_wire(&keys, &header, payload)?.to_json())
+                None => {
+                    let receiver = req
+                        .internal_receiver_org_id
+                        .clone()
+                        .unwrap_or_else(|| req.org_id.clone());
+                    let binding = self
+                        .current(Some(&receiver), &policy.recipient_key_label)
+                        .await?;
+                    let key = self.resolver.cached_encryption(&binding).await?;
+                    (receiver, key)
+                }
+            };
+            let header = WireHeader {
+                channel: req.channel,
+                sender_org_id: req.org_id.clone(),
+                receiver_org_id,
+                signer_key_label: signer.binding.key_label.clone(),
+                signer_key_version: signer.binding.key_version,
+                recipient_key_label: recipient.binding.key_label.clone(),
+                recipient_key_version: recipient.binding.key_version,
+                message_id: req.message_id.clone(),
+                endpoint: req.endpoint.clone(),
+                session_id: req.session_id.clone(),
+                stream_id: req.stream_id,
+                sequence: req.sequence,
+                timestamp_epoch_ms: self.clock.now_epoch_ms(),
+            };
+            let keys = ResolvedWireKeys { signer, recipient };
+            Ok(self.core.seal_wire(&keys, &header, payload)?.to_json())
+        }
+        .await;
+        self.note("seal_wire", result)
     }
 
     /// Opens an inbound envelope in the receiver order of Section 9.5. `message_id` and the new
     /// `sequence` are recorded in the replay store only after verification and decryption succeed.
     pub async fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
-        let ports = self.wire_ports()?;
-        // Step 1: parse.
-        let env =
-            WireEnvelope::parse(json).map_err(|_| CryptoError::new(Reason::EnvelopeMalformed))?;
-        let h = &env.header;
-        if h.receiver_org_id != rx.org_id || h.channel != rx.channel {
-            return fail(Reason::ContextMismatch);
-        }
-        // Step 3: the sender is a registered counterparty (or this organization, for internal traffic).
-        let counterparty = if h.sender_org_id == rx.org_id {
-            None
-        } else {
-            let key = (rx.org_id.clone(), h.sender_org_id.clone());
-            let now = self.clock.now_epoch_ms();
-            let cp = match self.wire_cache.by_partner_org.get(&key, now) {
-                Some(cp) => cp,
-                None => {
-                    let cp = ports
-                        .counterparties
-                        .find_by_partner_org(Some(&rx.org_id), &h.sender_org_id)
-                        .await
-                        .map_err(store)?
-                        .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                    self.wire_cache.by_partner_org.insert(key, cp.clone(), now);
-                    cp
-                }
-            };
-            if !cp.active {
-                return fail(Reason::KeyStatusNotUsable);
+        let result = async {
+            let ports = self.wire_ports()?;
+            // Step 1: parse.
+            let env = WireEnvelope::parse(json)
+                .map_err(|_| CryptoError::new(Reason::EnvelopeMalformed))?;
+            let h = &env.header;
+            if h.receiver_org_id != rx.org_id || h.channel != rx.channel {
+                return fail(Reason::ContextMismatch);
             }
-            Some(cp)
-        };
-        let cp_id = counterparty.as_ref().map(|c| c.counterparty_id.as_str());
-        let policy = self
-            .wire_policy(&rx.org_id, cp_id, rx.channel, false)
-            .await?;
-        if h.recipient_key_label != policy.recipient_key_label {
-            return fail(Reason::BindingMismatch);
-        }
-        let signer = match cp_id {
-            Some(id) => {
-                let key = (
-                    id.to_owned(),
-                    h.signer_key_label.clone(),
-                    h.signer_key_version,
-                );
+            // Step 3: the sender is a registered counterparty (or this organization, for internal traffic).
+            let counterparty = if h.sender_org_id == rx.org_id {
+                None
+            } else {
+                let key = (rx.org_id.clone(), h.sender_org_id.clone());
                 let now = self.clock.now_epoch_ms();
-                match self.wire_cache.signature.get(&key, now) {
-                    Some(k) => k,
+                let cp = match self.wire_cache.by_partner_org.get(&key, now) {
+                    Some(cp) => cp,
                     None => {
-                        let rec = ports
+                        let cp = ports
                             .counterparties
-                            .signature_key(id, &h.signer_key_label, h.signer_key_version)
+                            .find_by_partner_org(Some(&rx.org_id), &h.sender_org_id)
                             .await
                             .map_err(store)?
                             .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-                        let k = Arc::new(self.resolver.authentication_from(rec).await?);
-                        self.wire_cache.signature.insert(key, k.clone(), now);
-                        k
+                        self.wire_cache.by_partner_org.insert(key, cp.clone(), now);
+                        cp
+                    }
+                };
+                if !cp.active {
+                    return fail(Reason::KeyStatusNotUsable);
+                }
+                Some(cp)
+            };
+            let cp_id = counterparty.as_ref().map(|c| c.counterparty_id.as_str());
+            let policy = self
+                .wire_policy(&rx.org_id, cp_id, rx.channel, false)
+                .await?;
+            if h.recipient_key_label != policy.recipient_key_label {
+                return fail(Reason::BindingMismatch);
+            }
+            let signer = match cp_id {
+                Some(id) => {
+                    let key = (
+                        id.to_owned(),
+                        h.signer_key_label.clone(),
+                        h.signer_key_version,
+                    );
+                    let now = self.clock.now_epoch_ms();
+                    match self.wire_cache.signature.get(&key, now) {
+                        Some(k) => k,
+                        None => {
+                            let rec = ports
+                                .counterparties
+                                .signature_key(id, &h.signer_key_label, h.signer_key_version)
+                                .await
+                                .map_err(store)?
+                                .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+                            let k = Arc::new(self.resolver.authentication_from(rec).await?);
+                            self.wire_cache.signature.insert(key, k.clone(), now);
+                            k
+                        }
                     }
                 }
+                None => {
+                    let b = Binding {
+                        org_id: Some(h.sender_org_id.clone()),
+                        key_label: h.signer_key_label.clone(),
+                        key_version: h.signer_key_version,
+                    };
+                    self.resolver.cached_authentication(&b).await?
+                }
+            };
+            let recipient_binding = Binding {
+                org_id: Some(h.receiver_org_id.clone()),
+                key_label: h.recipient_key_label.clone(),
+                key_version: h.recipient_key_version,
+            };
+            let recipient = self.resolver.cached_encryption(&recipient_binding).await?;
+            // Step 4: replay state.
+            let message_id_seen = match &h.message_id {
+                Some(id) => ports
+                    .replay
+                    .seen(&h.sender_org_id, h.channel, id)
+                    .await
+                    .map_err(store)?,
+                None => false,
+            };
+            let stream = h.stream_id.unwrap_or(0);
+            let last_sequence = match &h.session_id {
+                Some(session) => ports
+                    .replay
+                    .last_sequence(&h.sender_org_id, h.channel, session, stream)
+                    .await
+                    .map_err(store)?,
+                None => None,
+            };
+            let now = self.clock.now_epoch_ms();
+            let window_ms = u64::from(policy.replay_window_seconds).saturating_mul(1000);
+            let ctx = WireOpenContext {
+                receiver_org_id: rx.org_id.clone(),
+                channel: rx.channel,
+                now_epoch_ms: now,
+                window_ms,
+                last_sequence,
+                message_id_seen,
+                endpoint: rx.endpoint.clone(),
+            };
+            // Steps 2 and 5-6 (receiver, channel, bindings, freshness, signature, decryption).
+            let opened =
+                self.core
+                    .open_wire(&ResolvedWireKeys { signer, recipient }, &env, &ctx)?;
+            // Step 7: record only after success; a concurrent receiver that accepted the same message
+            // first wins.
+            if let Some(id) = &h.message_id
+                && !ports
+                    .replay
+                    .record(
+                        &h.sender_org_id,
+                        h.channel,
+                        id,
+                        now.saturating_add(window_ms),
+                    )
+                    .await
+                    .map_err(store)?
+            {
+                return fail(Reason::ReplayDetected);
             }
-            None => {
-                let b = Binding {
-                    org_id: Some(h.sender_org_id.clone()),
-                    key_label: h.signer_key_label.clone(),
-                    key_version: h.signer_key_version,
-                };
-                self.resolver.cached_authentication(&b).await?
+            if let (Some(session), Some(seq)) = (&h.session_id, h.sequence)
+                && !ports
+                    .replay
+                    .advance_sequence(&h.sender_org_id, h.channel, session, stream, seq)
+                    .await
+                    .map_err(store)?
+            {
+                return fail(Reason::SequenceNotIncreasing);
             }
-        };
-        let recipient_binding = Binding {
-            org_id: Some(h.receiver_org_id.clone()),
-            key_label: h.recipient_key_label.clone(),
-            key_version: h.recipient_key_version,
-        };
-        let recipient = self.resolver.cached_encryption(&recipient_binding).await?;
-        // Step 4: replay state.
-        let message_id_seen = match &h.message_id {
-            Some(id) => ports
-                .replay
-                .seen(&h.sender_org_id, h.channel, id)
-                .await
-                .map_err(store)?,
-            None => false,
-        };
-        let stream = h.stream_id.unwrap_or(0);
-        let last_sequence = match &h.session_id {
-            Some(session) => ports
-                .replay
-                .last_sequence(&h.sender_org_id, h.channel, session, stream)
-                .await
-                .map_err(store)?,
-            None => None,
-        };
-        let now = self.clock.now_epoch_ms();
-        let window_ms = u64::from(policy.replay_window_seconds).saturating_mul(1000);
-        let ctx = WireOpenContext {
-            receiver_org_id: rx.org_id.clone(),
-            channel: rx.channel,
-            now_epoch_ms: now,
-            window_ms,
-            last_sequence,
-            message_id_seen,
-            endpoint: rx.endpoint.clone(),
-        };
-        // Steps 2 and 5-6 (receiver, channel, bindings, freshness, signature, decryption).
-        let opened = self
-            .core
-            .open_wire(&ResolvedWireKeys { signer, recipient }, &env, &ctx)?;
-        // Step 7: record only after success; a concurrent receiver that accepted the same message
-        // first wins.
-        if let Some(id) = &h.message_id
-            && !ports
-                .replay
-                .record(
-                    &h.sender_org_id,
-                    h.channel,
-                    id,
-                    now.saturating_add(window_ms),
-                )
-                .await
-                .map_err(store)?
-        {
-            return fail(Reason::ReplayDetected);
+            Ok(opened)
         }
-        if let (Some(session), Some(seq)) = (&h.session_id, h.sequence)
-            && !ports
-                .replay
-                .advance_sequence(&h.sender_org_id, h.channel, session, stream, seq)
-                .await
-                .map_err(store)?
-        {
-            return fail(Reason::SequenceNotIncreasing);
-        }
-        Ok(opened)
+        .await;
+        self.note("open_wire", result)
     }
 
     /// Drops a counterparty's cached record, keys, and policies (after suspension, key
@@ -1377,15 +1425,19 @@ impl AsyncEngine {
         plaintext: &[u8],
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let policy = self.policy(&ctx.table, &ctx.column).await?;
-        if policy.blind_index == BlindIndexMode::Compound || policy.data_subject_scope {
-            return fail(Reason::PolicyNotSupported);
+        let result = async {
+            let policy = self.policy(&ctx.table, &ctx.column).await?;
+            if policy.blind_index == BlindIndexMode::Compound || policy.data_subject_scope {
+                return fail(Reason::PolicyNotSupported);
+            }
+            let binding = self.current(org_id, &policy.key_label).await?;
+            let keys = self.resolver.resolve(&binding).await?;
+            let normalized = Self::normalized(&policy, plaintext)?;
+            self.core
+                .protect_field(&keys, ctx, plaintext, normalized.as_deref())
         }
-        let binding = self.current(org_id, &policy.key_label).await?;
-        let keys = self.resolver.resolve(&binding).await?;
-        let normalized = Self::normalized(&policy, plaintext)?;
-        self.core
-            .protect_field(&keys, ctx, plaintext, normalized.as_deref())
+        .await;
+        self.note("protect_field", result)
     }
 
     /// Protects a field with a compound blind index. `others` holds the values of the other
@@ -1397,29 +1449,33 @@ impl AsyncEngine {
         others: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let policy = self.policy(&ctx.table, &ctx.column).await?;
-        if policy.blind_index != BlindIndexMode::Compound {
-            return fail(Reason::PolicyNotSupported);
+        let result = async {
+            let policy = self.policy(&ctx.table, &ctx.column).await?;
+            if policy.blind_index != BlindIndexMode::Compound {
+                return fail(Reason::PolicyNotSupported);
+            }
+            let own = std::str::from_utf8(plaintext)
+                .map_err(|_| CryptoError::new(Reason::InvalidInput))?;
+            let mut values: Vec<(&str, &str)> = vec![(ctx.column.as_str(), own)];
+            values.extend_from_slice(others);
+            let parts = Self::compound_parts(&policy, &values)?;
+            let binding = self.current(org_id, &policy.key_label).await?;
+            let keys = self.resolver.resolve(&binding).await?;
+            let key = keys
+                .blind_index
+                .first()
+                .ok_or(CryptoError::new(Reason::KeyNotFound))?;
+            let borrowed: Vec<(&str, &str)> = parts
+                .iter()
+                .map(|(c, v)| (c.as_str(), v.as_str()))
+                .collect();
+            let index = self.core.compound_blind_index(key, &ctx.table, &borrowed)?;
+            let mut value = self.core.protect_field(&keys, ctx, plaintext, None)?;
+            value.blind_index = Some(index);
+            Ok(value)
         }
-        let own =
-            std::str::from_utf8(plaintext).map_err(|_| CryptoError::new(Reason::InvalidInput))?;
-        let mut values: Vec<(&str, &str)> = vec![(ctx.column.as_str(), own)];
-        values.extend_from_slice(others);
-        let parts = Self::compound_parts(&policy, &values)?;
-        let binding = self.current(org_id, &policy.key_label).await?;
-        let keys = self.resolver.resolve(&binding).await?;
-        let key = keys
-            .blind_index
-            .first()
-            .ok_or(CryptoError::new(Reason::KeyNotFound))?;
-        let borrowed: Vec<(&str, &str)> = parts
-            .iter()
-            .map(|(c, v)| (c.as_str(), v.as_str()))
-            .collect();
-        let index = self.core.compound_blind_index(key, &ctx.table, &borrowed)?;
-        let mut value = self.core.protect_field(&keys, ctx, plaintext, None)?;
-        value.blind_index = Some(index);
-        Ok(value)
+        .await;
+        self.note("protect_field_compound", result)
     }
 
     /// Compound blind indexes of query values (one per listed column) for every usable key
@@ -1431,10 +1487,14 @@ impl AsyncEngine {
         values: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
-        let found = self
-            .compound_query_indexes(table, column, values, org_id)
-            .await?;
-        Ok(found.into_iter().map(|(b, _)| b).collect())
+        let result = async {
+            let found = self
+                .compound_query_indexes(table, column, values, org_id)
+                .await?;
+            Ok(found.into_iter().map(|(b, _)| b).collect())
+        }
+        .await;
+        self.note("compound_blind_indexes_for_query", result)
     }
 
     /// [`Self::compound_blind_indexes_for_query`] in stored text form, for a storage binding
@@ -1446,10 +1506,14 @@ impl AsyncEngine {
         values: &[(&str, &str)],
         org_id: Option<&str>,
     ) -> CoreResult<Vec<String>> {
-        let found = self
-            .compound_query_indexes(table, column, values, org_id)
-            .await?;
-        Ok(encoded(found))
+        let result = async {
+            let found = self
+                .compound_query_indexes(table, column, values, org_id)
+                .await?;
+            Ok(encoded(found))
+        }
+        .await;
+        self.note("compound_blind_index_query_values", result)
     }
 
     async fn compound_query_indexes(
@@ -1509,15 +1573,19 @@ impl AsyncEngine {
         ctx: &FieldContext,
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let policy = self.policy(&ctx.table, &ctx.column).await?;
-        if policy.data_subject_scope {
-            return fail(Reason::PolicyNotSupported);
+        let result = async {
+            let policy = self.policy(&ctx.table, &ctx.column).await?;
+            if policy.data_subject_scope {
+                return fail(Reason::PolicyNotSupported);
+            }
+            if value.binding.key_label != policy.key_label {
+                return fail(Reason::BindingMismatch);
+            }
+            let keys = self.resolver.resolve(&value.binding).await?;
+            self.core.open_field(&keys, ctx, value)
         }
-        if value.binding.key_label != policy.key_label {
-            return fail(Reason::BindingMismatch);
-        }
-        let keys = self.resolver.resolve(&value.binding).await?;
-        self.core.open_field(&keys, ctx, value)
+        .await;
+        self.note("open_field", result)
     }
 
     /// Blind indexes of a query value for every usable key version, for `_bi IN (...)`.
@@ -1528,8 +1596,12 @@ impl AsyncEngine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<Vec<u8>>> {
-        let found = self.query_indexes(table, column, value, org_id).await?;
-        Ok(found.into_iter().map(|(b, _)| b).collect())
+        let result = async {
+            let found = self.query_indexes(table, column, value, org_id).await?;
+            Ok(found.into_iter().map(|(b, _)| b).collect())
+        }
+        .await;
+        self.note("blind_indexes_for_query", result)
     }
 
     /// [`Self::blind_indexes_for_query`] in stored text form, for a storage binding lookup.
@@ -1540,8 +1612,12 @@ impl AsyncEngine {
         value: &str,
         org_id: Option<&str>,
     ) -> CoreResult<Vec<String>> {
-        let found = self.query_indexes(table, column, value, org_id).await?;
-        Ok(encoded(found))
+        let result = async {
+            let found = self.query_indexes(table, column, value, org_id).await?;
+            Ok(encoded(found))
+        }
+        .await;
+        self.note("blind_index_query_values", result)
     }
 
     async fn query_indexes(
@@ -1577,55 +1653,59 @@ impl AsyncEngine {
         target: &dyn AsyncStorageBinding,
         batch: &RotationBatch,
     ) -> CoreResult<RotationProgress> {
-        if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
-            return fail(Reason::InvalidInput);
-        }
-        let policy = self.policy(&batch.table, &batch.column).await?;
-        if policy.blind_index == BlindIndexMode::Compound {
-            return fail(Reason::PolicyNotSupported);
-        }
-        let org_id = batch.org_id.as_deref();
-        let current = self.current(org_id, &policy.key_label).await?;
-        if current.key_version != batch.target_version {
-            return fail(Reason::BindingMismatch);
-        }
-        let rows = source
-            .scan_for_rotation(
-                &batch.table,
-                &batch.column,
-                org_id,
-                &policy.key_label,
-                batch.target_version,
-                batch.after.as_deref(),
-                batch.limit,
-            )
-            .await
-            .map_err(store)?;
-        let mut progress = RotationProgress {
-            rotated: 0,
-            failed: Vec::new(),
-            next_after: rows.last().map(|r| r.record_pk.clone()),
-            done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
-        };
-        for row in rows {
-            let ctx = FieldContext {
-                table: batch.table.clone(),
-                column: batch.column.clone(),
-                record_pk: row.record_pk.clone(),
-                row_version: row.value.row_version,
-            };
-            match self.rotate_one(&ctx, &policy, &row, org_id).await {
-                Ok(value) => {
-                    target
-                        .write(&ctx, &value, row.data_subject_id.as_deref())
-                        .await
-                        .map_err(store)?;
-                    progress.rotated = progress.rotated.saturating_add(1);
-                }
-                Err(e) => progress.failed.push((row.record_pk, e.reason())),
+        let result = async {
+            if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
+                return fail(Reason::InvalidInput);
             }
+            let policy = self.policy(&batch.table, &batch.column).await?;
+            if policy.blind_index == BlindIndexMode::Compound {
+                return fail(Reason::PolicyNotSupported);
+            }
+            let org_id = batch.org_id.as_deref();
+            let current = self.current(org_id, &policy.key_label).await?;
+            if current.key_version != batch.target_version {
+                return fail(Reason::BindingMismatch);
+            }
+            let rows = source
+                .scan_for_rotation(
+                    &batch.table,
+                    &batch.column,
+                    org_id,
+                    &policy.key_label,
+                    batch.target_version,
+                    batch.after.as_deref(),
+                    batch.limit,
+                )
+                .await
+                .map_err(store)?;
+            let mut progress = RotationProgress {
+                rotated: 0,
+                failed: Vec::new(),
+                next_after: rows.last().map(|r| r.record_pk.clone()),
+                done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
+            };
+            for row in rows {
+                let ctx = FieldContext {
+                    table: batch.table.clone(),
+                    column: batch.column.clone(),
+                    record_pk: row.record_pk.clone(),
+                    row_version: row.value.row_version,
+                };
+                match self.rotate_one(&ctx, &policy, &row, org_id).await {
+                    Ok(value) => {
+                        target
+                            .write(&ctx, &value, row.data_subject_id.as_deref())
+                            .await
+                            .map_err(store)?;
+                        progress.rotated = progress.rotated.saturating_add(1);
+                    }
+                    Err(e) => progress.failed.push((row.record_pk, e.reason())),
+                }
+            }
+            Ok(progress)
         }
-        Ok(progress)
+        .await;
+        self.note("rotate_batch", result)
     }
 
     async fn rotate_one(
@@ -1675,98 +1755,102 @@ impl AsyncEngine {
         target: &dyn AsyncStorageBinding,
         batch: &RotationBatch,
     ) -> CoreResult<ValidationReport> {
-        if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
-            return fail(Reason::InvalidInput);
-        }
-        let policy = self.policy(&batch.table, &batch.column).await?;
-        let org_id = batch.org_id.as_deref();
-        let rows = source
-            .scan_for_rotation(
-                &batch.table,
-                &batch.column,
-                org_id,
-                &policy.key_label,
-                u32::MAX,
-                batch.after.as_deref(),
-                batch.limit,
-            )
-            .await
-            .map_err(store)?;
-        let mut report = ValidationReport {
-            blind_index_checked: policy.blind_index == BlindIndexMode::Standalone,
-            next_after: rows.last().map(|r| r.record_pk.clone()),
-            done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
-            ..ValidationReport::default()
-        };
-        for row in rows {
-            report.source_values = report.source_values.saturating_add(1);
-            let pk = row.record_pk.clone();
-            let source_ctx = FieldContext {
-                table: batch.table.clone(),
-                column: batch.column.clone(),
-                record_pk: row.record_pk.clone(),
-                row_version: row.value.row_version,
-            };
-            let source_plain = match self
-                .open_any(
-                    &source_ctx,
-                    &policy,
-                    &row.value,
-                    row.data_subject_id.as_deref(),
+        let result = async {
+            if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
+                return fail(Reason::InvalidInput);
+            }
+            let policy = self.policy(&batch.table, &batch.column).await?;
+            let org_id = batch.org_id.as_deref();
+            let rows = source
+                .scan_for_rotation(
+                    &batch.table,
+                    &batch.column,
+                    org_id,
+                    &policy.key_label,
+                    u32::MAX,
+                    batch.after.as_deref(),
+                    batch.limit,
                 )
                 .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    report.unreadable_at_source.push((pk, e.reason()));
+                .map_err(store)?;
+            let mut report = ValidationReport {
+                blind_index_checked: policy.blind_index == BlindIndexMode::Standalone,
+                next_after: rows.last().map(|r| r.record_pk.clone()),
+                done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
+                ..ValidationReport::default()
+            };
+            for row in rows {
+                report.source_values = report.source_values.saturating_add(1);
+                let pk = row.record_pk.clone();
+                let source_ctx = FieldContext {
+                    table: batch.table.clone(),
+                    column: batch.column.clone(),
+                    record_pk: row.record_pk.clone(),
+                    row_version: row.value.row_version,
+                };
+                let source_plain = match self
+                    .open_any(
+                        &source_ctx,
+                        &policy,
+                        &row.value,
+                        row.data_subject_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        report.unreadable_at_source.push((pk, e.reason()));
+                        continue;
+                    }
+                };
+                report.compared = report.compared.saturating_add(1);
+                let found = target.read(&source_ctx).await.map_err(store)?;
+                let Some(value) = found.filter(|v| v.binding.key_version == batch.target_version)
+                else {
+                    report.not_rotated.push(pk);
+                    continue;
+                };
+                let target_ctx = FieldContext {
+                    row_version: value.row_version,
+                    ..source_ctx
+                };
+                let Ok(target_plain) = self
+                    .open_any(&target_ctx, &policy, &value, row.data_subject_id.as_deref())
+                    .await
+                else {
+                    report.signature_failures.push(pk);
+                    continue;
+                };
+                report.verified = report.verified.saturating_add(1);
+                if Sha256::digest(&*source_plain) != Sha256::digest(&*target_plain) {
+                    report.plaintext_mismatches.push(pk);
                     continue;
                 }
-            };
-            report.compared = report.compared.saturating_add(1);
-            let found = target.read(&source_ctx).await.map_err(store)?;
-            let Some(value) = found.filter(|v| v.binding.key_version == batch.target_version)
-            else {
-                report.not_rotated.push(pk);
-                continue;
-            };
-            let target_ctx = FieldContext {
-                row_version: value.row_version,
-                ..source_ctx
-            };
-            let Ok(target_plain) = self
-                .open_any(&target_ctx, &policy, &value, row.data_subject_id.as_deref())
-                .await
-            else {
-                report.signature_failures.push(pk);
-                continue;
-            };
-            report.verified = report.verified.saturating_add(1);
-            if Sha256::digest(&*source_plain) != Sha256::digest(&*target_plain) {
-                report.plaintext_mismatches.push(pk);
-                continue;
-            }
-            if report.blind_index_checked {
-                let normalized = Self::normalized(&policy, &source_plain)?
-                    .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
-                let core = &self.core;
-                let (table, column) = (&batch.table, &batch.column);
-                let lookup = encoded(
-                    self.per_version(org_id, &policy.key_label, |keys| {
-                        core.blind_indexes(&keys.blind_index, table, column, &normalized)
-                    })
-                    .await?,
-                );
-                let consistent = match (&row.value.blind_index, &value.blind_index) {
-                    (None, None) => true,
-                    (Some(s), Some(t)) => lookup.contains(s) && lookup.contains(t),
-                    _ => false,
-                };
-                if !consistent {
-                    report.blind_index_mismatches.push(pk);
+                if report.blind_index_checked {
+                    let normalized = Self::normalized(&policy, &source_plain)?
+                        .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
+                    let core = &self.core;
+                    let (table, column) = (&batch.table, &batch.column);
+                    let lookup = encoded(
+                        self.per_version(org_id, &policy.key_label, |keys| {
+                            core.blind_indexes(&keys.blind_index, table, column, &normalized)
+                        })
+                        .await?,
+                    );
+                    let consistent = match (&row.value.blind_index, &value.blind_index) {
+                        (None, None) => true,
+                        (Some(s), Some(t)) => lookup.contains(s) && lookup.contains(t),
+                        _ => false,
+                    };
+                    if !consistent {
+                        report.blind_index_mismatches.push(pk);
+                    }
                 }
             }
+            Ok(report)
         }
-        Ok(report)
+        .await;
+        self.note("validate_batch", result)
     }
 
     /// Counts the values of a field on one side (all key versions), for the row-count check.
@@ -1777,28 +1861,32 @@ impl AsyncEngine {
         column: &str,
         org_id: Option<&str>,
     ) -> CoreResult<u64> {
-        let policy = self.policy(table, column).await?;
-        let mut after: Option<RecordPk> = None;
-        let mut count: u64 = 0;
-        loop {
-            let rows = side
-                .scan_for_rotation(
-                    table,
-                    column,
-                    org_id,
-                    &policy.key_label,
-                    u32::MAX,
-                    after.as_deref(),
-                    MAX_ROTATION_BATCH,
-                )
-                .await
-                .map_err(store)?;
-            count = count.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
-            if rows.len() < usize::try_from(MAX_ROTATION_BATCH).unwrap_or(usize::MAX) {
-                return Ok(count);
+        let result = async {
+            let policy = self.policy(table, column).await?;
+            let mut after: Option<RecordPk> = None;
+            let mut count: u64 = 0;
+            loop {
+                let rows = side
+                    .scan_for_rotation(
+                        table,
+                        column,
+                        org_id,
+                        &policy.key_label,
+                        u32::MAX,
+                        after.as_deref(),
+                        MAX_ROTATION_BATCH,
+                    )
+                    .await
+                    .map_err(store)?;
+                count = count.saturating_add(u64::try_from(rows.len()).unwrap_or(u64::MAX));
+                if rows.len() < usize::try_from(MAX_ROTATION_BATCH).unwrap_or(usize::MAX) {
+                    return Ok(count);
+                }
+                after = rows.last().map(|r| r.record_pk.clone());
             }
-            after = rows.last().map(|r| r.record_pk.clone());
         }
+        .await;
+        self.note("count_values", result)
     }
 
     async fn open_any(
@@ -1819,41 +1907,49 @@ impl AsyncEngine {
 
     /// The stored text form of a protected value, in its key version's encodings (Section 10).
     pub async fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
-        let e = self.resolver.resolve(&value.binding).await?.encodings;
-        Ok(StoredValue {
-            binding: value.binding.clone(),
-            ciphertext: e.value.encode(&value.stored_ciphertext),
-            signature: e.signature.encode(&value.signature),
-            blind_index: value
-                .blind_index
-                .as_deref()
-                .map(|b| e.blind_index.encode(b)),
-            row_version: value.row_version,
-        })
+        let result = async {
+            let e = self.resolver.resolve(&value.binding).await?.encodings;
+            Ok(StoredValue {
+                binding: value.binding.clone(),
+                ciphertext: e.value.encode(&value.stored_ciphertext),
+                signature: e.signature.encode(&value.signature),
+                blind_index: value
+                    .blind_index
+                    .as_deref()
+                    .map(|b| e.blind_index.encode(b)),
+                row_version: value.row_version,
+            })
+        }
+        .await;
+        self.note("to_stored", result)
     }
 
     /// Decodes a stored value; text that is not valid in its key version's encodings fails
     /// closed.
     pub async fn from_stored(&self, value: &StoredValue) -> CoreResult<ProtectedValue> {
-        use crate::limits::{MAX_BLIND_INDEX, MAX_SIGNATURE, MAX_STORED_VALUE, check_encoded};
-        check_encoded(&value.ciphertext, MAX_STORED_VALUE)?;
-        check_encoded(&value.signature, MAX_SIGNATURE)?;
-        if let Some(b) = &value.blind_index {
-            check_encoded(b, MAX_BLIND_INDEX)?;
+        let result = async {
+            use crate::limits::{MAX_BLIND_INDEX, MAX_SIGNATURE, MAX_STORED_VALUE, check_encoded};
+            check_encoded(&value.ciphertext, MAX_STORED_VALUE)?;
+            check_encoded(&value.signature, MAX_SIGNATURE)?;
+            if let Some(b) = &value.blind_index {
+                check_encoded(b, MAX_BLIND_INDEX)?;
+            }
+            let e = self.resolver.resolve(&value.binding).await?.encodings;
+            let bad = || CryptoError::new(Reason::ValueMalformed);
+            let blind_index = match &value.blind_index {
+                Some(b) => Some(e.blind_index.decode(b).ok_or_else(bad)?),
+                None => None,
+            };
+            Ok(ProtectedValue {
+                binding: value.binding.clone(),
+                stored_ciphertext: e.value.decode(&value.ciphertext).ok_or_else(bad)?,
+                signature: e.signature.decode(&value.signature).ok_or_else(bad)?,
+                blind_index,
+                row_version: value.row_version,
+            })
         }
-        let e = self.resolver.resolve(&value.binding).await?.encodings;
-        let bad = || CryptoError::new(Reason::ValueMalformed);
-        let blind_index = match &value.blind_index {
-            Some(b) => Some(e.blind_index.decode(b).ok_or_else(bad)?),
-            None => None,
-        };
-        Ok(ProtectedValue {
-            binding: value.binding.clone(),
-            stored_ciphertext: e.value.decode(&value.ciphertext).ok_or_else(bad)?,
-            signature: e.signature.decode(&value.signature).ok_or_else(bad)?,
-            blind_index,
-            row_version: value.row_version,
-        })
+        .await;
+        self.note("from_stored", result)
     }
 
     /// Protects a log field with the current version of a logging-purpose key label.
@@ -1864,9 +1960,13 @@ impl AsyncEngine {
         key_label: &str,
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let binding = self.current(org_id, key_label).await?;
-        let keys = self.resolver.resolve(&binding).await?;
-        self.core.protect_log_field(&keys, ctx, plaintext)
+        let result = async {
+            let binding = self.current(org_id, key_label).await?;
+            let keys = self.resolver.resolve(&binding).await?;
+            self.core.protect_log_field(&keys, ctx, plaintext)
+        }
+        .await;
+        self.note("protect_log_field", result)
     }
 
     /// Opens a log field with the key version its stored value names.
@@ -1875,8 +1975,12 @@ impl AsyncEngine {
         ctx: &LogContext,
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let keys = self.resolver.resolve(&value.binding).await?;
-        self.core.open_log_field(&keys, ctx, value)
+        let result = async {
+            let keys = self.resolver.resolve(&value.binding).await?;
+            self.core.open_log_field(&keys, ctx, value)
+        }
+        .await;
+        self.note("open_log_field", result)
     }
 
     /// Keys and a new UUIDv7 `file_id` for sealing a file under the current version of
@@ -1886,9 +1990,13 @@ impl AsyncEngine {
         key_label: &str,
         org_id: Option<&str>,
     ) -> CoreResult<(Arc<ResolvedFieldKeys>, String)> {
-        let binding = self.current(org_id, key_label).await?;
-        let keys = self.resolver.resolve(&binding).await?;
-        Ok((keys, self.new_uuid_v7()?))
+        let result = async {
+            let binding = self.current(org_id, key_label).await?;
+            let keys = self.resolver.resolve(&binding).await?;
+            Ok((keys, self.new_uuid_v7()?))
+        }
+        .await;
+        self.note("file_keys_for_write", result)
     }
 
     /// Keys for opening a file from its prefix (`"PQCF"`, length, header); the header's key label
@@ -1898,11 +2006,15 @@ impl AsyncEngine {
         prefix: &[u8],
         key_label: &str,
     ) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        let header = crate::files::parse_prefix(prefix)?;
-        if header.binding.key_label != key_label {
-            return fail(Reason::BindingMismatch);
+        let result = async {
+            let header = crate::files::parse_prefix(prefix)?;
+            if header.binding.key_label != key_label {
+                return fail(Reason::BindingMismatch);
+            }
+            self.resolver.resolve(&header.binding).await
         }
-        self.resolver.resolve(&header.binding).await
+        .await;
+        self.note("file_keys_for_read", result)
     }
 
     fn new_uuid_v7(&self) -> CoreResult<String> {
@@ -2132,25 +2244,29 @@ impl AsyncEngine {
         data_subject_id: &str,
         org_id: Option<&str>,
     ) -> CoreResult<ProtectedValue> {
-        let policy = self.subject_policy(ctx, data_subject_id).await?;
-        let binding = self.current(org_id, &policy.key_label).await?;
-        let keys = self.resolver.resolve(&binding).await?;
-        let subject = self
-            .subject_key_for_write(&binding, data_subject_id, &keys.encryption.cipher)
-            .await?;
-        let normalized = Self::normalized(&policy, plaintext)?;
-        let r = SubjectKeyRef {
-            data_subject_id,
-            subject_key_id: &subject.id,
-        };
-        self.core.protect_subject_field(
-            &keys,
-            &subject.key,
-            r,
-            ctx,
-            plaintext,
-            normalized.as_deref(),
-        )
+        let result = async {
+            let policy = self.subject_policy(ctx, data_subject_id).await?;
+            let binding = self.current(org_id, &policy.key_label).await?;
+            let keys = self.resolver.resolve(&binding).await?;
+            let subject = self
+                .subject_key_for_write(&binding, data_subject_id, &keys.encryption.cipher)
+                .await?;
+            let normalized = Self::normalized(&policy, plaintext)?;
+            let r = SubjectKeyRef {
+                data_subject_id,
+                subject_key_id: &subject.id,
+            };
+            self.core.protect_subject_field(
+                &keys,
+                &subject.key,
+                r,
+                ctx,
+                plaintext,
+                normalized.as_deref(),
+            )
+        }
+        .await;
+        self.note("protect_subject_field", result)
     }
 
     /// Opens a Mode C field: verifies first (the input binds the subject and subject key
@@ -2161,37 +2277,41 @@ impl AsyncEngine {
         value: &ProtectedValue,
         data_subject_id: &str,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
-        let policy = self.subject_policy(ctx, data_subject_id).await?;
-        if value.binding.key_label != policy.key_label {
-            return fail(Reason::BindingMismatch);
-        }
-        let keys = self.resolver.resolve(&value.binding).await?;
-        let k: SubjectCacheKey = (
-            value.binding.org_id.clone(),
-            data_subject_id.to_owned(),
-            policy.key_label.clone(),
-        );
-        let source = self.subject_key_source(&k).await?;
-        let subject_key_id = match &source {
-            Ok(key) => key.id.clone(),
-            Err(rec) => rec.subject_key_id.clone(),
-        };
-        let r = SubjectKeyRef {
-            data_subject_id,
-            subject_key_id: &subject_key_id,
-        };
-        // Verify first; only then obtain (unwrap) the subject key.
-        let verified = self.core.verify_subject_field(&keys, r, ctx, value)?;
-        let key = match source {
-            Ok(key) => key.key,
-            Err(rec) => {
-                self.unwrap_and_cache(&k, &rec, &keys.encryption.cipher)
-                    .await?
-                    .key
+        let result = async {
+            let policy = self.subject_policy(ctx, data_subject_id).await?;
+            if value.binding.key_label != policy.key_label {
+                return fail(Reason::BindingMismatch);
             }
-        };
-        self.core
-            .decrypt_verified_subject_field(&keys, verified, &key)
+            let keys = self.resolver.resolve(&value.binding).await?;
+            let k: SubjectCacheKey = (
+                value.binding.org_id.clone(),
+                data_subject_id.to_owned(),
+                policy.key_label.clone(),
+            );
+            let source = self.subject_key_source(&k).await?;
+            let subject_key_id = match &source {
+                Ok(key) => key.id.clone(),
+                Err(rec) => rec.subject_key_id.clone(),
+            };
+            let r = SubjectKeyRef {
+                data_subject_id,
+                subject_key_id: &subject_key_id,
+            };
+            // Verify first; only then obtain (unwrap) the subject key.
+            let verified = self.core.verify_subject_field(&keys, r, ctx, value)?;
+            let key = match source {
+                Ok(key) => key.key,
+                Err(rec) => {
+                    self.unwrap_and_cache(&k, &rec, &keys.encryption.cipher)
+                        .await?
+                        .key
+                }
+            };
+            self.core
+                .decrypt_verified_subject_field(&keys, verified, &key)
+        }
+        .await;
+        self.note("open_subject_field", result)
     }
 
     /// Places a legal hold on a data subject's keys (e.g., KYC or AML retention). The reason must
@@ -2202,14 +2322,18 @@ impl AsyncEngine {
         data_subject_id: &str,
         reason: &str,
     ) -> CoreResult<u64> {
-        if reason.trim().is_empty() || !crate::ids::is_canonical_uuid(data_subject_id) {
-            return fail(Reason::InvalidInput);
+        let result = async {
+            if reason.trim().is_empty() || !crate::ids::is_canonical_uuid(data_subject_id) {
+                return fail(Reason::InvalidInput);
+            }
+            self.subject_ports()?
+                .keys
+                .set_legal_hold(org_id, data_subject_id, Some(reason))
+                .await
+                .map_err(store)
         }
-        self.subject_ports()?
-            .keys
-            .set_legal_hold(org_id, data_subject_id, Some(reason))
-            .await
-            .map_err(store)
+        .await;
+        self.note("set_legal_hold", result)
     }
 
     /// Releases a legal hold. A deferred erasure runs when
@@ -2219,11 +2343,15 @@ impl AsyncEngine {
         org_id: Option<&str>,
         data_subject_id: &str,
     ) -> CoreResult<u64> {
-        self.subject_ports()?
-            .keys
-            .set_legal_hold(org_id, data_subject_id, None)
-            .await
-            .map_err(store)
+        let result = async {
+            self.subject_ports()?
+                .keys
+                .set_legal_hold(org_id, data_subject_id, None)
+                .await
+                .map_err(store)
+        }
+        .await;
+        self.note("release_legal_hold", result)
     }
 
     /// Erases a data subject (Section 9.8): deletes the wrapped subject keys, writes a tombstone per
@@ -2236,39 +2364,43 @@ impl AsyncEngine {
         org_id: Option<&str>,
         data_subject_id: &str,
     ) -> CoreResult<ErasureOutcome> {
-        if !crate::ids::is_canonical_uuid(data_subject_id) {
-            return fail(Reason::InvalidInput);
-        }
-        let ports = self.subject_ports()?;
-        let keys = ports
-            .keys
-            .find_for_subject(org_id, data_subject_id)
-            .await
-            .map_err(store)?;
-        if keys.iter().any(|k| k.legal_hold) {
-            ports
+        let result = async {
+            if !crate::ids::is_canonical_uuid(data_subject_id) {
+                return fail(Reason::InvalidInput);
+            }
+            let ports = self.subject_ports()?;
+            let keys = ports
                 .keys
-                .mark_erasure_deferred(org_id, data_subject_id)
+                .find_for_subject(org_id, data_subject_id)
                 .await
                 .map_err(store)?;
-            return Ok(ErasureOutcome::DeferredLegalHold);
-        }
-        let deleted = ports
-            .keys
-            .delete(org_id, data_subject_id, None)
-            .await
-            .map_err(store)?;
-        for label in keys.iter().map(|k| k.key_label.as_str()) {
-            let id = self.new_uuid_v7()?;
-            ports
+            if keys.iter().any(|k| k.legal_hold) {
+                ports
+                    .keys
+                    .mark_erasure_deferred(org_id, data_subject_id)
+                    .await
+                    .map_err(store)?;
+                return Ok(ErasureOutcome::DeferredLegalHold);
+            }
+            let deleted = ports
                 .keys
-                .tombstone(org_id, data_subject_id, label, &id)
+                .delete(org_id, data_subject_id, None)
                 .await
                 .map_err(store)?;
+            for label in keys.iter().map(|k| k.key_label.as_str()) {
+                let id = self.new_uuid_v7()?;
+                ports
+                    .keys
+                    .tombstone(org_id, data_subject_id, label, &id)
+                    .await
+                    .map_err(store)?;
+            }
+            self.subject_cache()
+                .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
+            Ok(ErasureOutcome::Executed { deleted })
         }
-        self.subject_cache()
-            .retain(|(o, s, _), _| !(o.as_deref() == org_id && s == data_subject_id));
-        Ok(ErasureOutcome::Executed { deleted })
+        .await;
+        self.note("erase_data_subject", result)
     }
 
     /// Lifts the erasure tombstone of a label so the identifier can receive a new subject key (an
@@ -2279,11 +2411,15 @@ impl AsyncEngine {
         data_subject_id: &str,
         key_label: &str,
     ) -> CoreResult<u64> {
-        self.subject_ports()?
-            .keys
-            .reinstate(org_id, data_subject_id, key_label)
-            .await
-            .map_err(store)
+        let result = async {
+            self.subject_ports()?
+                .keys
+                .reinstate(org_id, data_subject_id, key_label)
+                .await
+                .map_err(store)
+        }
+        .await;
+        self.note("reinstate_data_subject", result)
     }
 
     /// Re-wraps up to `limit` subject keys of a label under the current version's KEK after
@@ -2294,51 +2430,55 @@ impl AsyncEngine {
         key_label: &str,
         limit: u32,
     ) -> CoreResult<u64> {
-        let ports = self.subject_ports()?;
-        let current = self.current(org_id, key_label).await?;
-        let cipher = self
-            .metadata
-            .encryption_key(&current)
-            .await
-            .map_err(store)?
-            .ok_or(CryptoError::new(Reason::KeyNotFound))?
-            .cipher;
-        let kek_ref = self.kek_ref(&current, true).await?;
-        let mut done: u64 = 0;
-        for rec in ports
-            .keys
-            .find_stale(org_id, key_label, current.key_version, limit)
-            .await
-            .map_err(store)?
-        {
-            let key = self.unwrap_subject_key(&rec, &cipher).await?;
-            let wrapped = ports
-                .wrapper
-                .wrap(
-                    KekBinding {
-                        binding: &current,
-                        kek_ref: &kek_ref,
-                    },
-                    &key,
-                )
-                .await?;
-            let ok = ports
-                .keys
-                .rewrap(
-                    org_id,
-                    &rec.data_subject_id,
-                    key_label,
-                    rec.wrapping_key_version,
-                    current.key_version,
-                    &wrapped,
-                )
+        let result = async {
+            let ports = self.subject_ports()?;
+            let current = self.current(org_id, key_label).await?;
+            let cipher = self
+                .metadata
+                .encryption_key(&current)
                 .await
-                .map_err(store)?;
-            if ok {
-                done = done.saturating_add(1);
+                .map_err(store)?
+                .ok_or(CryptoError::new(Reason::KeyNotFound))?
+                .cipher;
+            let kek_ref = self.kek_ref(&current, true).await?;
+            let mut done: u64 = 0;
+            for rec in ports
+                .keys
+                .find_stale(org_id, key_label, current.key_version, limit)
+                .await
+                .map_err(store)?
+            {
+                let key = self.unwrap_subject_key(&rec, &cipher).await?;
+                let wrapped = ports
+                    .wrapper
+                    .wrap(
+                        KekBinding {
+                            binding: &current,
+                            kek_ref: &kek_ref,
+                        },
+                        &key,
+                    )
+                    .await?;
+                let ok = ports
+                    .keys
+                    .rewrap(
+                        org_id,
+                        &rec.data_subject_id,
+                        key_label,
+                        rec.wrapping_key_version,
+                        current.key_version,
+                        &wrapped,
+                    )
+                    .await
+                    .map_err(store)?;
+                if ok {
+                    done = done.saturating_add(1);
+                }
             }
+            Ok(done)
         }
-        Ok(done)
+        .await;
+        self.note("rewrap_subject_keys", result)
     }
 }
 
@@ -2367,6 +2507,12 @@ impl Engine {
                 key_cache_ttl_seconds,
             ),
         }
+    }
+
+    /// See [`AsyncEngine::with_events`].
+    pub fn with_events(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.inner = self.inner.with_events(sink);
+        self
     }
 
     /// Enables Mode C fields and erasure.
