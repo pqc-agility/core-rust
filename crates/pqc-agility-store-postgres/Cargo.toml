@@ -1,0 +1,29 @@
+[package]
+name = "pqc-agility-store-postgres"
+description = "PostgreSQL store adapter for the PQC Agility library (schema: spec/schema/postgresql)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+pqc-agility-core = { path = "../pqc-agility-core" }
+base64 = "0.22"
+serde_json = "1"
+sha2 = "0.10"
+zeroize = "1"
+uuid = "1.29"
+postgres = { version = "=0.19.15", features = ["with-uuid-1", "with-serde_json-1"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-postgres-rustls = "=0.14.0"
+webpki-roots = "1"
+
+[dev-dependencies]
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+pqc-agility-adapter-conformance = { path = "../pqc-agility-adapter-conformance" }
+
+[lints]
+workspace = true

@@ -158,6 +158,28 @@ jobs:
           PQCA_TEST_MYSQL_HOST: 127.0.0.1
           PQCA_TEST_MYSQL_PORT: "13307"
 
+  postgres:
+    name: PostgreSQL store adapter (PostgreSQL 19, least-privilege roles)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Start PostgreSQL 19 and load the generated schema, policy pack, and test users
+        run: |
+          PW=$(openssl rand -hex 16)
+          echo "::add-mask::$PW"
+          docker run -d --name pqca-postgres -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=pqca -p 15432:5432 postgres:19.0
+          for i in $(seq 1 90); do docker exec pqca-postgres env PGPASSWORD="$PW" psql -h127.0.0.1 -U postgres -d pqca -c "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
+          for f in spec/schema/postgresql/0*.sql spec/policy-packs/core/2026.12.3/pack.postgresql.sql ci/postgres-test-users.sql; do
+            docker exec -i pqca-postgres env PGPASSWORD="$PW" psql -q -v ON_ERROR_STOP=1 -h127.0.0.1 -U postgres -d pqca < "$f"
+          done
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-store-postgres -- --nocapture
+        env:
+          PQCA_TEST_PG_HOST: 127.0.0.1
+          PQCA_TEST_PG_PORT: "15432"
+
   aws-kms:
     name: AWS KMS key-wrapping adapter (local-kms emulator)
     runs-on: ubuntu-latest

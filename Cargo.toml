@@ -11,6 +11,7 @@ members = [
     "crates/pqc-agility-aws-sigv4",
     "crates/pqc-agility-objectstore-s3",
     "crates/pqc-agility-adapter-conformance",
+    "crates/pqc-agility-store-postgres",
 ]
 # The OpenSSL provider needs OpenSSL 3.5+ development files, which most systems do not have yet;
 # it is built and tested in its own CI job (see ci/build-openssl-fips.sh).
@@ -24,6 +25,7 @@ default-members = [
     "crates/pqc-agility-aws-sigv4",
     "crates/pqc-agility-objectstore-s3",
     "crates/pqc-agility-adapter-conformance",
+    "crates/pqc-agility-store-postgres",
 ]
 
 [workspace.package]
