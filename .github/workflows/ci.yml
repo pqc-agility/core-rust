@@ -24,6 +24,8 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: unsafe code only in the permitted modules (engineering standards 3.2)
+        run: bash ci/check-unsafe.sh
 
   test:
     name: Tests (${{ matrix.os }})
@@ -176,6 +178,16 @@ jobs:
           done
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p pqc-agility-store-postgres -- --nocapture
+        env:
+          PQCA_TEST_PG_HOST: 127.0.0.1
+          PQCA_TEST_PG_PORT: "15432"
+      - name: C ABI under Valgrind (boundary tests and the end-to-end test against the database)
+        run: |
+          sudo apt-get update && sudo apt-get install -y valgrind
+          bins=$(cargo test --locked -p pqc-agility-ffi --lib --test abi_postgres --no-run --message-format=json             | grep -o '"executable":"[^"]*"' | cut -d'"' -f4)
+          for b in $bins; do
+            valgrind --error-exitcode=1 --leak-check=full --show-possibly-lost=no --errors-for-leak-kinds=definite --quiet               "$b" --test-threads=1
+          done
         env:
           PQCA_TEST_PG_HOST: 127.0.0.1
           PQCA_TEST_PG_PORT: "15432"
