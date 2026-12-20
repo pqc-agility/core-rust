@@ -19,7 +19,7 @@ use mysql::prelude::Queryable;
 use mysql::{TxOpts, Value};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext, Reason};
-use pqc_agility_core::engine::{Engine, SubjectPorts, SystemClock};
+use pqc_agility_core::engine::{Engine, RotationBatch, SubjectPorts, SystemClock};
 use pqc_agility_core::memory::KeySetSpec;
 use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::storage::StorageBinding;
@@ -307,8 +307,15 @@ fn storage_binding_adapters() {
     )
     .unwrap();
     let customer = uuid();
-    let e_ctx = ctx("customers_example", "email", &[&customer]);
-    let d_ctx = ctx("customers_example", "date_of_birth", &[&customer]);
+    // The table keeps a row version (1 for a new row); values are signed under it.
+    let e_ctx = FieldContext {
+        row_version: Some(1),
+        ..ctx("customers_example", "email", &[&customer])
+    };
+    let d_ctx = FieldContext {
+        row_version: Some(1),
+        ..ctx("customers_example", "date_of_birth", &[&customer])
+    };
 
     // The application inserts the business row with the protected columns (or through its ORM).
     let email = engine
@@ -418,4 +425,149 @@ fn storage_binding_adapters() {
     assert_eq!(inline.delete(&d_ctx).unwrap(), 1);
     assert!(inline.read(&d_ctx).unwrap().is_none());
     assert!(inline.read(&e_ctx).unwrap().is_some());
+
+    // ------------------------------------------------------------------ rotation (Section 11)
+    let mut rows = Vec::new();
+    for i in 0..3 {
+        let row = uuid();
+        let c = ctx("customers", "email", &[&row]);
+        let v = engine
+            .protect_field(&c, format!("r{i}@example.com").as_bytes(), Some(&org))
+            .unwrap();
+        sidecar
+            .write(&c, &engine.to_stored(&v).unwrap(), Some(&bob))
+            .unwrap();
+        rows.push(row);
+    }
+    // Version 2 becomes active; version 1 stays readable during the migration.
+    dev.provision(
+        &Binding {
+            key_version: 2,
+            ..bind("contact-pii")
+        },
+        &KeySetSpec {
+            cipher: "AES-256-CTR".into(),
+            kem: None,
+            ds_algorithm: "HMAC-SHA512".into(),
+            blind_index: Some("HMAC-SHA512".into()),
+            subject_kek: false,
+        },
+    )
+    .unwrap();
+    dev.set_status(
+        &bind("contact-pii"),
+        pqc_agility_core::crypto_core::KeyStatus::VerifyDecryptOnly,
+    )
+    .unwrap();
+
+    // Sidecar source (the replica) to a separate target, two values per batch.
+    let target: Arc<MySqlSidecarBinding> = Arc::new(
+        MySqlSidecarBinding::new(
+            rt_pool.clone(),
+            &format!("{service}-target"),
+            APP,
+            "crypto_envelopes",
+            chain.clone(),
+        )
+        .unwrap(),
+    );
+    let source: Arc<MySqlSidecarBinding> = Arc::new(sidecar);
+    let mut after = None;
+    let (mut rotated, mut batches) = (0, 0);
+    loop {
+        let p = engine
+            .rotate_batch(
+                source.clone(),
+                target.clone(),
+                &RotationBatch {
+                    table: "customers".into(),
+                    column: "email".into(),
+                    org_id: Some(org.clone()),
+                    target_version: 2,
+                    after,
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        rotated += p.rotated;
+        batches += 1;
+        if p.done {
+            break;
+        }
+        after = p.next_after;
+    }
+    // Three new rows plus the composite-key row of the first part.
+    assert_eq!(
+        (rotated, batches),
+        (4, 3),
+        "a full last batch needs one more, empty, batch"
+    );
+    let r0 = ctx("customers", "email", &[&rows[0]]);
+    let moved = target.read(&r0).unwrap().unwrap();
+    assert_eq!(moved.binding.key_version, 2);
+    assert_eq!(
+        *engine
+            .open_field(&r0, &engine.from_stored(&moved).unwrap())
+            .unwrap(),
+        b"r0@example.com"
+    );
+    let q = engine
+        .blind_index_query_values("customers", "email", "r2@example.com", Some(&org))
+        .unwrap();
+    assert_eq!(q.len(), 2, "one index per usable version");
+    assert_eq!(
+        target
+            .find_by_blind_index("customers", "email", &q)
+            .unwrap(),
+        vec![vec![rows[2].clone()]]
+    );
+    // The source (live database) is never rewritten.
+    assert_eq!(source.read(&r0).unwrap().unwrap().binding.key_version, 1);
+
+    // Inline: the target database has the same schema (here the same table stands in for it).
+    let inline: Arc<MySqlInlineBinding> = Arc::new(inline);
+    let p = engine
+        .rotate_batch(
+            inline.clone(),
+            inline.clone(),
+            &RotationBatch {
+                table: "customers_example".into(),
+                column: "email".into(),
+                org_id: Some(org.clone()),
+                target_version: 2,
+                after: None,
+                limit: 100,
+            },
+        )
+        .unwrap();
+    assert_eq!((p.rotated, p.failed.len(), p.done), (1, 0, true));
+    assert_eq!(p.next_after, Some(vec![customer.clone()]));
+    let moved = inline.read(&e_ctx).unwrap().unwrap();
+    assert_eq!(moved.binding.key_version, 2);
+    assert_eq!(
+        *engine
+            .open_field(&e_ctx, &engine.from_stored(&moved).unwrap())
+            .unwrap(),
+        b"carol@example.com"
+    );
+    // Nothing is left under version 1.
+    let again = engine
+        .rotate_batch(
+            inline.clone(),
+            inline,
+            &RotationBatch {
+                table: "customers_example".into(),
+                column: "email".into(),
+                org_id: Some(org.clone()),
+                target_version: 2,
+                after: None,
+                limit: 100,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (again.rotated, again.next_after, again.done),
+        (0, None, true)
+    );
 }

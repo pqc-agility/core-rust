@@ -169,6 +169,39 @@ pub trait StorageBinding: Send + Sync {
     ) -> StoreResult<u64>;
 }
 
+/// A protected value read for rotation (Section 11), with the row it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationRow {
+    /// Canonical primary-key parts of the business row.
+    pub record_pk: RecordPk,
+    /// The value as stored.
+    pub value: StoredValue,
+    /// The row's data subject, when recorded (required for Mode C fields).
+    pub data_subject_id: Option<String>,
+}
+
+/// Upper bound on a rotation batch.
+pub const MAX_ROTATION_BATCH: u32 = 10_000;
+
+/// Read side for rotation workers, normally on a read replica of the source database (Section 11
+/// step 3): values of one field still under an older key version, in record-key order.
+pub trait RotationSource: Send + Sync {
+    /// Up to `limit` values of `table.column` for (`org_id`, `key_label`) with
+    /// `key_version < below_version`, after the record key `after` (keyset paging), ordered by
+    /// record key.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_for_rotation(
+        &self,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        key_label: &str,
+        below_version: u32,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> StoreResult<Vec<RotationRow>>;
+}
+
 /// Validates a lookup list.
 pub fn check_lookup(blind_indexes: &[String]) -> StoreResult<()> {
     if blind_indexes.is_empty()
@@ -282,6 +315,53 @@ impl StorageBinding for MemoryStorageBinding {
             }
         }
         Ok(n)
+    }
+}
+
+impl RotationSource for MemoryStorageBinding {
+    fn scan_for_rotation(
+        &self,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        key_label: &str,
+        below_version: u32,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> StoreResult<Vec<RotationRow>> {
+        let after = match after {
+            Some(a) => Some(record_pk_string(a).ok_or(StoreError("record_pk".into()))?),
+            None => None,
+        };
+        let mut rows: Vec<(String, RotationRow)> = self
+            .map()
+            .iter()
+            .filter(|((t, c, pk), e)| {
+                let b = &e.value.binding;
+                t == table
+                    && c == column
+                    && b.org_id.as_deref() == org_id
+                    && b.key_label == key_label
+                    && b.key_version < below_version
+                    && after.as_ref().is_none_or(|a| pk > a)
+            })
+            .filter_map(|((_, _, pk), e)| {
+                Some((
+                    pk.clone(),
+                    RotationRow {
+                        record_pk: parse_record_pk(pk)?,
+                        value: e.value.clone(),
+                        data_subject_id: e.data_subject_id.clone(),
+                    },
+                ))
+            })
+            .collect();
+        rows.sort_by(|x, y| x.0.cmp(&y.0));
+        Ok(rows
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|(_, r)| r)
+            .collect())
     }
 }
 

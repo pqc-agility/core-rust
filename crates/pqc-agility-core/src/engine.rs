@@ -24,6 +24,7 @@ use crate::async_ports::{
     AsyncKeyMetadataRepository, AsyncKeyWrapper, AsyncReplayGuardStore, AsyncSecretKeyStore,
     AsyncWireChannelPolicyRepository, Inline, block_on,
 };
+use crate::async_ports::{AsyncRotationSource, AsyncStorageBinding};
 use crate::cache::TtlCache;
 use crate::chain::{ProviderChain, Resolution};
 use crate::composite;
@@ -34,7 +35,10 @@ use crate::crypto_core::{
 };
 use crate::hybrid;
 use crate::provider::KeyHandle;
-use crate::storage::{StoredValue, TextEncoding, ValueEncodings};
+use crate::storage::{
+    MAX_ROTATION_BATCH, RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue,
+    TextEncoding, ValueEncodings,
+};
 use crate::subject::{
     DataSubjectKeyRepository, ErasureOutcome, KekBinding, KeyWrapper, WrappedSubjectKey,
 };
@@ -52,6 +56,37 @@ fn encoded(found: Vec<(Vec<u8>, TextEncoding)>) -> Vec<String> {
     v.sort();
     v.dedup();
     v
+}
+
+/// One batch of a rotation worker (Section 11 step 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationBatch {
+    /// Table of the protected field.
+    pub table: String,
+    /// Column of the protected field.
+    pub column: String,
+    /// Organization (`org_id`) of the key label.
+    pub org_id: Option<String>,
+    /// The version values are moved to; must be the label's `active` version.
+    pub target_version: u32,
+    /// Record key to continue after (the previous batch's `next_after`).
+    pub after: Option<RecordPk>,
+    /// Batch size (1 to [`MAX_ROTATION_BATCH`]).
+    pub limit: u32,
+}
+
+/// Outcome of one batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationProgress {
+    /// Values re-protected under the target version and written to the target.
+    pub rotated: u64,
+    /// Values that could not be rotated, with the internal reason (e.g., `KeyNotFound` for an
+    /// erased data subject, `MacInvalid` for an altered value); left unchanged.
+    pub failed: Vec<(RecordPk, Reason)>,
+    /// Continue after this record key; `None` when the batch was empty.
+    pub next_after: Option<RecordPk>,
+    /// The source returned fewer values than requested: this pass is complete.
+    pub done: bool,
 }
 
 // ----------------------------------------------------------------------------- ports
@@ -1413,6 +1448,101 @@ impl AsyncEngine {
         .await
     }
 
+    /// Rotates one batch of a field (Section 11 step 3): reads values still under an older key
+    /// version from `source` (normally a read replica), verifies and decrypts each, re-protects it
+    /// under the target version (re-encrypt, re-sign, recompute the blind index), checks that the
+    /// new value opens to the same plaintext, and writes it to `target` (normally the separate
+    /// target database). Values that fail are reported and left unchanged. Compound blind-index
+    /// fields are not supported here (their index needs the other columns' plaintexts).
+    pub async fn rotate_batch(
+        &self,
+        source: &dyn AsyncRotationSource,
+        target: &dyn AsyncStorageBinding,
+        batch: &RotationBatch,
+    ) -> CoreResult<RotationProgress> {
+        if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
+            return fail(Reason::InvalidInput);
+        }
+        let policy = self.policy(&batch.table, &batch.column).await?;
+        if policy.blind_index == BlindIndexMode::Compound {
+            return fail(Reason::PolicyNotSupported);
+        }
+        let org_id = batch.org_id.as_deref();
+        let current = self.current(org_id, &policy.key_label).await?;
+        if current.key_version != batch.target_version {
+            return fail(Reason::BindingMismatch);
+        }
+        let rows = source
+            .scan_for_rotation(
+                &batch.table,
+                &batch.column,
+                org_id,
+                &policy.key_label,
+                batch.target_version,
+                batch.after.as_deref(),
+                batch.limit,
+            )
+            .await
+            .map_err(store)?;
+        let mut progress = RotationProgress {
+            rotated: 0,
+            failed: Vec::new(),
+            next_after: rows.last().map(|r| r.record_pk.clone()),
+            done: rows.len() < usize::try_from(batch.limit).unwrap_or(usize::MAX),
+        };
+        for row in rows {
+            let ctx = FieldContext {
+                table: batch.table.clone(),
+                column: batch.column.clone(),
+                record_pk: row.record_pk.clone(),
+                row_version: row.value.row_version,
+            };
+            match self.rotate_one(&ctx, &policy, &row, org_id).await {
+                Ok(value) => {
+                    target
+                        .write(&ctx, &value, row.data_subject_id.as_deref())
+                        .await
+                        .map_err(store)?;
+                    progress.rotated = progress.rotated.saturating_add(1);
+                }
+                Err(e) => progress.failed.push((row.record_pk, e.reason())),
+            }
+        }
+        Ok(progress)
+    }
+
+    async fn rotate_one(
+        &self,
+        ctx: &FieldContext,
+        policy: &FieldPolicy,
+        row: &RotationRow,
+        org_id: Option<&str>,
+    ) -> CoreResult<StoredValue> {
+        let old = self.from_stored(&row.value).await?;
+        let new = if policy.data_subject_scope {
+            let subject = row
+                .data_subject_id
+                .as_deref()
+                .ok_or(CryptoError::new(Reason::InvalidInput))?;
+            let plain = self.open_subject_field(ctx, &old, subject).await?;
+            let new = self
+                .protect_subject_field(ctx, &plain, subject, org_id)
+                .await?;
+            if *self.open_subject_field(ctx, &new, subject).await? != *plain {
+                return fail(Reason::DecryptionFailed);
+            }
+            new
+        } else {
+            let plain = self.open_field(ctx, &old).await?;
+            let new = self.protect_field(ctx, &plain, org_id).await?;
+            if *self.open_field(ctx, &new).await? != *plain {
+                return fail(Reason::DecryptionFailed);
+            }
+            new
+        };
+        self.to_stored(&new).await
+    }
+
     /// The stored text form of a protected value, in its key version's encodings (Section 10).
     pub async fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
         let e = self.resolver.resolve(&value.binding).await?.encodings;
@@ -2161,6 +2291,17 @@ impl Engine {
             self.inner
                 .reinstate_data_subject(org_id, data_subject_id, key_label),
         )
+    }
+
+    /// See [`AsyncEngine::rotate_batch`]; blocking ports.
+    pub fn rotate_batch(
+        &self,
+        source: Arc<dyn RotationSource>,
+        target: Arc<dyn StorageBinding>,
+        batch: &RotationBatch,
+    ) -> CoreResult<RotationProgress> {
+        let (source, target) = (Inline(source), Inline(target));
+        block_on(self.inner.rotate_batch(&source, &target, batch))
     }
 
     /// See [`AsyncEngine::to_stored`].

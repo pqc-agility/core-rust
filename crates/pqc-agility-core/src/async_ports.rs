@@ -26,7 +26,7 @@ use crate::engine::{
     StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
 };
 use crate::provider::KeyHandle;
-use crate::storage::{RecordPk, StorageBinding, StoredValue};
+use crate::storage::{RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue};
 use crate::subject::{DataSubjectKeyRepository, KekBinding, KeyWrapper, WrappedSubjectKey};
 use crate::wire::Channel;
 
@@ -1010,6 +1010,69 @@ impl<T: StorageBinding + ?Sized + 'static> AsyncStorageBinding for Offload<T> {
             key_labels.map(<[String]>::to_vec),
         );
         self.run(move |s| s.clear_blind_indexes_for_subject(o.as_deref(), &d, l.as_deref()))
+    }
+}
+
+/// Asynchronous rotation read side.
+pub trait AsyncRotationSource: Send + Sync {
+    /// See [`RotationSource::scan_for_rotation`].
+    #[allow(clippy::too_many_arguments)]
+    fn scan_for_rotation<'a>(
+        &'a self,
+        table: &'a str,
+        column: &'a str,
+        org_id: Option<&'a str>,
+        key_label: &'a str,
+        below_version: u32,
+        after: Option<&'a [String]>,
+        limit: u32,
+    ) -> PortFuture<'a, Vec<RotationRow>>;
+}
+
+impl<T: RotationSource + ?Sized> AsyncRotationSource for Inline<T> {
+    fn scan_for_rotation<'a>(
+        &'a self,
+        table: &'a str,
+        column: &'a str,
+        org_id: Option<&'a str>,
+        key_label: &'a str,
+        below_version: u32,
+        after: Option<&'a [String]>,
+        limit: u32,
+    ) -> PortFuture<'a, Vec<RotationRow>> {
+        ready(self.0.scan_for_rotation(
+            table,
+            column,
+            org_id,
+            key_label,
+            below_version,
+            after,
+            limit,
+        ))
+    }
+}
+
+impl<T: RotationSource + ?Sized + 'static> AsyncRotationSource for Offload<T> {
+    fn scan_for_rotation<'a>(
+        &'a self,
+        table: &'a str,
+        column: &'a str,
+        org_id: Option<&'a str>,
+        key_label: &'a str,
+        below_version: u32,
+        after: Option<&'a [String]>,
+        limit: u32,
+    ) -> PortFuture<'a, Vec<RotationRow>> {
+        let (t, c, o, l, a) = (
+            table.to_owned(),
+            column.to_owned(),
+            own(org_id),
+            key_label.to_owned(),
+            after.map(<[String]>::to_vec),
+        );
+        self.run(move |s| {
+            s.scan_for_rotation(&t, &c, o.as_deref(), &l, below_version, a.as_deref(), limit)
+        })
     }
 }
 

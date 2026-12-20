@@ -20,7 +20,8 @@ use pqc_agility_core::crypto_core::{Binding, FieldContext};
 use pqc_agility_core::engine::{StoreError, StoreResult};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::storage::{
-    RecordPk, StorageBinding, StoredValue, check_lookup, parse_record_pk, record_pk_string,
+    MAX_ROTATION_BATCH, RecordPk, RotationRow, RotationSource, StorageBinding, StoredValue,
+    check_lookup, parse_record_pk, record_pk_string,
 };
 
 use crate::{db, ident, time};
@@ -795,5 +796,194 @@ impl StorageBinding for MySqlInlineBinding {
             }
         }
         Ok(cleared)
+    }
+}
+
+// ============================================================================= rotation reads
+
+fn opt_at<T: mysql::prelude::FromValue>(row: &Row, i: usize) -> StoreResult<Option<T>> {
+    match row.get_opt::<Option<T>, usize>(i) {
+        Some(Ok(v)) => Ok(v),
+        _ => Err(StoreError("unexpected column value".into())),
+    }
+}
+
+fn rotation_limit(limit: u32) -> StoreResult<u32> {
+    if limit == 0 || limit > MAX_ROTATION_BATCH {
+        return Err(StoreError("rotation batch size".into()));
+    }
+    Ok(limit)
+}
+
+impl RotationSource for MySqlSidecarBinding {
+    fn scan_for_rotation(
+        &self,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        key_label: &str,
+        below_version: u32,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> StoreResult<Vec<RotationRow>> {
+        let limit = rotation_limit(limit)?;
+        let mut params: Vec<Value> = vec![
+            self.service.as_str().into(),
+            name(table)?.into(),
+            name(column)?.into(),
+            org_id.into(),
+            key_label.into(),
+            below_version.into(),
+        ];
+        let after_filter = match after {
+            Some(a) => {
+                let pk = record_pk_string(a).ok_or(StoreError("invalid record_pk".into()))?;
+                params.push(pk.into());
+                " AND record_pk > ?"
+            }
+            None => "",
+        };
+        params.push(limit.into());
+        let rows: Vec<Row> = self
+            .conn()?
+            .exec(
+                format!(
+                    "SELECT record_pk, org_id, key_label, key_version, row_version, ciphertext_value, value_ds, value_bi, \
+                     data_subject_id FROM {} WHERE service_name = ? AND table_name = ? AND column_name = ? \
+                     AND org_id <=> ? AND key_label = ? AND key_version < ?{after_filter} ORDER BY record_pk LIMIT ?",
+                    self.t
+                ),
+                params,
+            )
+            .map_err(db)?;
+        rows.iter()
+            .map(|r| {
+                let pk: String = opt_at(r, 0)?.ok_or(StoreError("record_pk".into()))?;
+                let (Some(key_label), Some(key_version), Some(ciphertext), Some(signature)) = (
+                    opt_at::<String>(r, 2)?,
+                    opt_at::<u32>(r, 3)?,
+                    opt_at::<String>(r, 5)?,
+                    opt_at::<String>(r, 6)?,
+                ) else {
+                    return Err(StoreError("incomplete envelope".into()));
+                };
+                Ok(RotationRow {
+                    record_pk: parse_record_pk(&pk).ok_or(StoreError("stored record_pk".into()))?,
+                    value: StoredValue {
+                        binding: Binding {
+                            org_id: opt_at(r, 1)?,
+                            key_label,
+                            key_version,
+                        },
+                        ciphertext,
+                        signature,
+                        blind_index: opt_at(r, 7)?,
+                        row_version: opt_at(r, 4)?,
+                    },
+                    data_subject_id: opt_at(r, 8)?,
+                })
+            })
+            .collect()
+    }
+}
+
+impl RotationSource for MySqlInlineBinding {
+    fn scan_for_rotation(
+        &self,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        key_label: &str,
+        below_version: u32,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> StoreResult<Vec<RotationRow>> {
+        let limit = rotation_limit(limit)?;
+        let t = self.table(table)?;
+        let f = t
+            .fields
+            .iter()
+            .find(|f| f.column == column)
+            .ok_or(StoreError("column not bound".into()))?;
+        let opt = |c: &Option<String>| c.as_ref().map_or("NULL".to_owned(), |c| format!("`{c}`"));
+        let pk_list = t
+            .pk_columns
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pk_cast = t
+            .pk_columns
+            .iter()
+            .map(|c| format!("CAST(`{c}` AS CHAR)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut filter = format!(
+            "`{}` = ? AND `{}` < ? AND `{}` IS NOT NULL",
+            f.label_column, f.version_column, f.column
+        );
+        let mut params: Vec<Value> = vec![key_label.into(), below_version.into()];
+        if let Some(o) = &t.org_column {
+            filter.push_str(&format!(" AND `{o}` <=> ?"));
+            params.push(org_id.into());
+        }
+        if let Some(a) = after {
+            params.extend(t.pk_params(a)?);
+            filter.push_str(&format!(
+                " AND ({pk_list}) > ({})",
+                placeholders(t.pk_columns.len())
+            ));
+        }
+        params.push(limit.into());
+        let rows: Vec<Row> = self
+            .conn()?
+            .exec(
+                format!(
+                    "SELECT {pk_cast}, `{}`, `{}`, {}, `{}`, `{}`, {}, {}, {} FROM {} WHERE {filter} ORDER BY {pk_list} LIMIT ?",
+                    f.column,
+                    f.ds_column,
+                    opt(&f.bi_column),
+                    f.label_column,
+                    f.version_column,
+                    opt(&t.org_column),
+                    opt(&t.row_version_column),
+                    opt(&t.subject_column),
+                    self.qualified(t),
+                ),
+                params,
+            )
+            .map_err(db)?;
+        let n = t.pk_columns.len();
+        let at = |i: usize| n.saturating_add(i);
+        rows.iter()
+            .map(|r| {
+                let record_pk = (0..n)
+                    .map(|i| opt_at::<String>(r, i)?.ok_or(StoreError("record key".into())))
+                    .collect::<StoreResult<Vec<String>>>()?;
+                let (Some(ciphertext), Some(signature), Some(key_label), Some(key_version)) = (
+                    opt_at::<String>(r, at(0))?,
+                    opt_at::<String>(r, at(1))?,
+                    opt_at::<String>(r, at(3))?,
+                    opt_at::<u32>(r, at(4))?,
+                ) else {
+                    return Err(StoreError("incomplete protected value".into()));
+                };
+                Ok(RotationRow {
+                    record_pk,
+                    value: StoredValue {
+                        binding: Binding {
+                            org_id: opt_at(r, at(5))?,
+                            key_label,
+                            key_version,
+                        },
+                        ciphertext,
+                        signature,
+                        blind_index: opt_at(r, at(2))?,
+                        row_version: opt_at(r, at(6))?,
+                    },
+                    data_subject_id: opt_at(r, at(7))?,
+                })
+            })
+            .collect()
     }
 }
