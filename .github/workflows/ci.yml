@@ -196,10 +196,12 @@ jobs:
           TOKEN=$(openssl rand -hex 16)
           echo "::add-mask::$TOKEN"
           echo "PQCA_TEST_VAULT_TOKEN=$TOKEN" >> "$GITHUB_ENV"
-          docker run -d --name openbao-tls -p 18210:8200 openbao/openbao:2.7.3 server -dev -dev-tls             -dev-tls-cert-dir=/tmp/certs -dev-root-token-id="$TOKEN" -dev-listen-address=0.0.0.0:8200
+          # Dev TLS mode generates a CA and server certificate in a temporary directory and logs
+          # the CA file's path.
+          docker run -d --name openbao-tls -p 18210:8200 openbao/openbao:2.7.3 server -dev -dev-tls -dev-root-token-id="$TOKEN" -dev-listen-address=0.0.0.0:8200
           for i in $(seq 1 30); do curl -skf https://127.0.0.1:18210/v1/sys/health >/dev/null && break; sleep 2; done
-          docker exec openbao-tls sh -c 'ls /tmp/certs'
-          ca=$(docker exec openbao-tls sh -c 'ls /tmp/certs/*ca*.pem' | head -1)
+          ca=$(docker logs openbao-tls 2>&1 | grep -oE '/[^ "]*ca[^ "]*\.pem' | head -1)
+          if [ -z "$ca" ] || ! curl -skf https://127.0.0.1:18210/v1/sys/health >/dev/null; then docker logs openbao-tls; exit 1; fi
           docker cp "openbao-tls:$ca" /tmp/openbao-ca.pem
           echo "PQCA_TEST_VAULT_CA_FILE=/tmp/openbao-ca.pem" >> "$GITHUB_ENV"
           echo "PQCA_TEST_VAULT_TLS_ADDR=https://127.0.0.1:18210" >> "$GITHUB_ENV"
