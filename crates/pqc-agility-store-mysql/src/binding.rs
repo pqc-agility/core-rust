@@ -314,158 +314,24 @@ impl StorageBinding for MySqlSidecarBinding {
 
 // ============================================================================= inline
 
-/// One protected column of an inline table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineField {
-    /// The column holding the encoded ciphertext.
-    pub column: String,
-    /// Signature or MAC column (default `<column>_ds`).
-    pub ds_column: String,
-    /// Blind-index column for searchable fields (`<column>_bi` via [`Self::searchable`]).
-    pub bi_column: Option<String>,
-    /// `key_label` column (default `key_label`, shared by the row's fields).
-    pub label_column: String,
-    /// `key_version` column (default `key_version`).
-    pub version_column: String,
+// The inline layout is shared with the other store adapters.
+pub use pqc_agility_core::storage::{InlineField, InlineTable};
+
+fn check_layout(t: &InlineTable) -> StoreResult<()> {
+    t.validate(&|c: &str| name(c).map(|_| ()))
 }
 
-impl InlineField {
-    /// A field with the default column names.
-    pub fn new(column: &str) -> Self {
-        Self {
-            column: column.to_owned(),
-            ds_column: format!("{column}_ds"),
-            bi_column: None,
-            label_column: "key_label".into(),
-            version_column: "key_version".into(),
-        }
-    }
-
-    /// Adds the `<column>_bi` blind-index column.
-    #[must_use]
-    pub fn searchable(mut self) -> Self {
-        self.bi_column = Some(format!("{}_bi", self.column));
-        self
-    }
-
-    /// Uses dedicated key columns, for a field whose key label differs from the row's other
-    /// fields (e.g., a Mode C field next to Mode A fields).
-    #[must_use]
-    pub fn key_columns(mut self, label_column: &str, version_column: &str) -> Self {
-        label_column.clone_into(&mut self.label_column);
-        version_column.clone_into(&mut self.version_column);
-        self
-    }
-
-    fn validate(&self) -> StoreResult<()> {
-        for c in [
-            &self.column,
-            &self.ds_column,
-            &self.label_column,
-            &self.version_column,
-        ] {
-            name(c)?;
-        }
-        if let Some(b) = &self.bi_column {
-            name(b)?;
-        }
-        Ok(())
-    }
+fn pk_filter(t: &InlineTable) -> String {
+    t.pk_columns
+        .iter()
+        .map(|c| format!("`{c}` = ?"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
-/// A business table with inline protected columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineTable {
-    /// Table name.
-    pub table: String,
-    /// Primary-key columns, in declared order (the order of `record_pk` parts).
-    pub pk_columns: Vec<String>,
-    /// The row's `org_id` column (default `org_id`); `None` for single-tenant tables.
-    pub org_column: Option<String>,
-    /// The row's `data_subject_id` column, required to clear a subject's blind indexes.
-    pub subject_column: Option<String>,
-    /// The row's version counter column, if any.
-    pub row_version_column: Option<String>,
-    /// Protected fields.
-    pub fields: Vec<InlineField>,
-}
-
-impl InlineTable {
-    /// A table keyed by `pk_columns`, with an `org_id` column.
-    pub fn new(table: &str, pk_columns: &[&str]) -> Self {
-        Self {
-            table: table.to_owned(),
-            pk_columns: pk_columns.iter().map(|c| (*c).to_owned()).collect(),
-            org_column: Some("org_id".into()),
-            subject_column: None,
-            row_version_column: None,
-            fields: Vec::new(),
-        }
-    }
-
-    /// Sets the `data_subject_id` column.
-    #[must_use]
-    pub fn subject_column(mut self, column: &str) -> Self {
-        self.subject_column = Some(column.to_owned());
-        self
-    }
-
-    /// Sets the row version column.
-    #[must_use]
-    pub fn row_version_column(mut self, column: &str) -> Self {
-        self.row_version_column = Some(column.to_owned());
-        self
-    }
-
-    /// Sets or removes the `org_id` column.
-    #[must_use]
-    pub fn org_column(mut self, column: Option<&str>) -> Self {
-        self.org_column = column.map(str::to_owned);
-        self
-    }
-
-    /// Adds a protected field.
-    #[must_use]
-    pub fn field(mut self, field: InlineField) -> Self {
-        self.fields.push(field);
-        self
-    }
-
-    fn validate(&self) -> StoreResult<()> {
-        name(&self.table)?;
-        if self.pk_columns.is_empty() || self.fields.is_empty() {
-            return Err(StoreError(
-                "inline table needs key columns and fields".into(),
-            ));
-        }
-        for c in self
-            .pk_columns
-            .iter()
-            .chain(&self.org_column)
-            .chain(&self.subject_column)
-            .chain(&self.row_version_column)
-        {
-            name(c)?;
-        }
-        self.fields.iter().try_for_each(InlineField::validate)
-    }
-
-    fn pk_filter(&self) -> String {
-        self.pk_columns
-            .iter()
-            .map(|c| format!("`{c}` = ?"))
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    }
-
-    fn pk_params(&self, record_pk: &[String]) -> StoreResult<Vec<Value>> {
-        if record_pk.len() != self.pk_columns.len() || record_pk.iter().any(String::is_empty) {
-            return Err(StoreError(
-                "record_pk does not match the key columns".into(),
-            ));
-        }
-        Ok(record_pk.iter().map(|p| Value::from(p.as_str())).collect())
-    }
+fn pk_params(t: &InlineTable, record_pk: &[String]) -> StoreResult<Vec<Value>> {
+    t.check_record_pk(record_pk)?;
+    Ok(record_pk.iter().map(|p| Value::from(p.as_str())).collect())
 }
 
 /// Pattern A: inline columns on business tables.
@@ -484,7 +350,7 @@ impl std::fmt::Debug for MySqlInlineBinding {
 impl MySqlInlineBinding {
     /// Binds the described tables of `schema` (the service's own database).
     pub fn new(pool: Pool, schema: &str, tables: Vec<InlineTable>) -> StoreResult<Self> {
-        tables.iter().try_for_each(InlineTable::validate)?;
+        tables.iter().try_for_each(check_layout)?;
         Ok(Self {
             pool,
             schema: name(schema)?,
@@ -561,8 +427,8 @@ impl MySqlInlineBinding {
             .map(|(c, _)| format!("`{c}` = ?"))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut filter = t.pk_filter();
-        let mut where_params = t.pk_params(&ctx.record_pk)?;
+        let mut filter = pk_filter(t);
+        let mut where_params = pk_params(t, &ctx.record_pk)?;
         if let Some(o) = &t.org_column {
             filter.push_str(&format!(" AND `{o}` <=> ?"));
             where_params.push(value.binding.org_id.as_deref().into());
@@ -610,10 +476,10 @@ impl MySqlInlineBinding {
                     "UPDATE {} SET {} WHERE {} AND `{}` IS NOT NULL",
                     self.qualified(t),
                     cols.join(", "),
-                    t.pk_filter(),
+                    pk_filter(t),
                     f.column
                 ),
-                t.pk_params(&ctx.record_pk)?,
+                pk_params(t, &ctx.record_pk)?,
             )
             .map_err(db)?
             .affected_rows();
@@ -657,9 +523,9 @@ impl StorageBinding for MySqlInlineBinding {
                     opt(&t.org_column),
                     opt(&t.row_version_column),
                     self.qualified(t),
-                    t.pk_filter()
+                    pk_filter(t)
                 ),
-                t.pk_params(&ctx.record_pk)?,
+                pk_params(t, &ctx.record_pk)?,
             )
             .map_err(db)?;
         let Some((Some(ciphertext), signature, bi, label, version, org_id, row_version)) = row
@@ -927,7 +793,7 @@ impl RotationSource for MySqlInlineBinding {
             params.push(org_id.into());
         }
         if let Some(a) = after {
-            params.extend(t.pk_params(a)?);
+            params.extend(pk_params(t, a)?);
             filter.push_str(&format!(
                 " AND ({pk_list}) > ({})",
                 placeholders(t.pk_columns.len())

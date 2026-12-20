@@ -183,6 +183,164 @@ pub struct RotationRow {
     pub data_subject_id: Option<String>,
 }
 
+// ============================================================================= inline layout
+
+/// One protected column of an inline (Pattern A) table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineField {
+    /// The column holding the encoded ciphertext.
+    pub column: String,
+    /// Signature or MAC column (default `<column>_ds`).
+    pub ds_column: String,
+    /// Blind-index column for searchable fields (`<column>_bi` via [`Self::searchable`]).
+    pub bi_column: Option<String>,
+    /// `key_label` column (default `key_label`, shared by the row's fields).
+    pub label_column: String,
+    /// `key_version` column (default `key_version`).
+    pub version_column: String,
+}
+
+impl InlineField {
+    /// A field with the default column names.
+    pub fn new(column: &str) -> Self {
+        Self {
+            column: column.to_owned(),
+            ds_column: format!("{column}_ds"),
+            bi_column: None,
+            label_column: "key_label".into(),
+            version_column: "key_version".into(),
+        }
+    }
+
+    /// Adds the `<column>_bi` blind-index column.
+    #[must_use]
+    pub fn searchable(mut self) -> Self {
+        self.bi_column = Some(format!("{}_bi", self.column));
+        self
+    }
+
+    /// Uses dedicated key columns, for a field whose key label differs from the row's other
+    /// fields (e.g., a Mode C field next to Mode A fields).
+    #[must_use]
+    pub fn key_columns(mut self, label_column: &str, version_column: &str) -> Self {
+        label_column.clone_into(&mut self.label_column);
+        version_column.clone_into(&mut self.version_column);
+        self
+    }
+
+    /// Every column name, for the adapter's identifier check.
+    pub fn column_names(&self) -> impl Iterator<Item = &String> {
+        [
+            &self.column,
+            &self.ds_column,
+            &self.label_column,
+            &self.version_column,
+        ]
+        .into_iter()
+        .chain(&self.bi_column)
+    }
+}
+
+/// A business table with inline protected columns (Pattern A). The layout is the same on every
+/// database; each adapter checks the names against its own identifier rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineTable {
+    /// Table name.
+    pub table: String,
+    /// Primary-key columns, in declared order (the order of `record_pk` parts).
+    pub pk_columns: Vec<String>,
+    /// The row's `org_id` column (default `org_id`); `None` for single-tenant tables.
+    pub org_column: Option<String>,
+    /// The row's `data_subject_id` column, required to clear a subject's blind indexes.
+    pub subject_column: Option<String>,
+    /// The row's version counter column, if any.
+    pub row_version_column: Option<String>,
+    /// Protected fields.
+    pub fields: Vec<InlineField>,
+}
+
+impl InlineTable {
+    /// A table keyed by `pk_columns`, with an `org_id` column.
+    pub fn new(table: &str, pk_columns: &[&str]) -> Self {
+        Self {
+            table: table.to_owned(),
+            pk_columns: pk_columns.iter().map(|c| (*c).to_owned()).collect(),
+            org_column: Some("org_id".into()),
+            subject_column: None,
+            row_version_column: None,
+            fields: Vec::new(),
+        }
+    }
+
+    /// Sets the `data_subject_id` column.
+    #[must_use]
+    pub fn subject_column(mut self, column: &str) -> Self {
+        self.subject_column = Some(column.to_owned());
+        self
+    }
+
+    /// Sets the row version column.
+    #[must_use]
+    pub fn row_version_column(mut self, column: &str) -> Self {
+        self.row_version_column = Some(column.to_owned());
+        self
+    }
+
+    /// Sets or removes the `org_id` column.
+    #[must_use]
+    pub fn org_column(mut self, column: Option<&str>) -> Self {
+        self.org_column = column.map(str::to_owned);
+        self
+    }
+
+    /// Adds a protected field.
+    #[must_use]
+    pub fn field(mut self, field: InlineField) -> Self {
+        self.fields.push(field);
+        self
+    }
+
+    /// Checks the layout: key columns and fields present, and every name accepted by `ident`
+    /// (the adapter's identifier rule).
+    pub fn validate(&self, ident: &dyn Fn(&str) -> StoreResult<()>) -> StoreResult<()> {
+        ident(&self.table)?;
+        if self.pk_columns.is_empty() || self.fields.is_empty() {
+            return Err(StoreError(
+                "inline table needs key columns and fields".into(),
+            ));
+        }
+        for c in self
+            .pk_columns
+            .iter()
+            .chain(&self.org_column)
+            .chain(&self.subject_column)
+            .chain(&self.row_version_column)
+            .chain(self.fields.iter().flat_map(InlineField::column_names))
+        {
+            ident(c)?;
+        }
+        Ok(())
+    }
+
+    /// The field bound to `column`.
+    pub fn find_field(&self, column: &str) -> StoreResult<&InlineField> {
+        self.fields
+            .iter()
+            .find(|f| f.column == column)
+            .ok_or(StoreError("column not bound".into()))
+    }
+
+    /// `record_pk` must have one non-empty part per key column.
+    pub fn check_record_pk(&self, record_pk: &[String]) -> StoreResult<()> {
+        if record_pk.len() != self.pk_columns.len() || record_pk.iter().any(String::is_empty) {
+            return Err(StoreError(
+                "record_pk does not match the key columns".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Upper bound on a rotation batch.
 pub const MAX_ROTATION_BATCH: u32 = 10_000;
 

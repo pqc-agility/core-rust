@@ -24,7 +24,9 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{BlindIndexMode, FieldPolicy};
 use pqc_agility_core::memory::KeySetSpec;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
-use pqc_agility_store_postgres::binding::PgSidecarBinding;
+use pqc_agility_store_postgres::binding::{
+    InlineField, InlineTable, PgInlineBinding, PgSidecarBinding,
+};
 use pqc_agility_store_postgres::dev::{DevProvisioner, DevSecretStore};
 use pqc_agility_store_postgres::{PgConfig, PgStore};
 
@@ -33,6 +35,7 @@ const APP: &str = "app_service_example";
 
 struct PgFixture {
     dev: DevProvisioner,
+    runtime: pqc_agility_store_postgres::PgPool,
 }
 
 impl Fixture for PgFixture {
@@ -68,6 +71,31 @@ impl Fixture for PgFixture {
                 &compound,
             )
             .map_err(|e| e.0)
+    }
+    fn prepare_row(
+        &self,
+        table: &str,
+        record_pk: &[String],
+        org_id: Option<&str>,
+        data_subject_id: Option<&str>,
+    ) -> Result<(), String> {
+        if table != "customers_example" {
+            return Ok(());
+        }
+        let pk = record_pk.first().ok_or("record key")?;
+        let mut c = self.runtime.get().map_err(|e| e.0)?;
+        c.client()
+            .map_err(|e| e.0)?
+            .execute(
+                &format!(
+                    "INSERT INTO {APP}.customers_example (customer_id, org_id, data_subject_id, display_name, key_label, \
+                     key_version, created_datetime, created_datetime_epoch) VALUES ($1::text::uuid, $2::text::uuid, \
+                     $3::text::uuid, 'conformance', 'conf-placeholder', 0, now() AT TIME ZONE 'UTC', 0)"
+                ),
+                &[pk, &org_id, &data_subject_id],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -105,6 +133,7 @@ fn postgres_adapters_conform() {
     let (prov_pool, prov_secrets, provisioning) = open("pqca_prov", "prov-test-only");
     let (_, _, erasure) = open("pqca_erase", "erase-test-only");
     let fixture = PgFixture {
+        runtime: rt_pool.clone(),
         dev: DevProvisioner::new(
             prov_pool,
             "security_keys",
@@ -115,8 +144,25 @@ fn postgres_adapters_conform() {
         .unwrap(),
     };
     let service = format!("conformance-{}", &chain.new_uuid_v7(1).unwrap()[24..]);
-    let sidecar =
-        PgSidecarBinding::new(rt_pool, &service, APP, "crypto_envelopes", chain.clone()).unwrap();
+    let sidecar = PgSidecarBinding::new(
+        rt_pool.clone(),
+        &service,
+        APP,
+        "crypto_envelopes",
+        chain.clone(),
+    )
+    .unwrap();
+    let inline = PgInlineBinding::new(
+        rt_pool,
+        APP,
+        vec![
+            InlineTable::new("customers_example", &["customer_id"])
+                .subject_column("data_subject_id")
+                .row_version_column("row_version")
+                .field(InlineField::new("email").searchable()),
+        ],
+    )
+    .unwrap();
     let results = run(&Target {
         name: "postgres",
         chain: &chain,
@@ -129,13 +175,22 @@ fn postgres_adapters_conform() {
             provisioning: &provisioning,
             erasure: &erasure,
         }),
-        storage: vec![StorageTarget {
-            name: "sidecar",
-            binding: &sidecar,
-            rotation: &sidecar,
-            table: "customers",
-            column: "email",
-        }],
+        storage: vec![
+            StorageTarget {
+                name: "sidecar",
+                binding: &sidecar,
+                rotation: &sidecar,
+                table: "customers",
+                column: "email",
+            },
+            StorageTarget {
+                name: "inline",
+                binding: &inline,
+                rotation: &inline,
+                table: "customers_example",
+                column: "email",
+            },
+        ],
     });
     let ran: BTreeSet<&str> = results.iter().map(|r| r.id).collect();
     assert_eq!(ran, IMPLEMENTED.iter().copied().collect());
