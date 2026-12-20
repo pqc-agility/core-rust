@@ -217,78 +217,295 @@ fn binding_json(b: &Binding) -> Value {
 
 // ----------------------------------------------------------------------------- configuration
 
-/// Builds the provider chain named by `providers` (default: aws-lc-rs, then RustCrypto).
-fn chain(config: &Value) -> FfiResult<Arc<ProviderChain>> {
-    let names = match config.get("providers") {
-        None | Some(Value::Null) => vec!["aws-lc".to_owned(), "rustcrypto".to_owned()],
-        Some(_) => strings(config, "providers")?,
-    };
-    if names.is_empty() {
-        return Err(FfiError::config("providers must not be empty"));
-    }
-    let mut providers: Vec<Arc<dyn CryptoProvider>> = Vec::new();
-    for n in names {
-        providers.push(match n.as_str() {
-            "aws-lc" => Arc::new(
-                pqc_agility_provider_aws_lc::AwsLcProvider::new()
-                    .map_err(|_| FfiError::config("aws-lc provider unavailable"))?,
-            ),
-            "rustcrypto" => Arc::new(pqc_agility_provider_rustcrypto::RustCryptoProvider::new()),
-            other => return Err(FfiError::config(format!("unknown provider {other}"))),
-        });
-    }
-    let require_validated = bool_field(config, "require_validated_module", false)?;
-    let chain = ProviderChain::new(providers, require_validated);
-    // Startup capability check for the algorithms the deployment enables (Section 6.1).
-    let required = strings(config, "required_algorithms")?;
-    if !required.is_empty() {
-        let refs: Vec<&str> = required.iter().map(String::as_str).collect();
-        let report = chain.check(&refs);
-        if !report.is_complete() {
-            let missing: Vec<&str> = report.unresolved.iter().map(|(a, _)| a.as_str()).collect();
-            return Err(FfiError::config(format!(
-                "no provider serves {}",
-                missing.join(", ")
-            )));
+/// Rejects keys a section does not define (the schema's `additionalProperties: false`).
+fn only_keys(v: &Value, section: &str, allowed: &[&str]) -> FfiResult<()> {
+    match v {
+        Value::Object(m) => {
+            if let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str())) {
+                return Err(FfiError::config(format!("{section}: unknown key {k}")));
+            }
+            Ok(())
         }
+        Value::Null => Ok(()),
+        _ => Err(FfiError::config(format!("{section} must be an object"))),
     }
-    Ok(Arc::new(chain))
 }
 
-/// The database section: `{"kind": "postgresql" | "mysql", "env_prefix": "PQCA_DB"}`.
-fn database(config: &Value) -> FfiResult<(String, String)> {
-    let db = config
-        .get("database")
-        .ok_or_else(|| FfiError::config("database is required"))?;
-    let kind = str_field(db, "kind").map_err(|e| FfiError::config(e.message))?;
-    let prefix = str_field(db, "env_prefix").map_err(|e| FfiError::config(e.message))?;
-    if !matches!(kind, "postgresql" | "mysql") {
-        return Err(FfiError::config(
-            "database.kind must be postgresql or mysql",
-        ));
-    }
-    Ok((kind.to_owned(), prefix.to_owned()))
+fn cfg<T>(r: FfiResult<T>) -> FfiResult<T> {
+    r.map_err(|e| FfiError::config(e.message))
 }
 
-/// The secrets section. Only the development store exists today; it requires
-/// `"profile": "development"`, so a production configuration cannot use it by accident.
-fn dev_secrets_schema(config: &Value) -> FfiResult<String> {
-    let s = config
-        .get("secrets")
-        .ok_or_else(|| FfiError::config("secrets is required"))?;
-    match str_field(s, "kind").map_err(|e| FfiError::config(e.message))? {
-        "dev_database" => {
-            if opt_str(config, "profile")? != Some("development") {
+/// `[A-Z][A-Z0-9_]{0,47}`: environment variable prefixes.
+fn env_prefix(v: &Value, section: &str) -> FfiResult<String> {
+    let p = cfg(str_field(v, "env_prefix"))?;
+    let ok = p.len() <= 48
+        && p.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && p.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !ok {
+        return Err(FfiError::config(format!("{section}.env_prefix is invalid")));
+    }
+    Ok(p.to_owned())
+}
+
+/// A database adapter the C ABI provides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatabaseKind {
+    Postgres,
+    /// MySQL 8.4 and MariaDB 12.3 LTS share one adapter.
+    MySql,
+}
+
+/// The deployment configuration (`spec/interfaces/schemas/deployment-config-v1.schema.json`),
+/// checked strictly: unknown keys are refused, and options this build does not provide are
+/// refused by name rather than ignored.
+#[derive(Debug, Clone)]
+struct Deployment {
+    development: bool,
+    service_name: Option<String>,
+    core_providers: Vec<String>,
+    required_algorithms: Vec<String>,
+    require_validated_module: bool,
+    database: DatabaseKind,
+    database_prefix: String,
+    dev_secrets_schema: String,
+    key_ttl_seconds: u64,
+    provisioning: Value,
+}
+
+impl Deployment {
+    fn parse(config_json: &str) -> FfiResult<Self> {
+        let c = parse(config_json).map_err(|_| FfiError::config("config is not JSON"))?;
+        only_keys(
+            &c,
+            "config",
+            &[
+                "config_version",
+                "profile",
+                "service_name",
+                "crypto",
+                "io",
+                "database",
+                "secrets",
+                "key_wrapping",
+                "cache",
+                "provisioning",
+            ],
+        )?;
+        if c.get("config_version").and_then(Value::as_u64) != Some(1) {
+            return Err(FfiError::config("config_version must be 1"));
+        }
+        let development = match cfg(str_field(&c, "profile"))? {
+            "development" => true,
+            "production" => false,
+            _ => {
                 return Err(FfiError::config(
-                    "the development secret store requires \"profile\": \"development\"",
+                    "profile must be development or production",
                 ));
             }
-            Ok(opt_str(s, "schema")?
-                .unwrap_or("security_keys_dev")
-                .to_owned())
+        };
+
+        // crypto: through the C ABI the backend is the Rust core.
+        let crypto = c.get("crypto").cloned().unwrap_or(Value::Null);
+        only_keys(
+            &crypto,
+            "crypto",
+            &[
+                "backend",
+                "provider_order",
+                "algorithm_backends",
+                "core_providers",
+                "required_algorithms",
+                "require_validated_module",
+            ],
+        )?;
+        match cfg(opt_str(&crypto, "backend"))? {
+            None | Some("auto" | "core") => {}
+            Some("native") => {
+                return Err(FfiError::config(
+                    "crypto.backend native is provided by language packages, not by the C ABI",
+                ));
+            }
+            Some(other) => return Err(FfiError::config(format!("crypto.backend {other}"))),
         }
-        other => Err(FfiError::config(format!("unknown secrets.kind {other}"))),
+        let order = cfg(strings(&crypto, "provider_order"))?;
+        if !order.is_empty() && !order.iter().any(|p| p == "core") {
+            return Err(FfiError::config(
+                "crypto.provider_order without core cannot be served through the C ABI",
+            ));
+        }
+        if let Some(Value::Object(pins)) = crypto.get("algorithm_backends")
+            && let Some((alg, _)) = pins.iter().find(|(_, b)| b.as_str() != Some("core"))
+        {
+            return Err(FfiError::config(format!(
+                "crypto.algorithm_backends: {alg} is pinned to a backend the C ABI does not provide"
+            )));
+        }
+        let mut core_providers = cfg(strings(&crypto, "core_providers"))?;
+        if crypto.get("core_providers").is_none() {
+            core_providers = vec!["aws-lc".to_owned(), "rustcrypto".to_owned()];
+        }
+        if core_providers.is_empty() {
+            return Err(FfiError::config("crypto.core_providers must not be empty"));
+        }
+
+        // io: the engine form performs I/O with the Rust adapters.
+        match cfg(opt_str(&c, "io"))? {
+            None | Some("rust") => {}
+            Some("native") => {
+                return Err(FfiError::config(
+                    "io native needs the sans-I/O form of the C ABI, which this build does not provide",
+                ));
+            }
+            Some(other) => return Err(FfiError::config(format!("io {other}"))),
+        }
+
+        let db = c
+            .get("database")
+            .ok_or_else(|| FfiError::config("database is required"))?;
+        only_keys(db, "database", &["kind", "env_prefix", "authentication"])?;
+        let database = match cfg(str_field(db, "kind"))? {
+            "postgresql" => DatabaseKind::Postgres,
+            "mysql" | "mariadb" => DatabaseKind::MySql,
+            other => return Err(FfiError::config(format!("database.kind {other}"))),
+        };
+        match cfg(opt_str(db, "authentication"))? {
+            None | Some("password") => {}
+            Some(other) => {
+                return Err(FfiError::config(format!(
+                    "database.authentication {other} is not available in this build"
+                )));
+            }
+        }
+        let database_prefix = env_prefix(db, "database")?;
+
+        let secrets = c
+            .get("secrets")
+            .ok_or_else(|| FfiError::config("secrets is required"))?;
+        let dev_secrets_schema = match cfg(str_field(secrets, "kind"))? {
+            "dev_database" => {
+                only_keys(secrets, "secrets", &["kind", "schema"])?;
+                if !development {
+                    return Err(FfiError::config(
+                        "the development secret store requires \"profile\": \"development\"",
+                    ));
+                }
+                let schema = cfg(opt_str(secrets, "schema"))?.unwrap_or("security_keys_dev");
+                ident_check(schema)?;
+                schema.to_owned()
+            }
+            "vault_kv" | "aws_secrets_manager" => {
+                return Err(FfiError::config(format!(
+                    "secrets.kind {} is not available in this build",
+                    cfg(str_field(secrets, "kind"))?
+                )));
+            }
+            other => return Err(FfiError::config(format!("secrets.kind {other}"))),
+        };
+
+        let kw = c.get("key_wrapping").cloned().unwrap_or(Value::Null);
+        if !kw.is_null() {
+            match cfg(str_field(&kw, "kind"))? {
+                "local" => only_keys(&kw, "key_wrapping", &["kind"])?,
+                other => {
+                    return Err(FfiError::config(format!(
+                        "key_wrapping.kind {other} is not available in this build"
+                    )));
+                }
+            }
+        }
+
+        let cache = c.get("cache").cloned().unwrap_or(Value::Null);
+        only_keys(&cache, "cache", &["key_ttl_seconds"])?;
+        let key_ttl_seconds = match cache.get("key_ttl_seconds") {
+            None | Some(Value::Null) => 300,
+            Some(n) => n
+                .as_u64()
+                .filter(|n| *n <= 86_400)
+                .ok_or_else(|| FfiError::config("cache.key_ttl_seconds must be 0 to 86400"))?,
+        };
+
+        let provisioning = c.get("provisioning").cloned().unwrap_or(Value::Null);
+        only_keys(
+            &provisioning,
+            "provisioning",
+            &[
+                "enforce_policy",
+                "allow_key_destruction",
+                "inventory_window_days",
+            ],
+        )?;
+
+        Ok(Self {
+            development,
+            service_name: cfg(opt_str(&c, "service_name"))?.map(str::to_owned),
+            core_providers,
+            required_algorithms: cfg(strings(&crypto, "required_algorithms"))?,
+            require_validated_module: cfg(bool_field(&crypto, "require_validated_module", false))?,
+            database,
+            database_prefix,
+            dev_secrets_schema,
+            key_ttl_seconds,
+            provisioning,
+        })
     }
+
+    /// The provider chain, with the startup capability check (Section 6.1).
+    fn chain(&self) -> FfiResult<Arc<ProviderChain>> {
+        let mut providers: Vec<Arc<dyn CryptoProvider>> = Vec::new();
+        for n in &self.core_providers {
+            providers.push(match n.as_str() {
+                "aws-lc" => Arc::new(
+                    pqc_agility_provider_aws_lc::AwsLcProvider::new()
+                        .map_err(|_| FfiError::config("aws-lc provider unavailable"))?,
+                ),
+                "rustcrypto" => {
+                    Arc::new(pqc_agility_provider_rustcrypto::RustCryptoProvider::new())
+                }
+                "openssl" => {
+                    return Err(FfiError::config(
+                        "crypto.core_providers openssl is not available in this build",
+                    ));
+                }
+                other => {
+                    return Err(FfiError::config(format!(
+                        "crypto.core_providers: unknown provider {other}"
+                    )));
+                }
+            });
+        }
+        let chain = ProviderChain::new(providers, self.require_validated_module);
+        if !self.required_algorithms.is_empty() {
+            let refs: Vec<&str> = self
+                .required_algorithms
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let report = chain.check(&refs);
+            if !report.is_complete() {
+                let missing: Vec<&str> =
+                    report.unresolved.iter().map(|(a, _)| a.as_str()).collect();
+                return Err(FfiError::config(format!(
+                    "no installed provider serves {}",
+                    missing.join(", ")
+                )));
+            }
+        }
+        Ok(Arc::new(chain))
+    }
+}
+
+/// Schema names: `[a-z0-9_]{1,63}`.
+fn ident_check(s: &str) -> FfiResult<()> {
+    if s.is_empty()
+        || s.len() > 63
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(FfiError::config("secrets.schema is invalid"));
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------- engine
@@ -305,34 +522,23 @@ impl std::fmt::Debug for EngineHandle {
 }
 
 impl EngineHandle {
-    /// Opens the engine from a JSON configuration:
-    ///
-    /// ```json
-    /// {"service_name": "crm", "profile": "development",
-    ///  "database": {"kind": "postgresql", "env_prefix": "PQCA_DB"},
-    ///  "secrets": {"kind": "dev_database", "schema": "security_keys_dev"},
-    ///  "providers": ["aws-lc", "rustcrypto"], "required_algorithms": ["AES-256-CTR"],
-    ///  "key_cache_ttl_seconds": 300}
-    /// ```
+    /// Opens the engine from a deployment configuration
+    /// (`spec/interfaces/schemas/deployment-config-v1.schema.json`; `service_name` required).
     pub fn open(config_json: &str) -> FfiResult<Self> {
-        let config = parse(config_json).map_err(|_| FfiError::config("config is not JSON"))?;
-        let service =
-            str_field(&config, "service_name").map_err(|e| FfiError::config(e.message))?;
-        let ttl = match config.get("key_cache_ttl_seconds") {
-            None | Some(Value::Null) => 300,
-            Some(n) => n
-                .as_u64()
-                .ok_or_else(|| FfiError::config("key_cache_ttl_seconds"))?,
-        };
-        let chain = chain(&config)?;
-        let (kind, prefix) = database(&config)?;
-        let schema = dev_secrets_schema(&config)?;
+        let d = Deployment::parse(config_json)?;
+        let service = d
+            .service_name
+            .clone()
+            .ok_or_else(|| FfiError::config("service_name is required to open an engine"))?;
+        let ttl = d.key_ttl_seconds;
+        let chain = d.chain()?;
+        let (kind, prefix, schema) = (d.database, d.database_prefix, d.dev_secrets_schema);
         type Ports = (
             Arc<dyn KeyMetadataRepository>,
             Arc<dyn SecretKeyStore>,
             Arc<dyn FieldPolicyRepository>,
         );
-        let (metadata, secrets, policies): Ports = if kind == "postgresql" {
+        let (metadata, secrets, policies): Ports = if kind == DatabaseKind::Postgres {
             let cfg = pqc_agility_store_postgres::PgConfig::from_env(&prefix)?;
             let pool = cfg.pool()?;
             let secrets = Arc::new(pqc_agility_store_postgres::dev::DevSecretStore::new(
@@ -361,7 +567,7 @@ impl EngineHandle {
         };
         Ok(Self {
             engine: Engine::new(
-                service,
+                &service,
                 chain,
                 metadata,
                 secrets,
@@ -469,23 +675,21 @@ fn key_status(s: &str) -> FfiResult<KeyStatus> {
 }
 
 impl ProvisioningHandle {
-    /// Opens the provisioning service from a JSON configuration (as for the engine, plus
-    /// `"provisioning": {"enforce_policy": true, "allow_key_destruction": false,
-    /// "inventory_window_days": 7}`). The production setting follows `profile`: anything other
-    /// than `development` is production, which refuses the development secret store.
+    /// Opens the provisioning service from a deployment configuration. The production setting
+    /// follows `profile`; `provisioning` sets policy enforcement, key destruction, and the
+    /// inventory window.
     pub fn open(config_json: &str) -> FfiResult<Self> {
-        let config = parse(config_json).map_err(|_| FfiError::config("config is not JSON"))?;
-        let chain = chain(&config)?;
-        let (kind, prefix) = database(&config)?;
-        let schema = dev_secrets_schema(&config)?;
-        let p = config.get("provisioning").cloned().unwrap_or(Value::Null);
+        let d = Deployment::parse(config_json)?;
+        let chain = d.chain()?;
+        let p = d.provisioning.clone();
         let settings = ProvisioningConfig {
-            allow_key_destruction: bool_field(&p, "allow_key_destruction", false)?,
-            production: opt_str(&config, "profile")? != Some("development"),
-            enforce_policy: bool_field(&p, "enforce_policy", true)?,
-            inventory_window_days: opt_u32(&p, "inventory_window_days")?.unwrap_or(7),
+            allow_key_destruction: cfg(bool_field(&p, "allow_key_destruction", false))?,
+            production: !d.development,
+            enforce_policy: cfg(bool_field(&p, "enforce_policy", true))?,
+            inventory_window_days: cfg(opt_u32(&p, "inventory_window_days"))?.unwrap_or(7),
         };
-        let inner = if kind == "postgresql" {
+        let (kind, prefix, schema) = (d.database, d.database_prefix, d.dev_secrets_schema);
+        let inner = if kind == DatabaseKind::Postgres {
             use pqc_agility_store_postgres as pg;
             let cfg = pg::PgConfig::from_env(&prefix)?;
             let pool = cfg.pool()?;
@@ -622,45 +826,125 @@ mod tests {
         r.unwrap_err()
     }
 
-    #[test]
-    fn configuration_is_checked_before_connecting() {
-        assert_eq!(err(EngineHandle::open("not json")).reason, "invalid_config");
-        let base = json!({
+    fn base() -> Value {
+        json!({
+            "config_version": 1,
+            "profile": "development",
             "service_name": "crm",
             "database": {"kind": "postgresql", "env_prefix": "PQCA_FFI_UNSET"},
             "secrets": {"kind": "dev_database"},
-        });
-        // The development store needs the development profile.
-        let e = err(EngineHandle::open(&base.to_string()));
-        assert!(e.message.contains("development"), "{e:?}");
-        let mut c = base.clone();
-        c["database"]["kind"] = json!("oracle");
-        assert_eq!(
-            err(EngineHandle::open(&c.to_string())).reason,
-            "invalid_config"
+        })
+    }
+
+    fn reason_and_message(c: &Value) -> (String, String) {
+        let e = err(EngineHandle::open(&c.to_string()));
+        (e.reason, e.message)
+    }
+
+    #[test]
+    fn configuration_is_checked_before_connecting() {
+        assert_eq!(err(EngineHandle::open("not json")).reason, "invalid_config");
+        // A valid configuration reaches the connection step: the missing environment is reported.
+        assert_eq!(reason_and_message(&base()).0, "store_error");
+        let refused = |edit: &dyn Fn(&mut Value), needle: &str| {
+            let mut c = base();
+            edit(&mut c);
+            let (reason, message) = reason_and_message(&c);
+            assert_eq!(reason, "invalid_config", "{message}");
+            assert!(message.contains(needle), "{needle}: {message}");
+        };
+        refused(&|c| c["profile"] = json!("production"), "development");
+        refused(&|c| c["config_version"] = json!(2), "config_version");
+        refused(
+            &|c| c["providers"] = json!(["aws-lc"]),
+            "unknown key providers",
         );
-        let mut c = base.clone();
-        c["providers"] = json!(["nope"]);
-        assert!(
-            err(EngineHandle::open(&c.to_string()))
-                .message
-                .contains("unknown provider")
+        refused(
+            &|c| c["database"]["password"] = json!("x"),
+            "unknown key password",
         );
-        let mut c = base.clone();
-        c["providers"] = json!(["aws-lc"]);
-        c["required_algorithms"] = json!(["SLH-DSA-SHA2-192s"]);
-        assert!(
-            err(EngineHandle::open(&c.to_string()))
-                .message
-                .contains("SLH-DSA")
+        refused(
+            &|c| c["database"]["kind"] = json!("oracle"),
+            "database.kind",
         );
-        // With a valid configuration, the missing environment is reported, not a panic.
-        let mut c = base;
-        c["profile"] = json!("development");
-        assert_eq!(
-            err(EngineHandle::open(&c.to_string())).reason,
-            "store_error"
+        refused(
+            &|c| c["database"]["env_prefix"] = json!("lower"),
+            "env_prefix",
         );
+        refused(
+            &|c| c["database"]["authentication"] = json!("iam_token"),
+            "not available",
+        );
+        refused(
+            &|c| c["crypto"] = json!({"backend": "native"}),
+            "language packages",
+        );
+        refused(
+            &|c| c["crypto"] = json!({"provider_order": ["native"]}),
+            "provider_order",
+        );
+        refused(
+            &|c| c["crypto"] = json!({"algorithm_backends": {"ML-DSA-65": "native"}}),
+            "ML-DSA-65",
+        );
+        refused(
+            &|c| c["crypto"] = json!({"core_providers": ["nope"]}),
+            "unknown provider",
+        );
+        refused(
+            &|c| {
+                c["crypto"] = json!({"core_providers": ["aws-lc"], "required_algorithms": ["SLH-DSA-SHA2-192s"]})
+            },
+            "SLH-DSA",
+        );
+        refused(&|c| c["io"] = json!("native"), "sans-I/O");
+        refused(
+            &|c| c["secrets"] = json!({"kind": "vault_kv", "env_prefix": "PQCA_VAULT"}),
+            "not available",
+        );
+        refused(
+            &|c| c["key_wrapping"] = json!({"kind": "aws_kms", "env_prefix": "PQCA_KMS"}),
+            "not available",
+        );
+        refused(
+            &|c| c["cache"] = json!({"key_ttl_seconds": 100_000}),
+            "key_ttl_seconds",
+        );
+        refused(
+            &|c| c["provisioning"] = json!({"surprise": true}),
+            "unknown key surprise",
+        );
+        let mut c = base();
+        c.as_object_mut().unwrap().remove("service_name");
+        assert!(reason_and_message(&c).1.contains("service_name"));
+    }
+
+    /// The spec's deployment examples: invalid ones are refused as configuration errors; valid
+    /// ones either reach the connection step or are refused only for options this build lacks.
+    #[test]
+    fn spec_deployment_examples() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/interfaces/examples/deployment");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        let mut seen = 0;
+        for entry in std::fs::read_dir(dir.join("invalid")).unwrap() {
+            let e = err(EngineHandle::open(&read(&entry.unwrap().path())));
+            assert_eq!(e.reason, "invalid_config", "{e:?}");
+            seen += 1;
+        }
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            let e = err(EngineHandle::open(&read(&path)));
+            let accepted = e.reason == "store_error"
+                || e.message.contains("not available in this build")
+                || e.message.contains("sans-I/O");
+            assert!(accepted, "{}: {e:?}", path.display());
+            seen += 1;
+        }
+        assert!(seen >= 7);
     }
 
     #[test]

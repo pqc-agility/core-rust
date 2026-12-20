@@ -7,6 +7,7 @@ the ``postgres`` CI job): provisioning and the engine end to end, each under its
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -51,15 +52,20 @@ class WithoutDatabase(unittest.TestCase):
         with self.assertRaises(PqcaError) as e:
             Engine({"service_name": "x"})
         self.assertEqual(e.exception.reason, "invalid_config")
+        production = config("PQCA_UNSET", service_name="x")
+        production["profile"] = "production"
         with self.assertRaises(PqcaError) as e:
-            Engine(
-                {
-                    "service_name": "x",
-                    "database": {"kind": "postgresql", "env_prefix": "PQCA_UNSET"},
-                    "secrets": {"kind": "dev_database"},
-                }
-            )
+            Engine(production)
         self.assertIn("development", e.exception.message)
+
+    def test_spec_deployment_examples(self):
+        examples = HEADER.parents[3] / "spec" / "interfaces" / "examples" / "deployment"
+        invalid = sorted((examples / "invalid").glob("*.json"))
+        self.assertGreaterEqual(len(invalid), 4)
+        for path in invalid:
+            with self.assertRaises(PqcaError, msg=path.name) as e:
+                Engine(json.loads(path.read_text(encoding="utf-8")))
+            self.assertEqual(e.exception.reason, "invalid_config", path.name)
 
     def test_uuid7_helper(self):
         u = uuid7()
@@ -85,12 +91,18 @@ def role_env(prefix: str, user: str, password: str) -> None:
     )
 
 
-def config(prefix: str, **extra) -> dict:
+def config(prefix: str, required=None, **extra) -> dict:
+    """A deployment configuration (spec interfaces/schemas/deployment-config-v1.schema.json)."""
+    crypto = {"backend": "auto", "core_providers": ["aws-lc", "rustcrypto"]}
+    if required:
+        crypto["required_algorithms"] = required
     return {
+        "config_version": 1,
         "profile": "development",
+        "crypto": crypto,
+        "io": "rust",
         "database": {"kind": "postgresql", "env_prefix": prefix},
         "secrets": {"kind": "dev_database", "schema": "security_keys_dev"},
-        "providers": ["aws-lc", "rustcrypto"],
         **extra,
     }
 
@@ -134,7 +146,7 @@ class WithPostgreSQL(unittest.TestCase):
             self.assertGreaterEqual(prov.verify_audit_chain(), 2)
 
         # Runtime: protect, search, open; tampering and record substitution fail closed.
-        with Engine(config("PQCA_PY_RT", service_name=service, required_algorithms=["AES-256-CTR", "ML-DSA-65", "HMAC-SHA512"])) as engine:
+        with Engine(config("PQCA_PY_RT", required=["AES-256-CTR", "ML-DSA-65", "HMAC-SHA512"], service_name=service)) as engine:
             row = uuid7()
             stored = engine.protect_field("customers", "email", [row], b"Alice@Example.com", org_id=org)
             self.assertEqual(stored["key_label"], "py-contact")

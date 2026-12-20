@@ -108,10 +108,12 @@ fn engine_and_provisioning_through_the_c_functions() {
     role("PQCA_ABI_RT", "pqca_rt", "rt-test-only", &host, &port);
     let base = |prefix: &str| {
         json!({
+            "config_version": 1,
             "profile": "development",
+            "crypto": {"core_providers": ["aws-lc"]},
+            "io": "rust",
             "database": {"kind": "postgresql", "env_prefix": prefix},
             "secrets": {"kind": "dev_database"},
-            "providers": ["aws-lc"],
         })
     };
     let (org, service) = (uuid(1), format!("abi-{}", &uuid(2)[24..]));

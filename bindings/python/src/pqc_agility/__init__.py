@@ -6,7 +6,8 @@ Two handles, both usable from several threads and as context managers:
 * :class:`Provisioning` - provisioning or policy administration role: key versions, field
   policies, profile assignment, policy evaluation, audit-chain verification.
 
-Both take a configuration dictionary (see ``crates/pqc-agility-ffi/src/lib.rs``); database
+Both take a deployment configuration dictionary (``spec/interfaces/schemas/deployment-config-v1.schema.json``,
+with examples in ``spec/interfaces/examples/deployment``); database
 credentials come from the environment (``{env_prefix}_PASSWORD_FILE`` or ``{env_prefix}_PASSWORD``),
 never from the configuration. Calls block; in an asyncio program run them with
 ``asyncio.to_thread``. Failures raise :class:`PqcaError` with a reason code and no secrets.
