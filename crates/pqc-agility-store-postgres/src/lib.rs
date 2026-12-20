@@ -36,7 +36,9 @@ use uuid::Uuid;
 
 pub mod binding;
 pub mod dev;
+pub mod policy;
 mod pool;
+pub mod provisioning;
 
 pub use pool::{PgConfig, PgConn, PgPool};
 

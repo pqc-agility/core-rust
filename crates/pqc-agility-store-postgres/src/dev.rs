@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
-use pqc_agility_core::engine::{SecretKeyStore, StoreError, StoreResult};
+use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
 use pqc_agility_core::memory::{KeySetSpec, generate_key_material};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -76,6 +76,59 @@ impl DevSecretStore {
             )
             .map_err(db)?;
         Ok(id)
+    }
+}
+
+/// The development store as a [`SecretKeyWriter`] for the provisioning service (development and
+/// tests only; the production profile refuses it).
+pub struct DevSecretWriter {
+    store: Arc<DevSecretStore>,
+    chain: Arc<ProviderChain>,
+    delete: String,
+}
+
+impl std::fmt::Debug for DevSecretWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DevSecretWriter")
+    }
+}
+
+impl DevSecretWriter {
+    /// Writes to `store`; `schema` is the store's schema (normally `security_keys_dev`).
+    pub fn new(
+        store: Arc<DevSecretStore>,
+        chain: Arc<ProviderChain>,
+        schema: &str,
+    ) -> StoreResult<Self> {
+        let s = ident(schema)?;
+        Ok(Self {
+            store,
+            chain,
+            delete: format!("DELETE FROM {s}.dev_secret_store WHERE secret_id = $1"),
+        })
+    }
+}
+
+impl SecretKeyWriter for DevSecretWriter {
+    fn provider_id(&self) -> &str {
+        PROVIDER_ID
+    }
+
+    fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
+        let now = u64::try_from(epoch_ms(SystemTime::now())).unwrap_or(0);
+        let id = self
+            .chain
+            .new_uuid_v7(now)
+            .ok_or(StoreError("random".into()))?;
+        self.store.put(kind, algorithm, material, id)
+    }
+
+    fn destroy(&self, reference: &str) -> StoreResult<()> {
+        let mut c = self.store.pool.get()?;
+        c.client()?
+            .execute(&self.delete, &[&uid(reference)?])
+            .map_err(db)?;
+        Ok(())
     }
 }
 

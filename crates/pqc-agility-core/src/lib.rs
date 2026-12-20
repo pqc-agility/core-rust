@@ -47,6 +47,7 @@ pub mod logging;
 pub mod memory;
 pub mod policy;
 pub mod provider;
+pub mod provisioning;
 pub mod retention;
 pub mod signed_inputs;
 pub mod storage;

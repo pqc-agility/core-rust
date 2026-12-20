@@ -22,266 +22,36 @@ use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::chain::ProviderObservation;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
-use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
+use pqc_agility_core::engine::{SecretKeyWriter, ValidationCheck};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::memory::generate_key_material;
-use pqc_agility_core::policy::{
-    Finding, FindingType, KeyVersionUse, ProviderUse, Severity, minus_months,
-};
+use pqc_agility_core::policy::{Finding, KeyVersionUse, ProviderUse, minus_months};
 use pqc_agility_core::provider::Backend;
+use pqc_agility_core::provisioning::{
+    AUDIT_CHAIN as CHAIN, AuditEntry, HISTORY_META, ROTATION_CANCELLABLE,
+    TRACKED_TABLES as TRACKED, check_action_state_change, check_counterparty_status_change,
+    check_key_status_change, check_rotation_step, clip, dedupe_findings, hex, opt_uuid,
+    out_of_band_finding, status_str, unhex32,
+};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{ident, time};
 
-const CHAIN: &str = "key_lifecycle_audit_log";
-const HISTORY_META: [&str; 6] = [
-    "history_id",
-    "change_type",
-    "changed_datetime",
-    "changed_datetime_epoch",
-    "changed_by_sm_memb_id",
-    "audit_event_id",
-];
+// The request, settings, and result types are shared with the other store adapters.
+pub use pqc_agility_core::provisioning::{
+    ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport, FieldPolicySpec,
+    KeyVersionRequest, ProvisioningConfig, ProvisioningError, ProvisioningResult, WirePolicySpec,
+};
 
-/// Provisioning failures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProvisioningError {
-    /// Invalid request (the message names the field, never a secret).
-    Invalid(&'static str),
-    /// The record does not exist.
-    NotFound(&'static str),
-    /// The requested lifecycle or state transition is not allowed.
-    Transition(&'static str),
-    /// Two-person rule: the approver must differ from the requester.
-    SameActor,
-    /// The algorithm is not a supported registry entry of the required type.
-    Algorithm(String),
-    /// The assigned policy profiles do not permit the request (or none is assigned).
-    Policy(String),
-    /// Database or secret-store failure.
-    Store(String),
-}
-
-impl std::fmt::Display for ProvisioningError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(m) => write!(f, "invalid request: {m}"),
-            Self::NotFound(m) => write!(f, "not found: {m}"),
-            Self::Transition(m) => write!(f, "transition not allowed: {m}"),
-            Self::SameActor => f.write_str("the approver must differ from the requester"),
-            Self::Algorithm(a) => write!(f, "algorithm not allowed: {a}"),
-            Self::Policy(m) => write!(f, "policy: {m}"),
-            Self::Store(m) => write!(f, "store failure: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for ProvisioningError {}
-
-impl From<StoreError> for ProvisioningError {
-    fn from(e: StoreError) -> Self {
-        Self::Store(e.0)
-    }
-}
+type Event<'a> = AuditEntry<'a>;
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
     ProvisioningError::Store(crate::db(e).0)
 }
 
-/// Result type of provisioning operations.
-pub type ProvisioningResult<T> = Result<T, ProvisioningError>;
-
-/// Who is acting, for audit and approvals.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActorContext {
-    /// `sm_memb_id` of the person or service.
-    pub actor_id: String,
-    /// Change ticket or approval reference.
-    pub request_ref: Option<String>,
-    /// Correlation identifier for tracing.
-    pub correlation_id: String,
-}
-
-/// Settings (contracts Section 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProvisioningConfig {
-    /// `allow_key_destruction` (default `false`): permits `disabled -> destroyed`.
-    pub allow_key_destruction: bool,
-    /// `profile = production` (default): refuses the development secret store.
-    pub production: bool,
-    /// Check new key versions against the assigned policy profiles (default `true`).
-    pub enforce_policy: bool,
-    /// Provider inventory observations older than this many days before the evaluation date are
-    /// ignored by validated-module findings (default 7).
-    pub inventory_window_days: u32,
-}
-
-impl Default for ProvisioningConfig {
-    fn default() -> Self {
-        Self {
-            allow_key_destruction: false,
-            production: true,
-            enforce_policy: true,
-            inventory_window_days: 7,
-        }
-    }
-}
-
 /// (`org_id`, `key_label`, `key_version`, cipher, KEM, has a subject KEK).
 type EncUseRow = (Option<String>, String, u32, String, Option<String>, bool);
-
-/// The subject of a profile assignment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssignmentSubject {
-    /// Applies to every tenant without its own assignment.
-    Default,
-    /// A tenant.
-    Tenant(String),
-    /// A counterparty (policy for its channels).
-    Counterparty {
-        /// Holding tenant.
-        org_id: Option<String>,
-        /// The counterparty.
-        counterparty_id: String,
-    },
-}
-
-/// Result of [`MySqlProvisioning::evaluate_policy`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EvaluationReport {
-    /// New `proposed` transition actions.
-    pub proposed: u64,
-    /// Findings already covered by an open action.
-    pub already_open: u64,
-    /// Tenants with active keys but no assigned profile (and no default).
-    pub unassigned_orgs: u64,
-    /// Rows that differ from their latest history snapshot.
-    pub out_of_band: u64,
-    /// Provider inventory observations considered (latest per node, service, and provider).
-    pub inventory_observations: u64,
-}
-
-/// A new lock-step key version set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyVersionRequest {
-    /// Tenant; `None` for application scope.
-    pub org_id: Option<String>,
-    /// Purpose label.
-    pub key_label: String,
-    /// Cipher (`AES-256-CTR`).
-    pub encryption_algorithm: String,
-    /// KEM for Mode B.
-    pub kem_algorithm: Option<String>,
-    /// Signature or MAC algorithm.
-    pub ds_algorithm: String,
-    /// Blind-index MAC, for labels that protect searchable fields.
-    pub blind_index_algorithm: Option<String>,
-    /// Mode C key-encryption key (Mode A labels only).
-    pub subject_kek: bool,
-}
-
-/// Field policy to insert or update (`field_crypto_policies`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldPolicySpec {
-    /// `service_name`.
-    pub service_name: String,
-    /// `table_name`.
-    pub table_name: String,
-    /// `column_name`.
-    pub column_name: String,
-    /// `classification`.
-    pub classification: String,
-    /// `key_label`.
-    pub key_label: String,
-    /// `key_scope = data_subject`.
-    pub data_subject_scope: bool,
-    /// `blind_index_mode`.
-    pub blind_index_mode: String,
-    /// `normalization_rule`.
-    pub normalization_rule: Option<String>,
-    /// `compound_bi_columns_json`.
-    pub compound_columns: Vec<String>,
-    /// `status = active` (otherwise `retired`).
-    pub active: bool,
-}
-
-/// Wire channel policy to insert or update (`wire_channel_policies`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WirePolicySpec {
-    /// Tenant.
-    pub org_id: Option<String>,
-    /// Counterparty; `None` for internal traffic.
-    pub counterparty_id: Option<String>,
-    /// `b2b`, `ws`, `wt`, `webhook`.
-    pub channel: String,
-    /// `inbound`, `outbound`, `both`.
-    pub direction: String,
-    /// Own signing key label.
-    pub signer_key_label: String,
-    /// Payload protection key label.
-    pub recipient_key_label: String,
-    /// Replay window.
-    pub replay_window_seconds: u32,
-    /// `enabled`.
-    pub enabled: bool,
-}
-
-/// A partner's public keys for one label and version.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CounterpartyKeyImport {
-    /// The counterparty.
-    pub counterparty_id: String,
-    /// Label the partner uses in envelopes.
-    pub key_label: String,
-    /// Version the partner uses in envelopes.
-    pub key_version: u32,
-    /// KEM public key, with the cipher and KEM algorithm (to encrypt to the partner).
-    pub encryption: Option<(String, String, Vec<u8>)>,
-    /// Signature public key with its algorithm (to verify the partner).
-    pub signature: Option<(String, Vec<u8>)>,
-}
-
-/// One audit event to append.
-struct Event<'a> {
-    event_type: &'a str,
-    org_id: Option<&'a str>,
-    key_label: Option<&'a str>,
-    key_version: Option<u32>,
-    target_table: Option<&'a str>,
-    target_id: Option<&'a str>,
-    old_value: Option<&'a str>,
-    new_value: Option<&'a str>,
-    details: serde_json::Value,
-}
-
-impl<'a> Event<'a> {
-    fn new(event_type: &'a str) -> Self {
-        Self {
-            event_type,
-            org_id: None,
-            key_label: None,
-            key_version: None,
-            target_table: None,
-            target_id: None,
-            old_value: None,
-            new_value: None,
-            details: serde_json::Value::Null,
-        }
-    }
-}
-
-/// Tables with history (table, primary key column).
-const TRACKED: [(&str, &str); 8] = [
-    ("message_encryption_keys", "mek_id"),
-    ("message_digital_signature_keys", "mdsk_id"),
-    ("message_blind_index_keys", "mbik_id"),
-    ("counterparties", "counterparty_id"),
-    ("field_crypto_policies", "field_policy_id"),
-    ("wire_channel_policies", "wire_policy_id"),
-    ("rotation_jobs", "rotation_job_id"),
-    ("crypto_transition_actions", "action_id"),
-];
 
 /// The provisioning service.
 pub struct MySqlProvisioning {
@@ -301,45 +71,6 @@ impl std::fmt::Debug for MySqlProvisioning {
         f.debug_struct("MySqlProvisioning")
             .field("config", &self.config)
             .finish_non_exhaustive()
-    }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex32(s: &str) -> ProvisioningResult<[u8; 32]> {
-    let mut out = [0u8; 32];
-    if s.len() != 64 {
-        return Err(ProvisioningError::Store("malformed row hash".into()));
-    }
-    for (i, slot) in out.iter_mut().enumerate() {
-        let at = i
-            .checked_mul(2)
-            .ok_or(ProvisioningError::Store("hash".into()))?;
-        let byte = s
-            .get(at..at.saturating_add(2))
-            .ok_or(ProvisioningError::Store("hash".into()))?;
-        *slot = u8::from_str_radix(byte, 16)
-            .map_err(|_| ProvisioningError::Store("malformed row hash".into()))?;
-    }
-    Ok(out)
-}
-
-fn status_str(s: KeyStatus) -> &'static str {
-    match s {
-        KeyStatus::Active => "active",
-        KeyStatus::VerifyDecryptOnly => "verify_decrypt_only",
-        KeyStatus::CompromisedRevoked => "compromised_revoked",
-        KeyStatus::Disabled => "disabled",
-        KeyStatus::Destroyed => "destroyed",
-    }
-}
-
-fn opt_uuid(v: Option<&str>, field: &'static str) -> ProvisioningResult<()> {
-    match v {
-        Some(id) if !is_canonical_uuid(id) => Err(ProvisioningError::Invalid(field)),
-        _ => Ok(()),
     }
 }
 
@@ -553,13 +284,7 @@ impl MySqlProvisioning {
     }
 
     fn check_actor(actor: &ActorContext) -> ProvisioningResult<()> {
-        if !is_canonical_uuid(&actor.actor_id) {
-            return Err(ProvisioningError::Invalid("actor_id"));
-        }
-        if !is_canonical_uuid(&actor.correlation_id) {
-            return Err(ProvisioningError::Invalid("correlation_id"));
-        }
-        Ok(())
+        actor.check()
     }
 
     /// The algorithm must be a supported, standalone-selectable registry entry of one of `types`
@@ -612,13 +337,7 @@ impl MySqlProvisioning {
         actor: &ActorContext,
     ) -> ProvisioningResult<Binding> {
         Self::check_actor(actor)?;
-        validate_key_label(&req.key_label).map_err(|_| ProvisioningError::Invalid("key_label"))?;
-        opt_uuid(req.org_id.as_deref(), "org_id")?;
-        if req.subject_kek && req.kem_algorithm.is_some() {
-            return Err(ProvisioningError::Invalid(
-                "a Mode C KEK requires a Mode A label",
-            ));
-        }
+        req.check()?;
         let provider = self.secrets.provider_id().to_owned();
         if self.config.production && provider == crate::dev::PROVIDER_ID {
             return Err(ProvisioningError::Invalid(
@@ -653,13 +372,7 @@ impl MySqlProvisioning {
                     "no policy profile is assigned".into(),
                 ));
             }
-            let mut algorithms = vec![req.encryption_algorithm.as_str(), req.ds_algorithm.as_str()];
-            algorithms.extend(req.kem_algorithm.as_deref());
-            algorithms.extend(req.blind_index_algorithm.as_deref());
-            if req.subject_kek {
-                algorithms.push("AES-256-KW");
-            }
-            for alg in algorithms {
+            for alg in req.algorithms() {
                 snapshot
                     .check_new_key(&profiles, alg, &today)
                     .map_err(|e| ProvisioningError::Policy(e.to_string()))?;
@@ -1002,25 +715,7 @@ impl MySqlProvisioning {
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut t = self.open(&mut conn)?;
         let from = self.lock_status(&mut t, b)?;
-        let allowed = match (from.as_str(), to) {
-            ("active", "verify_decrypt_only") | ("verify_decrypt_only", "disabled") => true,
-            ("destroyed", _) => false,
-            (_, "compromised_revoked") => from != "compromised_revoked",
-            ("disabled", "destroyed") => {
-                if !self.config.allow_key_destruction {
-                    return Err(ProvisioningError::Transition(
-                        "key destruction is disabled (allow_key_destruction = false)",
-                    ));
-                }
-                true
-            }
-            _ => false,
-        };
-        if !allowed {
-            return Err(ProvisioningError::Transition(
-                "not an allowed key status transition",
-            ));
-        }
+        check_key_status_change(&from, to, self.config.allow_key_destruction)?;
         let refs = if to == "destroyed" {
             self.material_refs(&mut t, b)?
         } else {
@@ -1122,9 +817,7 @@ impl MySqlProvisioning {
         actor: &ActorContext,
     ) -> ProvisioningResult<()> {
         Self::check_actor(actor)?;
-        if !["active", "suspended", "offboarded"].contains(&status) || reason.trim().is_empty() {
-            return Err(ProvisioningError::Invalid("status or reason"));
-        }
+        check_counterparty_status_change("active", status, reason)?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut t = self.open(&mut conn)?;
         let k = &self.k;
@@ -1133,11 +826,7 @@ impl MySqlProvisioning {
             .exec_first(format!("SELECT org_id, status FROM {k}.counterparties WHERE counterparty_id = ? FOR UPDATE"), (counterparty_id,))
             .map_err(dbe)?;
         let (org, from) = row.ok_or(ProvisioningError::NotFound("counterparty"))?;
-        if from == "offboarded" {
-            return Err(ProvisioningError::Transition(
-                "an offboarded counterparty cannot change status",
-            ));
-        }
+        check_counterparty_status_change(&from, status, reason)?;
         let mut ev = Event::new("counterparty_status_changed");
         ev.org_id = org.as_deref();
         ev.target_table = Some("counterparties");
@@ -1589,14 +1278,7 @@ impl MySqlProvisioning {
             .map_err(dbe)?;
         let (org, label, from_v, to_v, state, triggered_by) =
             row.ok_or(ProvisioningError::NotFound("rotation job"))?;
-        if !from_states.contains(&state.as_str()) {
-            return Err(ProvisioningError::Transition(
-                "rotation job is not in a state that allows this step",
-            ));
-        }
-        if approve && triggered_by == actor.actor_id {
-            return Err(ProvisioningError::SameActor);
-        }
+        check_rotation_step(&state, from_states, approve, &triggered_by, actor)?;
         let mut ev = Event::new("rotation_state_changed");
         ev.org_id = org.as_deref();
         ev.key_label = Some(&label);
@@ -1659,20 +1341,7 @@ impl MySqlProvisioning {
 
     /// Cancels a rotation that has not been cut over.
     pub fn cancel_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
-        self.job_step(
-            job_id,
-            &[
-                "planned",
-                "approved",
-                "running",
-                "validating",
-                "ready_for_cutover",
-                "failed",
-            ],
-            "cancelled",
-            actor,
-            false,
-        )
+        self.job_step(job_id, &ROTATION_CANCELLABLE, "cancelled", actor, false)
     }
 
     /// Records one validation check (never plaintext in `details`).
@@ -1834,20 +1503,7 @@ impl MySqlProvisioning {
         if minus_months(effective_from, 0).is_none() {
             return Err(ProvisioningError::Invalid("effective_from (YYYY-MM-DD)"));
         }
-        let (subject_type, org, cp) = match subject {
-            AssignmentSubject::Default => ("default", None, None),
-            AssignmentSubject::Tenant(org) => ("tenant", Some(org.as_str()), None),
-            AssignmentSubject::Counterparty {
-                org_id,
-                counterparty_id,
-            } => (
-                "counterparty",
-                org_id.as_deref(),
-                Some(counterparty_id.as_str()),
-            ),
-        };
-        opt_uuid(org, "org_id")?;
-        opt_uuid(cp, "counterparty_id")?;
+        let (subject_type, org, cp) = subject.columns()?;
         let id = self.uuid()?;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let mut t = self.open(&mut conn)?;
@@ -2072,39 +1728,12 @@ impl MySqlProvisioning {
                 .saturating_add(u64::try_from(ids.len()).unwrap_or(u64::MAX));
             if let Some(profile) = &default_profile {
                 for id in ids {
-                    findings.push(Finding {
-                        finding_type: FindingType::OutOfBandChange,
-                        severity: Severity::NonConformance,
-                        profile: profile.name.clone(),
-                        profile_id: profile.id.clone(),
-                        org_id: None,
-                        key_label: None,
-                        key_version: None,
-                        algorithm: None,
-                        publication: None,
-                        publication_id: None,
-                        rule_id: None,
-                        milestone: None,
-                        requirement: None,
-                        description: format!("{table} row {id} differs from its latest history snapshot (changed outside the library)"),
-                        proposed_change: Some("review the change; restore the row or record it through the provisioning service".into()),
-                        external_due_date: None,
-                        internal_due_date: None,
-                    });
+                    findings.push(out_of_band_finding(profile, table, &id));
                 }
             }
         }
 
-        // Deployment findings repeat for every tenant that shares a profile: keep one.
-        let mut seen = BTreeSet::new();
-        findings.retain(|f| {
-            seen.insert((
-                f.profile_id.clone(),
-                f.org_id.clone(),
-                f.finding_type,
-                f.description.clone(),
-            ))
-        });
+        dedupe_findings(&mut findings);
 
         let mut t = self.open(&mut conn)?;
         let mut ev = Event::new("policy_evaluated");
@@ -2115,7 +1744,7 @@ impl MySqlProvisioning {
             time::datetime(t.now_ms),
             i64::try_from(t.now_ms).unwrap_or(i64::MAX),
         );
-        let clip = |s: &str| s.chars().take(2000).collect::<String>();
+        let clip = |s: &str| clip(s, 2000);
         for f in findings {
             let Some(profile_id) = f.profile_id.clone() else {
                 continue;
@@ -2208,17 +1837,7 @@ impl MySqlProvisioning {
             .exec_first(format!("SELECT state, org_id FROM {k}.crypto_transition_actions WHERE action_id = ? FOR UPDATE"), (action_id,))
             .map_err(dbe)?;
         let (from, org) = row.ok_or(ProvisioningError::NotFound("transition action"))?;
-        let allowed = matches!(
-            (from.as_str(), state),
-            ("proposed", "approved" | "dismissed")
-                | ("approved", "in_progress" | "done" | "dismissed")
-                | ("in_progress", "done" | "dismissed")
-        );
-        if !allowed {
-            return Err(ProvisioningError::Transition(
-                "not an allowed transition action state change",
-            ));
-        }
+        check_action_state_change(&from, state)?;
         let mut ev = Event::new("transition_action_state_changed");
         ev.org_id = org.as_deref();
         ev.target_table = Some("crypto_transition_actions");
