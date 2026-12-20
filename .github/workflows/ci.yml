@@ -113,6 +113,18 @@ jobs:
         env:
           PQCA_TEST_TRANSIT_ADDRS: http://127.0.0.1:18200,http://127.0.0.1:18201
 
+  kubernetes-auth:
+    name: Vault / OpenBao Kubernetes authentication (kind cluster)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: kind cluster and OpenBao with Kubernetes auth
+        run: bash ci/kind-openbao.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p pqc-agility-secrets-vault --test kubernetes -- --nocapture
+
   mysql:
     name: MySQL store adapter (MySQL 8.4, least-privilege roles)
     runs-on: ubuntu-latest

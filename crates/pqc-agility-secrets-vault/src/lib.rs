@@ -22,10 +22,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
-use pqc_agility_vault_client::{Method, Response, VaultClient, env, valid_path, valid_segment};
 pub use pqc_agility_vault_client::{
-    StaticToken, TokenFile, TokenSource, VaultConfig, VaultError, token_from_env,
+    KubernetesAuth, StaticToken, TokenFile, TokenSource, VaultConfig, VaultError, token_from_env,
 };
+use pqc_agility_vault_client::{Method, Response, VaultClient, env, valid_path, valid_segment};
 use zeroize::Zeroizing;
 
 /// `secret_store_provider` recorded for material stored by this adapter.
