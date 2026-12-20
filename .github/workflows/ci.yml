@@ -183,6 +183,7 @@ jobs:
         run: |
           PW=$(openssl rand -hex 16)
           echo "::add-mask::$PW"
+          echo "PQCA_CI_PG_ROOT_PW=$PW" >> "$GITHUB_ENV"
           docker run -d --name pqca-postgres -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=pqca -p 15432:5432 postgres:19.0
           for i in $(seq 1 90); do docker exec pqca-postgres env PGPASSWORD="$PW" psql -h127.0.0.1 -U postgres -d pqca -c "SELECT 1" >/dev/null 2>&1 && break; sleep 2; done
           for f in spec/schema/postgresql/0*.sql spec/policy-packs/core/2026.12.4/pack.postgresql.sql ci/postgres-test-users.sql; do
@@ -203,20 +204,8 @@ jobs:
         env:
           PQCA_TEST_PG_HOST: 127.0.0.1
           PQCA_TEST_PG_PORT: "15432"
-      - name: Start OpenBao with TLS (production-profile tests keep key material in KV)
-        run: |
-          TOKEN=$(openssl rand -hex 16)
-          echo "::add-mask::$TOKEN"
-          echo "PQCA_TEST_VAULT_TOKEN=$TOKEN" >> "$GITHUB_ENV"
-          # Dev TLS mode generates a CA and server certificate in a temporary directory and logs
-          # the CA file's path.
-          docker run -d --name openbao-tls -p 18210:8200 openbao/openbao:2.7.3 server -dev -dev-tls -dev-root-token-id="$TOKEN" -dev-listen-address=0.0.0.0:8200
-          for i in $(seq 1 30); do curl -skf https://127.0.0.1:18210/v1/sys/health >/dev/null && break; sleep 2; done
-          ca=$(docker logs openbao-tls 2>&1 | grep -oE '/[^ "]*ca[^ "]*\.pem' | head -1)
-          if [ -z "$ca" ] || ! curl -skf https://127.0.0.1:18210/v1/sys/health >/dev/null; then docker logs openbao-tls; exit 1; fi
-          docker cp "openbao-tls:$ca" /tmp/openbao-ca.pem
-          echo "PQCA_TEST_VAULT_CA_FILE=/tmp/openbao-ca.pem" >> "$GITHUB_ENV"
-          echo "PQCA_TEST_VAULT_TLS_ADDR=https://127.0.0.1:18210" >> "$GITHUB_ENV"
+      - name: OpenBao with TLS, KV, and the database secrets engine (production-profile tests)
+        run: bash ci/openbao-tls.sh
       - name: Python binding over the C ABI (cffi), against the same database
         run: |
           cargo build --locked -p pqc-agility-ffi

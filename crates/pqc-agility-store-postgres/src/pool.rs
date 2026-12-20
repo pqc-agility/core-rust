@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use postgres::{Client, NoTls};
+use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::engine::{StoreError, StoreResult};
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
@@ -44,6 +45,10 @@ pub struct PgConfig {
     pub pool_max: usize,
     /// Connect timeout, and the longest wait for a free connection.
     pub timeout: Duration,
+    /// Credentials that change over time (for example Vault / OpenBao dynamic database users);
+    /// when set, they replace `user` and `password`, and connections are retired when their
+    /// credentials are due for renewal.
+    pub credentials: Option<Arc<dyn DatabaseCredentials>>,
 }
 
 impl std::fmt::Debug for PgConfig {
@@ -81,6 +86,7 @@ impl PgConfig {
             ca_file: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
+            credentials: None,
         }
     }
 
@@ -104,9 +110,15 @@ impl PgConfig {
                 );
                 raw.trim_end_matches(['\r', '\n']).to_owned()
             }
-            None => need("PASSWORD")?,
+            // Optional here: dynamic credentials may supply them (checked when the pool opens).
+            None => var("PASSWORD").unwrap_or_default(),
         };
-        let mut c = Self::new(need("HOST")?, need("USER")?, password, need("ACTOR_ID")?);
+        let mut c = Self::new(
+            need("HOST")?,
+            var("USER").unwrap_or_default(),
+            password,
+            need("ACTOR_ID")?,
+        );
         if let Some(p) = var("PORT") {
             c.port = p.parse().map_err(|_| StoreError("PORT".into()))?;
         }
@@ -147,6 +159,11 @@ impl PgConfig {
         if !pqc_agility_core::ids::is_canonical_uuid(&self.actor_id) {
             return Err(StoreError("ACTOR_ID must be a lowercase UUID".into()));
         }
+        if self.credentials.is_none() && (self.user.is_empty() || self.password.is_empty()) {
+            return Err(StoreError(
+                "USER and PASSWORD (or dynamic credentials) are required".into(),
+            ));
+        }
         let mut config = postgres::Config::new();
         config
             .host(&self.host)
@@ -167,6 +184,7 @@ impl PgConfig {
             inner: Arc::new(PoolInner {
                 config,
                 tls,
+                credentials: self.credentials.clone(),
                 max: self.pool_max.max(1),
                 wait: self.timeout,
                 state: Mutex::new(PoolState {
@@ -208,13 +226,15 @@ impl PgConfig {
 }
 
 struct PoolState {
-    idle: Vec<Client>,
+    /// Idle connections with the time they must be retired (dynamic credentials).
+    idle: Vec<(Client, Option<Instant>)>,
     open: usize,
 }
 
 struct PoolInner {
     config: postgres::Config,
     tls: Option<MakeRustlsConnect>,
+    credentials: Option<Arc<dyn DatabaseCredentials>>,
     max: usize,
     wait: Duration,
     state: Mutex<PoolState>,
@@ -225,6 +245,30 @@ impl PoolInner {
     fn state(&self) -> MutexGuard<'_, PoolState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Opens a connection, with the current dynamic credentials when configured.
+    fn connect(&self) -> StoreResult<(Client, Option<Instant>)> {
+        let (config, retire_at) = match &self.credentials {
+            Some(source) => {
+                let c = source.current()?;
+                let mut config = self.config.clone();
+                config.user(&c.username).password(c.password.as_bytes());
+                (config, c.renew_at)
+            }
+            None => (self.config.clone(), None),
+        };
+        let client = match &self.tls {
+            Some(tls) => config.connect(tls.clone()),
+            None => config.connect(NoTls),
+        }
+        .map_err(db)?;
+        Ok((client, retire_at))
+    }
+}
+
+/// Whether a connection's credentials are due for renewal.
+fn due(retire_at: Option<Instant>) -> bool {
+    retire_at.is_some_and(|t| Instant::now() >= t)
 }
 
 /// A bounded pool of connections; a connection returns to the pool when its guard is dropped.
@@ -246,10 +290,11 @@ impl PgPool {
         let inner = &self.inner;
         let mut st = inner.state();
         loop {
-            while let Some(client) = st.idle.pop() {
-                if !client.is_closed() {
+            while let Some((client, retire_at)) = st.idle.pop() {
+                if !client.is_closed() && !due(retire_at) {
                     return Ok(PgConn {
                         client: Some(client),
+                        retire_at,
                         pool: inner.clone(),
                     });
                 }
@@ -258,20 +303,18 @@ impl PgPool {
             if st.open < inner.max {
                 st.open = st.open.saturating_add(1);
                 drop(st);
-                let connected = match &inner.tls {
-                    Some(tls) => inner.config.connect(tls.clone()),
-                    None => inner.config.connect(NoTls),
-                };
+                let connected = inner.connect();
                 return match connected {
-                    Ok(client) => Ok(PgConn {
+                    Ok((client, retire_at)) => Ok(PgConn {
                         client: Some(client),
+                        retire_at,
                         pool: inner.clone(),
                     }),
                     Err(e) => {
                         let mut st = inner.state();
                         st.open = st.open.saturating_sub(1);
                         inner.freed.notify_one();
-                        Err(db(e))
+                        Err(e)
                     }
                 };
             }
@@ -290,6 +333,7 @@ impl PgPool {
 /// A pooled connection.
 pub struct PgConn {
     client: Option<Client>,
+    retire_at: Option<Instant>,
     pool: Arc<PoolInner>,
 }
 
@@ -312,7 +356,9 @@ impl Drop for PgConn {
     fn drop(&mut self) {
         let mut st = self.pool.state();
         match self.client.take() {
-            Some(client) if !client.is_closed() => st.idle.push(client),
+            Some(client) if !client.is_closed() && !due(self.retire_at) => {
+                st.idle.push((client, self.retire_at));
+            }
             _ => st.open = st.open.saturating_sub(1),
         }
         self.pool.freed.notify_one();

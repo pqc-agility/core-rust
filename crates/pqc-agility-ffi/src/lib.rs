@@ -301,6 +301,8 @@ struct Deployment {
     require_validated_module: bool,
     database: DatabaseKind,
     database_prefix: String,
+    /// `vault_dynamic`: (env_prefix, mount, role) of the database secrets engine.
+    database_credentials: Option<(String, String, String)>,
     secrets: Secrets,
     key_ttl_seconds: u64,
     provisioning: Value,
@@ -396,20 +398,56 @@ impl Deployment {
         let db = c
             .get("database")
             .ok_or_else(|| FfiError::config("database is required"))?;
-        only_keys(db, "database", &["kind", "env_prefix", "authentication"])?;
+        only_keys(
+            db,
+            "database",
+            &["kind", "env_prefix", "authentication", "credentials"],
+        )?;
         let database = match cfg(str_field(db, "kind"))? {
             "postgresql" => DatabaseKind::Postgres,
             "mysql" | "mariadb" => DatabaseKind::MySql,
             other => return Err(FfiError::config(format!("database.kind {other}"))),
         };
-        match cfg(opt_str(db, "authentication"))? {
-            None | Some("password") => {}
+        let database_credentials = match cfg(opt_str(db, "authentication"))? {
+            None | Some("password") => {
+                if db.get("credentials").is_some() {
+                    return Err(FfiError::config(
+                        "database.credentials is only used with vault_dynamic",
+                    ));
+                }
+                None
+            }
+            Some("vault_dynamic") => {
+                if database == DatabaseKind::MySql {
+                    return Err(FfiError::config(
+                        "database.authentication vault_dynamic is not available for mysql in this build",
+                    ));
+                }
+                let cr = db
+                    .get("credentials")
+                    .ok_or_else(|| FfiError::config("database.credentials is required"))?;
+                only_keys(cr, "database.credentials", &["env_prefix", "mount", "role"])?;
+                let role = cfg(str_field(cr, "role"))?;
+                if role.is_empty()
+                    || role.len() > 128
+                    || !role
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                {
+                    return Err(FfiError::config("database.credentials.role is invalid"));
+                }
+                Some((
+                    env_prefix(cr, "database.credentials")?,
+                    kv_path(cr, "mount")?.unwrap_or_else(|| "database".into()),
+                    role.to_owned(),
+                ))
+            }
             Some(other) => {
                 return Err(FfiError::config(format!(
                     "database.authentication {other} is not available in this build"
                 )));
             }
-        }
+        };
         let database_prefix = env_prefix(db, "database")?;
 
         let secrets = c
@@ -489,10 +527,42 @@ impl Deployment {
             require_validated_module: cfg(bool_field(&crypto, "require_validated_module", false))?,
             database,
             database_prefix,
+            database_credentials,
             secrets,
             key_ttl_seconds,
             provisioning,
         })
+    }
+
+    /// PostgreSQL settings from the environment, with dynamic credentials when configured.
+    fn pg_config(&self) -> FfiResult<pqc_agility_store_postgres::PgConfig> {
+        // The credentials source first, so configuration errors surface before environment ones.
+        let credentials: Option<Arc<dyn pqc_agility_core::credentials::DatabaseCredentials>> =
+            match &self.database_credentials {
+                Some((prefix, mount, role)) => {
+                    let vault = |e: pqc_agility_secrets_vault::VaultError| {
+                        FfiError::config(format!("database.credentials ({prefix}): {e}"))
+                    };
+                    let server =
+                        pqc_agility_secrets_vault::VaultConfig::from_env(prefix).map_err(vault)?;
+                    if !self.development && server.allow_plain_http {
+                        return Err(FfiError::config(
+                            "database.credentials: plain HTTP is refused in the production profile",
+                        ));
+                    }
+                    let token = pqc_agility_secrets_vault::token_from_env(prefix).map_err(vault)?;
+                    Some(Arc::new(
+                        pqc_agility_secrets_vault::VaultDatabaseCredentials::new(
+                            &server, token, mount, role,
+                        )
+                        .map_err(vault)?,
+                    ))
+                }
+                None => None,
+            };
+        let mut cfg = pqc_agility_store_postgres::PgConfig::from_env(&self.database_prefix)?;
+        cfg.credentials = credentials;
+        Ok(cfg)
     }
 
     /// The Vault / OpenBao KV store, when configured.
@@ -621,7 +691,7 @@ impl EngineHandle {
             Arc<dyn FieldPolicyRepository>,
         );
         let (metadata, secrets, policies): Ports = if kind == DatabaseKind::Postgres {
-            let cfg = pqc_agility_store_postgres::PgConfig::from_env(&prefix)?;
+            let cfg = d.pg_config()?;
             let pool = cfg.pool()?;
             let secrets: Arc<dyn SecretKeyStore> = match (&vault, &d.secrets) {
                 (Some(v), _) => v.clone(),
@@ -780,7 +850,7 @@ impl ProvisioningHandle {
         let (kind, prefix) = (d.database, d.database_prefix.clone());
         let inner = if kind == DatabaseKind::Postgres {
             use pqc_agility_store_postgres as pg;
-            let cfg = pg::PgConfig::from_env(&prefix)?;
+            let cfg = d.pg_config()?;
             let pool = cfg.pool()?;
             let writer: Arc<dyn SecretKeyWriter> = match (&vault, &d.secrets) {
                 (Some(v), _) => v.clone(),
@@ -967,6 +1037,30 @@ mod tests {
         refused(
             &|c| c["database"]["authentication"] = json!("iam_token"),
             "not available",
+        );
+        refused(
+            &|c| c["database"]["authentication"] = json!("vault_dynamic"),
+            "database.credentials is required",
+        );
+        refused(
+            &|c| c["database"]["credentials"] = json!({"env_prefix": "X", "role": "r"}),
+            "only used with vault_dynamic",
+        );
+        refused(
+            &|c| {
+                c["database"]["authentication"] = json!("vault_dynamic");
+                c["database"]["credentials"] =
+                    json!({"env_prefix": "PQCA_FFI_UNSET_DBCREDS", "role": "pqca-runtime"});
+            },
+            "ADDR is required",
+        );
+        refused(
+            &|c| {
+                c["database"]["kind"] = json!("mysql");
+                c["database"]["authentication"] = json!("vault_dynamic");
+                c["database"]["credentials"] = json!({"env_prefix": "X", "role": "r"});
+            },
+            "not available for mysql",
         );
         refused(
             &|c| c["crypto"] = json!({"backend": "native"}),

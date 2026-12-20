@@ -214,6 +214,97 @@ impl SecretKeyWriter for VaultKvStore {
     }
 }
 
+/// Short-lived database users from the Vault / OpenBao **database secrets engine**
+/// (`GET {mount}/creds/{role}`): each set of credentials is cached and replaced after two thirds
+/// of its lease, and store adapters retire connections opened with it at that point, before the
+/// secrets engine revokes the user. No database password is stored anywhere.
+///
+/// The token needs `read` on `{mount}/creds/{role}`.
+pub struct VaultDatabaseCredentials {
+    client: pqc_agility_vault_client::VaultClient,
+    path: String,
+    cached: std::sync::Mutex<Option<pqc_agility_core::credentials::DatabaseCredential>>,
+}
+
+impl std::fmt::Debug for VaultDatabaseCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultDatabaseCredentials")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultDatabaseCredentials {
+    /// Credentials of `role` from the secrets engine mounted at `mount` (default `database`).
+    pub fn new(
+        server: &VaultConfig,
+        token: Arc<dyn TokenSource>,
+        mount: &str,
+        role: &str,
+    ) -> Result<Self, VaultError> {
+        if !valid_path(mount) || !valid_segment(role) {
+            return Err(VaultError::Config(
+                "database credentials mount or role is invalid",
+            ));
+        }
+        Ok(Self {
+            client: VaultClient::new(server, token, "pqc-agility-database-credentials")?,
+            path: format!("{mount}/creds/{role}"),
+            cached: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+impl pqc_agility_core::credentials::DatabaseCredentials for VaultDatabaseCredentials {
+    fn current(&self) -> StoreResult<pqc_agility_core::credentials::DatabaseCredential> {
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = cached.as_ref()
+            && c.renew_at.is_some_and(|t| std::time::Instant::now() < t)
+        {
+            return Ok(c.clone());
+        }
+        let started = std::time::Instant::now();
+        let json = match self
+            .client
+            .request(Method::Get, &self.path, None)
+            .map_err(|e| store_err(&e))?
+        {
+            Response::Ok(json) => json,
+            Response::NotFound => {
+                return Err(StoreError("database credentials role not found".into()));
+            }
+            Response::Rejected(s) => {
+                return Err(StoreError(format!(
+                    "database credentials refused (HTTP {s})"
+                )));
+            }
+        };
+        let field = |k: &str| {
+            json.get("data")
+                .and_then(|d| d.get(k))
+                .and_then(serde_json::Value::as_str)
+                .filter(|v| !v.is_empty())
+                .ok_or(StoreError("malformed database credentials".into()))
+        };
+        let lease = json
+            .get("lease_duration")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|l| *l > 0)
+            .ok_or(StoreError("database credentials without a lease".into()))?;
+        let credential = pqc_agility_core::credentials::DatabaseCredential {
+            username: field("username")?.to_owned(),
+            password: Zeroizing::new(field("password")?.to_owned()),
+            renew_at: started
+                .checked_add(std::time::Duration::from_secs(lease.saturating_mul(2) / 3)),
+        };
+        *cached = Some(credential.clone());
+        Ok(credential)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

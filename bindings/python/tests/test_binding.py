@@ -247,5 +247,57 @@ class ProductionProfileWithVaultKv(unittest.TestCase):
                 engine.open_field("accounts", "iban", [row], stored)
 
 
+@unittest.skipUnless(
+    HOST and PORT and VAULT_ADDR and VAULT_TOKEN and VAULT_CA,
+    "PostgreSQL and OpenBao with the database secrets engine not set",
+)
+class ProductionProfileWithDynamicDatabaseUsers(unittest.TestCase):
+    """No database password anywhere: each handle's database user is issued by the OpenBao
+    database secrets engine (60-second lease), renewed transparently, with key material in KV."""
+
+    def test_dynamic_database_users(self):
+        for prefix in ("PQCA_PY_DPOL", "PQCA_PY_DPROV", "PQCA_PY_DRT"):
+            role_env(prefix, "", "")
+            del os.environ[f"{prefix}_USER"]
+            del os.environ[f"{prefix}_PASSWORD"]
+        for prefix in ("PQCA_PY_KV", "PQCA_PY_DBC"):
+            os.environ.update({f"{prefix}_ADDR": VAULT_ADDR, f"{prefix}_TOKEN": VAULT_TOKEN, f"{prefix}_CA_FILE": VAULT_CA})
+        org, service = uuid7(), f"py-dyn-{uuid7()[24:]}"
+
+        def production(prefix: str, role: str, **extra) -> dict:
+            c = config(prefix, **extra)
+            c["profile"] = "production"
+            c["database"] = {
+                "kind": "postgresql", "env_prefix": prefix, "authentication": "vault_dynamic",
+                "credentials": {"env_prefix": "PQCA_PY_DBC", "role": role},
+            }
+            c["secrets"] = {"kind": "vault_kv", "env_prefix": "PQCA_PY_KV", "path_prefix": "pqc-agility-ci"}
+            return c
+
+        with Provisioning(production("PQCA_PY_DPOL", "pqca-policy")) as admin:
+            admin.assign_profile("NIST_FIPS", "2026-01-01", actor(), org_id=org)
+        with Provisioning(production("PQCA_PY_DPROV", "pqca-provisioning")) as prov:
+            prov.add_key_version("py-dyn", actor(), org_id=org, ds_algorithm="ML-DSA-65")
+            prov.upsert_field_policy(
+                actor(), service_name=service, table_name="patients", column_name="mrn",
+                classification="sensitive", key_label="py-dyn",
+            )
+        with Engine(production("PQCA_PY_DRT", "pqca-runtime", service_name=service, cache={"key_ttl_seconds": 0})) as engine:
+            row = uuid7()
+            stored = engine.protect_field("patients", "mrn", [row], b"MRN-0001", org_id=org)
+            self.assertEqual(engine.open_field("patients", "mrn", [row], stored), b"MRN-0001")
+            # After two thirds of the lease the pool retires its connections and the next ones use
+            # newly issued credentials; the old user is revoked when its lease ends.
+            time.sleep(45)
+            self.assertEqual(engine.open_field("patients", "mrn", [row], stored), b"MRN-0001")
+            stored2 = engine.protect_field("patients", "mrn", [uuid7()], b"MRN-0002", org_id=org)
+            self.assertEqual(stored2["key_label"], "py-dyn")
+
+        # A role the secrets engine does not have is refused.
+        with self.assertRaises(PqcaError):
+            with Engine(production("PQCA_PY_DRT", "no-such-role", service_name=service)) as engine:
+                engine.protect_field("patients", "mrn", [uuid7()], b"x", org_id=org)
+
+
 if __name__ == "__main__":
     unittest.main()
