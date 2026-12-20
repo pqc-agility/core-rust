@@ -1,0 +1,60 @@
+/*
+ * PQC Agility library: C ABI (crate pqc-agility-ffi). Apache-2.0.
+ *
+ * Two opaque handles, each driven by named operations with JSON requests and responses, so new
+ * operations never change this ABI:
+ *   - engine: protect_field, open_field, blind_index_query
+ *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
+ *     evaluate_policy, verify_audit_chain
+ *
+ * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
+ * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).
+ *
+ * Strings: inputs are NUL-terminated UTF-8. Every string returned through an output pointer must
+ * be released with pqca_string_free, which wipes it first (responses may hold plaintext).
+ * Output pointers are set to NULL when nothing is returned.
+ *
+ * Threads: a handle may be used from several threads at once; close it only when no call is
+ * running on it. Database credentials come from the environment ({env_prefix}_PASSWORD_FILE or
+ * {env_prefix}_PASSWORD), never from the configuration string.
+ *
+ * This file is the source of truth for the exported functions; a test in the crate checks that it
+ * declares exactly the functions src/abi.rs exports.
+ */
+#ifndef PQC_AGILITY_H
+#define PQC_AGILITY_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PQCA_OK 0
+#define PQCA_ERROR 1
+#define PQCA_INVALID_ARGUMENT 2
+
+typedef struct pqca_engine pqca_engine;
+typedef struct pqca_provisioning pqca_provisioning;
+
+/* The library version (static; do not free). */
+const char *pqca_version(void);
+
+/* Engine (runtime role of one service). */
+int pqca_engine_open(const char *config_json, pqca_engine **out, char **error_json);
+void pqca_engine_close(pqca_engine *engine);
+int pqca_engine_call(const pqca_engine *engine, const char *operation, const char *request_json,
+                     char **response_json, char **error_json);
+
+/* Provisioning (provisioning or policy administration role). */
+int pqca_provisioning_open(const char *config_json, pqca_provisioning **out, char **error_json);
+void pqca_provisioning_close(pqca_provisioning *handle);
+int pqca_provisioning_call(const pqca_provisioning *handle, const char *operation,
+                           const char *request_json, char **response_json, char **error_json);
+
+/* Wipes and frees a string returned by this library (NULL is ignored). */
+void pqca_string_free(char *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PQC_AGILITY_H */

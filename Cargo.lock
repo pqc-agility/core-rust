@@ -1513,6 +1513,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqc-agility-ffi"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "pqc-agility-core",
+ "pqc-agility-provider-aws-lc",
+ "pqc-agility-provider-rustcrypto",
+ "pqc-agility-store-mysql",
+ "pqc-agility-store-postgres",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "pqc-agility-keywrap-awskms"
 version = "0.1.0"
 dependencies = [

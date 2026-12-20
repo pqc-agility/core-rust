@@ -1,0 +1,182 @@
+"""Tests of the Python binding over the C ABI.
+
+Without a database: the declarations match the C header, versions and errors work. With
+``PQCA_TEST_PG_HOST`` and ``PQCA_TEST_PG_PORT`` (a disposable PostgreSQL 19 server loaded as in
+the ``postgres`` CI job): provisioning and the engine end to end, each under its own role.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import pqc_agility
+from pqc_agility import Actor, Engine, PqcaError, Provisioning
+from pqc_agility._ffi import CDEF
+
+HEADER = Path(__file__).resolve().parents[3] / "crates" / "pqc-agility-ffi" / "include" / "pqc_agility.h"
+ACTOR_ID = "0190f1a2-0000-7000-8000-000000000001"
+
+
+def uuid7() -> str:
+    """A canonical lowercase UUIDv7 (Python 3.12 has no uuid.uuid7)."""
+    ms = int(time.time() * 1000)
+    rand = bytearray(secrets.token_bytes(10))
+    rand[0] = 0x70 | (rand[0] & 0x0F)
+    rand[2] = 0x80 | (rand[2] & 0x3F)
+    b = ms.to_bytes(6, "big") + bytes(rand)
+    h = b.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def declarations(text: str) -> set:
+    return set(re.findall(r"\b(pqca_[a-z_]+)\s*\(", text))
+
+
+class WithoutDatabase(unittest.TestCase):
+    def test_declarations_match_the_header(self):
+        header = HEADER.read_text(encoding="utf-8")
+        self.assertEqual(declarations(CDEF), declarations(header))
+        self.assertEqual(len(declarations(CDEF)), 8)
+
+    def test_version(self):
+        self.assertRegex(pqc_agility.version(), r"^\d+\.\d+\.\d+")
+
+    def test_configuration_errors(self):
+        with self.assertRaises(PqcaError) as e:
+            Engine({"service_name": "x"})
+        self.assertEqual(e.exception.reason, "invalid_config")
+        with self.assertRaises(PqcaError) as e:
+            Engine(
+                {
+                    "service_name": "x",
+                    "database": {"kind": "postgresql", "env_prefix": "PQCA_UNSET"},
+                    "secrets": {"kind": "dev_database"},
+                }
+            )
+        self.assertIn("development", e.exception.message)
+
+    def test_uuid7_helper(self):
+        u = uuid7()
+        self.assertRegex(u, r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+
+HOST = os.environ.get("PQCA_TEST_PG_HOST")
+PORT = os.environ.get("PQCA_TEST_PG_PORT")
+
+
+def role_env(prefix: str, user: str, password: str) -> None:
+    os.environ.update(
+        {
+            f"{prefix}_HOST": HOST or "",
+            f"{prefix}_PORT": PORT or "",
+            f"{prefix}_DATABASE": "pqca",
+            f"{prefix}_USER": user,
+            f"{prefix}_PASSWORD": password,
+            f"{prefix}_ACTOR_ID": ACTOR_ID,
+            f"{prefix}_APP_SCHEMA": "app_service_example",
+            f"{prefix}_REQUIRE_TLS": "false",  # disposable test server
+        }
+    )
+
+
+def config(prefix: str, **extra) -> dict:
+    return {
+        "profile": "development",
+        "database": {"kind": "postgresql", "env_prefix": prefix},
+        "secrets": {"kind": "dev_database", "schema": "security_keys_dev"},
+        "providers": ["aws-lc", "rustcrypto"],
+        **extra,
+    }
+
+
+def actor(ref: str = "PY-1") -> Actor:
+    return Actor(actor_id=uuid7(), correlation_id=uuid7(), request_ref=ref)
+
+
+@unittest.skipUnless(HOST and PORT, "PQCA_TEST_PG_HOST / PQCA_TEST_PG_PORT not set")
+class WithPostgreSQL(unittest.TestCase):
+    def test_provision_protect_search_open(self):
+        role_env("PQCA_PY_POL", "pqca_pol", "pol-test-only")
+        role_env("PQCA_PY_PROV", "pqca_prov", "prov-test-only")
+        role_env("PQCA_PY_RT", "pqca_rt", "rt-test-only")
+        org, service = uuid7(), f"py-{uuid7()[24:]}"
+
+        # Policy administration: the tenant follows NIST_FIPS.
+        with Provisioning(config("PQCA_PY_POL")) as admin:
+            admin.assign_profile("NIST_FIPS", "2026-01-01", actor(), org_id=org)
+
+        # Provisioning: a searchable label and its field policy, checked against the profile.
+        with Provisioning(config("PQCA_PY_PROV")) as prov:
+            b = prov.add_key_version(
+                "py-contact", actor(), org_id=org, ds_algorithm="ML-DSA-65",
+                blind_index_algorithm="HMAC-SHA512",
+            )
+            self.assertEqual((b["org_id"], b["key_label"], b["key_version"]), (org, "py-contact", 1))
+            with self.assertRaises(PqcaError) as e:
+                prov.add_key_version("py-weak", actor(), org_id=org, ds_algorithm="SLH-DSA-SHA2-128s")
+            self.assertEqual(e.exception.reason, "policy_refused")
+            prov.upsert_field_policy(
+                actor(),
+                service_name=service,
+                table_name="customers",
+                column_name="email",
+                classification="sensitive_searchable",
+                key_label="py-contact",
+                blind_index_mode="standalone",
+                normalization_rule="nfc_trim_lower",
+            )
+            self.assertGreaterEqual(prov.verify_audit_chain(), 2)
+
+        # Runtime: protect, search, open; tampering and record substitution fail closed.
+        with Engine(config("PQCA_PY_RT", service_name=service, required_algorithms=["AES-256-CTR", "ML-DSA-65", "HMAC-SHA512"])) as engine:
+            row = uuid7()
+            stored = engine.protect_field("customers", "email", [row], b"Alice@Example.com", org_id=org)
+            self.assertEqual(stored["key_label"], "py-contact")
+            self.assertTrue(stored["blind_index"])
+            q = engine.blind_index_query("customers", "email", "  ALICE@example.COM ", org_id=org)
+            self.assertIn(stored["blind_index"], q)
+            self.assertEqual(engine.open_field("customers", "email", [row], stored), b"Alice@Example.com")
+
+            other = uuid7()
+            with self.assertRaises(PqcaError):
+                engine.open_field("customers", "email", [other], stored)
+            tampered = dict(stored, signature=stored["signature"][:-2] + ("AA" if not stored["signature"].endswith("AA") else "BB"))
+            with self.assertRaises(PqcaError) as e:
+                engine.open_field("customers", "email", [row], tampered)
+            self.assertNotIn("Alice", e.exception.message)
+            with self.assertRaises(PqcaError) as e:
+                engine.call("no_such_operation", {})
+            self.assertEqual(e.exception.reason, "invalid_request")
+
+            # The handle is shared by threads.
+            results, errors = [], []
+
+            def worker(i: int) -> None:
+                try:
+                    pk = [uuid7()]
+                    v = engine.protect_field("customers", "email", pk, f"u{i}@example.com".encode(), org_id=org)
+                    results.append(engine.open_field("customers", "email", pk, v))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(sorted(results), sorted(f"u{i}@example.com".encode() for i in range(8)))
+
+        with self.assertRaises(PqcaError) as e:
+            engine.protect_field("customers", "email", ["x"], b"x")
+        self.assertEqual(e.exception.reason, "closed")
+
+
+if __name__ == "__main__":
+    unittest.main()

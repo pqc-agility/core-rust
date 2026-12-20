@@ -1,0 +1,51 @@
+[package]
+name = "pqc-agility-ffi"
+description = "C ABI of the PQC Agility library (header: include/pqc_agility.h), used by language bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+name = "pqc_agility"
+# cdylib for language bindings; rlib for the Rust tests of the safe layer.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pqc-agility-core = { path = "../pqc-agility-core" }
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
+pqc-agility-provider-rustcrypto = { path = "../pqc-agility-provider-rustcrypto" }
+pqc-agility-store-mysql = { path = "../pqc-agility-store-mysql" }
+pqc-agility-store-postgres = { path = "../pqc-agility-store-postgres" }
+base64 = "0.22"
+serde_json = "1"
+zeroize = "1"
+
+# The workspace forbids unsafe code; this crate denies it and allows it only in `src/abi.rs`,
+# the C boundary (engineering standards, Section 3.2), like `provider-openssl/src/ffi.rs`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+panic_in_result_fn = "deny"
+exit = "deny"
+mem_forget = "deny"
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+multiple_unsafe_ops_per_block = "deny"
