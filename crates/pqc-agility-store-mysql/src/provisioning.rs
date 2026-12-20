@@ -20,13 +20,17 @@ use mysql::prelude::Queryable;
 use mysql::{Pool, Transaction, TxOpts};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::chain::ProviderObservation;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::memory::generate_key_material;
-use pqc_agility_core::policy::{Finding, FindingType, KeyVersionUse, Severity, minus_months};
+use pqc_agility_core::policy::{
+    Finding, FindingType, KeyVersionUse, ProviderUse, Severity, minus_months,
+};
+use pqc_agility_core::provider::Backend;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{ident, time};
 
@@ -108,6 +112,9 @@ pub struct ProvisioningConfig {
     pub production: bool,
     /// Check new key versions against the assigned policy profiles (default `true`).
     pub enforce_policy: bool,
+    /// Provider inventory observations older than this many days before the evaluation date are
+    /// ignored by validated-module findings (default 7).
+    pub inventory_window_days: u32,
 }
 
 impl Default for ProvisioningConfig {
@@ -116,6 +123,7 @@ impl Default for ProvisioningConfig {
             allow_key_destruction: false,
             production: true,
             enforce_policy: true,
+            inventory_window_days: 7,
         }
     }
 }
@@ -150,6 +158,8 @@ pub struct EvaluationReport {
     pub unassigned_orgs: u64,
     /// Rows that differ from their latest history snapshot.
     pub out_of_band: u64,
+    /// Provider inventory observations considered (latest per node, service, and provider).
+    pub inventory_observations: u64,
 }
 
 /// A new lock-step key version set.
@@ -1891,10 +1901,80 @@ impl MySqlProvisioning {
         Ok(id)
     }
 
+    /// The latest inventory observation per node, service, and provider within the window.
+    fn provider_uses(
+        &self,
+        conn: &mut mysql::PooledConn,
+        as_of: &str,
+    ) -> ProvisioningResult<Vec<ProviderUse>> {
+        let k = &self.k;
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            bool,
+            Option<String>,
+            String,
+        );
+        let rows: Vec<Row> = conn
+            .exec(
+                format!(
+                    "SELECT i.service_name, i.node_id, i.provider_name, i.provider_version, i.backend, i.validated_module, \
+                     i.cmvp_certificate, CAST(i.algorithms_json AS CHAR) FROM {k}.crypto_provider_inventory i \
+                     JOIN (SELECT node_id, service_name, provider_name, MAX(observed_datetime_epoch) AS latest \
+                           FROM {k}.crypto_provider_inventory \
+                           WHERE observed_datetime >= DATE_SUB(CAST(? AS DATE), INTERVAL ? DAY) \
+                           AND observed_datetime < DATE_ADD(CAST(? AS DATE), INTERVAL 1 DAY) \
+                           GROUP BY node_id, service_name, provider_name) l \
+                     ON l.node_id = i.node_id AND l.service_name = i.service_name AND l.provider_name = i.provider_name \
+                     AND l.latest = i.observed_datetime_epoch \
+                     ORDER BY i.service_name, i.node_id, i.provider_name"
+                ),
+                (as_of, self.config.inventory_window_days, as_of),
+            )
+            .map_err(dbe)?;
+        rows.into_iter()
+            .map(
+                |(
+                    service_name,
+                    node_id,
+                    provider_name,
+                    provider_version,
+                    backend,
+                    validated,
+                    cmvp,
+                    json,
+                )| {
+                    let algorithms = ProviderObservation::parse_algorithms_json(&json)
+                        .ok_or(ProvisioningError::Store("inventory algorithms_json".into()))?;
+                    Ok(ProviderUse {
+                        service_name,
+                        node_id,
+                        observation: ProviderObservation {
+                            provider_name,
+                            provider_version,
+                            backend: if backend == "native" {
+                                Backend::Native
+                            } else {
+                                Backend::Core
+                            },
+                            validated_module: validated,
+                            cmvp_certificate: cmvp,
+                            algorithms,
+                        },
+                    })
+                },
+            )
+            .collect()
+    }
+
     /// Evaluates every active key version against its tenant's assigned profiles on `as_of`
-    /// (`YYYY-MM-DD`), detects rows changed outside the library, and records new findings as
-    /// `proposed` transition actions (with history and one audit event). Findings matching an open
-    /// action are not repeated. Never changes keys. Runs under the policy administration role.
+    /// (`YYYY-MM-DD`), detects rows changed outside the library, adds validated-module findings
+    /// from the provider inventory (Section 6.2), and records new findings as `proposed`
+    /// transition actions (with history and one audit event). Findings matching an open action
+    /// are not repeated. Never changes keys. Runs under the policy administration role.
     pub fn evaluate_policy(
         &self,
         as_of: &str,
@@ -1964,6 +2044,8 @@ impl MySqlProvisioning {
         }
 
         let mut report = EvaluationReport::default();
+        let uses = self.provider_uses(&mut conn, as_of)?;
+        report.inventory_observations = u64::try_from(uses.len()).unwrap_or(u64::MAX);
         let mut findings: Vec<Finding> = Vec::new();
         for (org, keys) in &by_org {
             let ids = crate::policy::assigned_profiles(&mut conn, &k, org.as_deref(), as_of)?;
@@ -1981,6 +2063,9 @@ impl MySqlProvisioning {
                 }
                 findings.push(f);
             }
+            // Deployment findings concern a service, not a tenant (no org_id); key findings carry
+            // the key's tenant.
+            findings.extend(snapshot.evaluate_modules(&profiles, &uses, keys));
         }
 
         // Rows changed outside the library, recorded against the default profile.
@@ -2016,6 +2101,17 @@ impl MySqlProvisioning {
                 }
             }
         }
+
+        // Deployment findings repeat for every tenant that shares a profile: keep one.
+        let mut seen = BTreeSet::new();
+        findings.retain(|f| {
+            seen.insert((
+                f.profile_id.clone(),
+                f.org_id.clone(),
+                f.finding_type,
+                f.description.clone(),
+            ))
+        });
 
         let mut t = self.open(&mut conn)?;
         let mut ev = Event::new("policy_evaluated");

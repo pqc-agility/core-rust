@@ -27,6 +27,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use mysql::prelude::Queryable;
 use mysql::{OptsBuilder, Pool, PoolConstraints, PoolOpts, SslOpts};
+use pqc_agility_core::chain::{CapabilityReport, ProviderChain};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
@@ -34,6 +35,7 @@ use pqc_agility_core::engine::{
     SignatureKeyRecord, StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
     WireDirection,
 };
+use pqc_agility_core::provider::Backend;
 use pqc_agility_core::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
 use pqc_agility_core::wire::Channel;
 use sha2::{Digest, Sha256};
@@ -271,6 +273,7 @@ struct Sql {
     tomb_check: String,
     tomb_insert: String,
     tomb_reinstate: String,
+    inventory_insert: String,
 }
 
 impl Sql {
@@ -400,6 +403,11 @@ impl Sql {
                  last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
                  WHERE org_id <=> ? AND data_subject_id = ?"
             ),
+            inventory_insert: format!(
+                "INSERT INTO {k}.crypto_provider_inventory (observation_id, node_id, service_name, library_version, language_runtime, \
+                 backend, provider_name, provider_version, validated_module, cmvp_certificate, algorithms_json, observed_datetime, \
+                 observed_datetime_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
             tomb_check: format!(
                 "SELECT 1 FROM {k}.data_subject_tombstones WHERE org_id <=> ? AND data_subject_id = ? AND key_label = ? \
                  AND reinstated_datetime IS NULL LIMIT 1"
@@ -483,6 +491,56 @@ impl MySqlStore {
     pub fn connect(config: &MySqlConfig, material: Arc<dyn SecretKeyStore>) -> StoreResult<Self> {
         let pool = config.pool()?;
         Ok(Self::with_pool(pool, config, material))
+    }
+
+    /// Records what each provider serves on this node after the startup capability check
+    /// (`crypto_provider_inventory`, CBOM evidence; input to validated-module findings). Returns
+    /// the number of rows written. `chain` supplies the randomness for the observation ids.
+    pub fn record_inventory(
+        &self,
+        chain: &ProviderChain,
+        report: &CapabilityReport,
+        service_name: &str,
+        node_id: &str,
+        language_runtime: &str,
+    ) -> StoreResult<u64> {
+        if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
+            return Err(StoreError("inventory context".into()));
+        }
+        let mut c = self.conn()?;
+        let mut written: u64 = 0;
+        for o in chain.observe(report) {
+            let p = chain.provider(0).ok_or(StoreError("no provider".into()))?;
+            let r: [u8; 10] = p
+                .random_bytes(10)
+                .map_err(|_| StoreError("random".into()))?
+                .try_into()
+                .map_err(|_| StoreError("random".into()))?;
+            let ms = time::now_ms();
+            let backend = match o.backend {
+                Backend::Native => "native",
+                Backend::Core => "core",
+            };
+            let params: Vec<mysql::Value> = vec![
+                pqc_agility_core::ids::uuid_v7(ms, &r).into(),
+                node_id.into(),
+                service_name.into(),
+                env!("CARGO_PKG_VERSION").into(),
+                language_runtime.into(),
+                backend.into(),
+                o.provider_name.as_str().into(),
+                o.provider_version.as_str().into(),
+                o.validated_module.into(),
+                o.cmvp_certificate.as_deref().into(),
+                o.algorithms_json().into(),
+                time::datetime(ms).into(),
+                i64::try_from(ms).unwrap_or(i64::MAX).into(),
+            ];
+            c.exec_drop(&self.sql.inventory_insert, params)
+                .map_err(db)?;
+            written = written.saturating_add(1);
+        }
+        Ok(written)
     }
 
     /// Uses an existing pool.

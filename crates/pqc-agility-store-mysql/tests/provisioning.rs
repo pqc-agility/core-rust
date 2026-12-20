@@ -367,7 +367,7 @@ fn status_transitions_and_destruction() {
     let destroyer = e.service(ProvisioningConfig {
         allow_key_destruction: true,
         production: false,
-        enforce_policy: true,
+        ..ProvisioningConfig::default()
     });
     destroyer
         .change_key_status(&v1, KeyStatus::Destroyed, "tenant offboarding", &who)
@@ -742,4 +742,54 @@ fn policy_profiles_govern_new_keys_and_evaluation() {
         .unwrap();
     assert_eq!(e.count("SELECT COUNT(*) FROM security_keys.crypto_transition_actions_history WHERE action_id = ?", &action), 3);
     assert!(admin.verify_audit_chain().is_ok());
+}
+
+#[test]
+fn validated_module_findings_from_the_provider_inventory() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, who) = (uuid(), actor());
+    let admin = e.policy_admin();
+    admin
+        .assign_profile(
+            &AssignmentSubject::Tenant(org.clone()),
+            "NIST_FIPS",
+            "2026-01-01",
+            &who,
+        )
+        .unwrap();
+    e.dev()
+        .add_key_version(&request(&org, "fips-data"), &who)
+        .unwrap();
+
+    // A node whose provider is not a validated module (aws-lc-rs without its FIPS feature).
+    let report = e.chain.check(&["AES-256-CTR", "ML-DSA-65", "HMAC-SHA512"]);
+    assert!(report.is_complete());
+    let service = format!("payments-{}", &uuid()[24..]);
+    assert_eq!(
+        e.rt.record_inventory(&e.chain, &report, &service, "pod-1", "Rust 1.94")
+            .unwrap(),
+        1
+    );
+    // The inventory timestamps are UTC; evaluate as of the server's UTC date.
+    let today: String = e
+        .pol_pool
+        .get_conn()
+        .unwrap()
+        .exec_first("SELECT DATE_FORMAT(UTC_DATE(), '%Y-%m-%d')", ())
+        .unwrap()
+        .unwrap();
+    let r = admin.evaluate_policy(&today, &who).unwrap();
+    assert!(r.inventory_observations >= 1, "{r:?}");
+    let deployment = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE finding_type = 'validated_module_required'                       AND org_id IS NULL AND severity = 'violation' AND description LIKE CONCAT('service ', ?, ' serves %')";
+    let keys = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE finding_type = 'validated_module_required'                 AND org_id = ? AND key_label = 'fips-data'";
+    // Once per profile, although the tenant and the default both follow NIST_FIPS.
+    assert_eq!(e.count(deployment, &service), 1);
+    // AES-256-CTR, ML-DSA-65, and HMAC-SHA512 of the tenant's key: no validated module serves them.
+    assert_eq!(e.count(keys, &org), 3);
+    // A second run does not repeat open findings.
+    admin.evaluate_policy(&today, &who).unwrap();
+    assert_eq!((e.count(deployment, &service), e.count(keys, &org)), (1, 3));
 }

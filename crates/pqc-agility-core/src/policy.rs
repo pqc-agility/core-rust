@@ -238,6 +238,8 @@ pub enum FindingType {
     RequirementDue,
     /// The profile enables an algorithm its publications do not permit.
     NonEndorsedAlgorithmEnabled,
+    /// A profile requires a validated module, and a deployment or key version does not use one.
+    ValidatedModuleRequired,
     /// A row was changed outside the library.
     OutOfBandChange,
     /// Other (e.g., a key uses an algorithm the profile no longer enables).
@@ -253,6 +255,7 @@ impl FindingType {
             Self::MilestoneDue => "milestone_due",
             Self::RequirementDue => "requirement_due",
             Self::NonEndorsedAlgorithmEnabled => "non_endorsed_algorithm_enabled",
+            Self::ValidatedModuleRequired => "validated_module_required",
             Self::OutOfBandChange => "out_of_band_change",
             Self::Other => "other",
         }
@@ -308,6 +311,18 @@ pub struct KeyVersionUse {
     pub key_version: u32,
     /// Algorithms of the version's key set.
     pub algorithms: Vec<String>,
+}
+
+/// What a provider serves for a service on a node (latest `crypto_provider_inventory`
+/// observation; input to [`PolicySnapshot::evaluate_modules`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderUse {
+    /// Service.
+    pub service_name: String,
+    /// Node (host, pod, or instance).
+    pub node_id: String,
+    /// The observation.
+    pub observation: crate::chain::ProviderObservation,
 }
 
 /// One finding (a proposed transition action).
@@ -845,6 +860,92 @@ impl PolicySnapshot {
                     f.algorithm = Some(alg.clone());
                     f.rule_id = r.deciding_rule.and_then(|x| x.id.clone());
                     f.proposed_change = Some(format!("disable {alg} in profile {}", profile.name));
+                    out.push(f);
+                }
+            }
+        }
+        out
+    }
+
+    /// Validated-module findings (Section 6.2) for profiles that set `require_validated_module`:
+    /// * per service and provider: algorithms served directly, or as the post-quantum component of
+    ///   a hybrid or composite, outside a validated module (classical components may run outside,
+    ///   NIST IR 8547 Section 3.2);
+    /// * per key version: an algorithm that no observed validated module serves (only when there
+    ///   are observations).
+    pub fn evaluate_modules(
+        &self,
+        profiles: &[&Profile],
+        uses: &[ProviderUse],
+        keys: &[KeyVersionUse],
+    ) -> Vec<Finding> {
+        use crate::chain::ServedRole;
+        let mut out = Vec::new();
+        let counts = |a: &crate::chain::ServedAlgorithm| a.role != ServedRole::ClassicalComponent;
+        // Stable descriptions (no node counts), so repeated evaluations match open actions.
+        let mut outside: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut validated: BTreeSet<&str> = BTreeSet::new();
+        for u in uses {
+            let o = &u.observation;
+            for a in o.algorithms.iter().filter(|a| counts(a)) {
+                if a.validated {
+                    validated.insert(&a.algorithm);
+                } else {
+                    outside
+                        .entry((
+                            u.service_name.clone(),
+                            o.provider_name.clone(),
+                            o.provider_version.clone(),
+                        ))
+                        .or_default()
+                        .insert(a.algorithm.clone());
+                }
+            }
+        }
+        for profile in profiles.iter().filter(|p| p.require_validated_module) {
+            for ((service, provider, version), algs) in &outside {
+                let list = algs.iter().cloned().collect::<Vec<_>>().join(", ");
+                let mut f = self.finding(
+                    profile,
+                    FindingType::ValidatedModuleRequired,
+                    None,
+                    format!(
+                        "service {service} serves {list} through {provider} {version} outside a validated module; profile {} requires one",
+                        profile.name
+                    ),
+                );
+                f.severity = Severity::Violation;
+                f.proposed_change = Some(
+                    "run the service on a validated provider (e.g., the OpenSSL FIPS provider or aws-lc-rs with FIPS) with require_validated_module enabled"
+                        .into(),
+                );
+                out.push(f);
+            }
+            if uses.is_empty() {
+                continue;
+            }
+            for key in keys {
+                for alg in key
+                    .algorithms
+                    .iter()
+                    .filter(|a| !validated.contains(a.as_str()))
+                {
+                    let mut f = self.finding(
+                        profile,
+                        FindingType::ValidatedModuleRequired,
+                        None,
+                        format!(
+                            "key label {} version {} uses {alg}, which no observed validated module serves; profile {} requires one",
+                            key.key_label, key.key_version, profile.name
+                        ),
+                    );
+                    f.severity = Severity::Violation;
+                    f.proposed_change = Some(format!(
+                        "serve {alg} from a validated module, or provision {} version {} with algorithms the module approves, and rotate",
+                        key.key_label,
+                        key.key_version.saturating_add(1)
+                    ));
+                    Self::attach_key(&mut f, key, alg);
                     out.push(f);
                 }
             }
