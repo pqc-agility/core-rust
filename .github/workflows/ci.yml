@@ -222,22 +222,8 @@ jobs:
         env:
           PQCA_TEST_PG_HOST: 127.0.0.1
           PQCA_TEST_PG_PORT: "15432"
-      - name: OpenBao with TLS, KV, and the database secrets engine (production-profile tests)
-        run: bash ci/openbao-tls.sh
-      - name: Start the AWS Secrets Manager emulator (moto)
-        run: |
-          docker run -d --name moto -p 15000:5000 motoserver/moto:5.2.6
-          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:15000/ && break; sleep 1; done
-          echo "PQCA_TEST_AWS_SM_ENDPOINT=http://127.0.0.1:15000" >> "$GITHUB_ENV"
-      - name: Python binding over the C ABI (cffi), against the same database
-        run: |
-          cargo build --locked -p pqc-agility-ffi
-          python3 -m venv /tmp/pyenv
-          /tmp/pyenv/bin/pip install --quiet --only-binary=:all: --require-hashes -r bindings/python/requirements-test.txt
-          PYTHONPATH=bindings/python/src PQCA_LIBRARY="$PWD/target/debug/libpqc_agility.so"             /tmp/pyenv/bin/python -m unittest discover -s bindings/python/tests -v
-        env:
-          PQCA_TEST_PG_HOST: 127.0.0.1
-          PQCA_TEST_PG_PORT: "15432"
+      # The Python package (pqc-agility-python) runs its end-to-end tests against this crate with
+      # ci/postgres-tls-certs.sh and ci/openbao-tls.sh from this repository.
 
   aws-kms:
     name: AWS KMS key-wrapping adapter (local-kms emulator)

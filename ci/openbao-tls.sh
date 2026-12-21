@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-# CI setup for the production-profile tests: an OpenBao dev server with TLS (host network,
+# CI setup for the production-profile tests (used by pqc-agility-python's CI through its `rust`
+# submodule): an OpenBao dev server with TLS (host network,
 # https://127.0.0.1:18210) holding
 #   * KV version 2 at secret/ (key material, secrets.kind = vault_kv);
 #   * the database secrets engine at database/, issuing short-lived PostgreSQL users
