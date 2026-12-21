@@ -13,7 +13,7 @@ keywords = ["post-quantum", "cryptography", "rustcrypto", "ml-kem", "ml-dsa"]
 categories = ["cryptography"]
 
 [dependencies]
-pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.1" }
+pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.2" }
 zeroize = "1"
 aes = "0.9"
 ctr = "0.10"
