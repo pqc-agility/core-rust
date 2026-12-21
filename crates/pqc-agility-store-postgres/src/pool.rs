@@ -43,7 +43,8 @@ pub struct PgConfig {
     pub ca_file: Option<PathBuf>,
     /// Largest pool size.
     pub pool_max: usize,
-    /// Connect timeout, and the longest wait for a free connection.
+    /// Longest time to connect, to wait for a free connection, and for one statement to run. A
+    /// server that disappeared from the network is noticed a few seconds after this time.
     pub timeout: Duration,
     /// Credentials that change over time (for example Vault / OpenBao dynamic database users);
     /// when set, they replace `user` and `password`, and connections are retired when their
@@ -172,6 +173,11 @@ impl PgConfig {
             .user(&self.user)
             .password(self.password.as_bytes())
             .connect_timeout(self.timeout)
+            // A server that is gone answers no probes; the statement timeout runs on the server.
+            .tcp_user_timeout(self.timeout)
+            .keepalives_idle(self.timeout)
+            .keepalives_interval(Duration::from_secs(1))
+            .keepalives_retries(3)
             .application_name("pqc-agility");
         let tls = if self.require_tls {
             config.ssl_mode(postgres::config::SslMode::Require);
@@ -267,11 +273,16 @@ impl PoolInner {
             }
             None => (self.config.clone(), None),
         };
-        let client = match &self.tls {
+        let mut client = match &self.tls {
             Some(tls) => config.connect(tls.clone()),
             None => config.connect(NoTls),
         }
         .map_err(db)?;
+        // Not in the startup options, which PgBouncer refuses by default. 0 would mean no limit.
+        let ms = self.wait.as_millis().clamp(1, 2_147_483_647);
+        client
+            .batch_execute(&format!("SET statement_timeout = {ms}"))
+            .map_err(db)?;
         Ok((client, retire_at))
     }
 }
