@@ -7,7 +7,7 @@ requires-python = ">=3.10"
 dependencies = ["cffi>=2.0"]
 
 [project.urls]
-Repository = "https://github.com/pqc-agility/core-rust"
+Repository = "https://github.com/pqc-agility/pqc-agility-rust"
 Specification = "https://github.com/pqc-agility/spec"
 
 # Wheels that bundle the native library per platform are a release task; until then the package

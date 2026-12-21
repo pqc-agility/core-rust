@@ -43,7 +43,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/pqc-agility/core-rust"
+repository = "https://github.com/pqc-agility/pqc-agility-rust"
 homepage = "https://github.com/pqc-agility/spec"
 
 [workspace.lints.rust]

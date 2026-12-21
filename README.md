@@ -1,4 +1,4 @@
-# PQC Agility — Rust Core (`core-rust`)
+# PQC Agility — Rust Core (`pqc-agility-rust`)
 
 The shared, memory-safe Rust core of the PQC Agility library, implementing the normative specification in [`pqc-agility/spec`](https://github.com/pqc-agility/spec) (Blueprint v8.2, Part II). Language bindings for Node.js, .NET, JVM languages, Python, Go, PHP, Ruby, and others will call this core through FFI, alongside native implementations that pass the same conformance vectors (Blueprint Sections 6.3 and 6.4).
 
@@ -76,8 +76,8 @@ Both backends are checked with published known-answer tests (NIST SP 800-38A F.5
 The specification repository is included as a git submodule at [`spec/`](spec), pinned to a specific commit, so the tests always run against an exact, reviewable version of the vectors.
 
 ```bash
-git clone --recurse-submodules https://github.com/pqc-agility/core-rust.git
-cd core-rust
+git clone --recurse-submodules https://github.com/pqc-agility/pqc-agility-rust.git
+cd pqc-agility-rust
 cargo test
 
 # Test against a different checkout of the specification
