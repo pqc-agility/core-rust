@@ -13,7 +13,7 @@ without rewriting applications or data.
   <https://github.com/pqc-agility/pqc-agility-rust>
 * Python package: <https://github.com/pqc-agility/pqc-agility-python>
 
-**Status:** `0.1.0-beta.2`, a pre-release for evaluation. Interfaces and byte formats may change before
+**Status:** `0.1.0-beta.3`, a pre-release for evaluation. Interfaces and byte formats may change before
 1.0; do not protect production data with it yet.
 
 Security issues: report privately through
