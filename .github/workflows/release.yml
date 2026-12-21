@@ -3,7 +3,16 @@ name: release
 # Publishes a version: pushing the tag v<workspace version> (for example v0.1.0-beta.1) from a commit
 # on main whose CI passed. Crates go to crates.io through trusted publishing (no stored token);
 # the packaged crates and their CycloneDX SBOMs get signed build provenance (Sigstore, verifiable
-# with `gh attestation verify`) and are attached to a GitHub release.
+# with `gh attestation verify`) and are attached to a GitHub release, with the C library for each
+# platform (used by the language packages).
+#
+# First release only: crates.io accepts trusted publishing only for crates that already exist. While
+# the `crates-io` environment has the secret CARGO_REGISTRY_TOKEN (scope publish-new, short expiry),
+# that token is used. Afterwards, configure the trusted publisher on every crate, delete the secret,
+# and revoke the token. A failed publish job can be run again: published crates are skipped.
+#
+# Run by hand (workflow_dispatch) it is a rehearsal: it builds the crates, SBOMs, and C libraries and
+# signs and publishes nothing.
 #
 # The `crates-io` environment can require an approval before anything is published
 # (repository Settings > Environments).
@@ -11,6 +20,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,11 +42,13 @@ jobs:
         with:
           fetch-depth: 0
       - name: The tag names the workspace version and the commit is on main
+        if: github.event_name == 'push'
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tagged commit is not on main"; exit 1; }
       - name: CI, supply-chain checks, and fuzzing passed for this commit
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,9 +58,86 @@ jobs:
             [ "${c:-0}" -ge 1 ] || { echo "workflow $wf has no successful run for $GITHUB_SHA"; exit 1; }
           done
 
+  native:
+    name: C library ${{ matrix.target }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        # The same build environments as the Python wheels (pqc-agility-python wheels.yml).
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d325f4e0a9735c2dd2f37e20ebd5e3c062ad21de0f33cdb8b932d094662f0c05
+            lib: libpqc_agility.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:30c76996869faa6f490fd7f77ba3f67a87618addce04f32e7c5ce0e012777b46
+            lib: libpqc_agility.so
+          - os: macos-15
+            target: aarch64-macos
+            deployment_target: "11.0"
+            lib: libpqc_agility.dylib
+          - os: macos-15-intel
+            target: x86_64-macos
+            deployment_target: "10.15"
+            lib: libpqc_agility.dylib
+          - os: windows-2025
+            target: x86_64-windows
+            lib: pqc_agility.dll
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build (manylinux container, glibc 2.28)
+        if: matrix.image
+        run: |
+          docker run --rm -v "$PWD":/work -w /work "${{ matrix.image }}" bash -euo pipefail -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            . "$HOME/.cargo/env"
+            cargo build --release --locked -p pqc-agility-ffi
+          '
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.image }}
+      - name: Build
+        if: ${{ !matrix.image }}
+        shell: bash
+        run: |
+          cargo build --release --locked -p pqc-agility-ffi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # Relocatable: no build-machine path as the library's install name (then sign again).
+            install_name_tool -id "@rpath/${{ matrix.lib }}" "target/release/${{ matrix.lib }}"
+            codesign --force --sign - "target/release/${{ matrix.lib }}"
+          fi
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+          # Windows: the C runtime linked statically, so the library needs no separate runtime.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+      - name: Archive, then load the archived library and check its version
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          name="pqc-agility-c-$version-${{ matrix.target }}"
+          mkdir -p "$name" dist
+          cp "target/release/${{ matrix.lib }}" crates/pqc-agility-ffi/include/pqc_agility.h LICENSE "$name/"
+          tar -czf "dist/$name.tar.gz" "$name"
+          rm -r "$name" && tar -xzf "dist/$name.tar.gz"
+          if [ "$RUNNER_OS" = "Windows" ]; then py=python; else py=python3; fi
+          VERSION="$version" "$py" - "$name/${{ matrix.lib }}" <<'EOF'
+          import ctypes, os, sys
+          lib = ctypes.CDLL(os.path.abspath(sys.argv[1]))
+          lib.pqca_version.restype = ctypes.c_char_p
+          found = lib.pqca_version().decode()
+          print(found)
+          sys.exit(0 if os.environ["VERSION"] in found else "the library reports another version")
+          EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   package:
     name: Package, SBOMs, provenance
-    needs: check
+    needs: [check, native]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -70,8 +159,17 @@ jobs:
           mkdir -p release
           cp target/package/*.crate release/
           for f in crates/*/*.cdx.json; do cp "$f" "release/$(basename "$(dirname "$f")").cdx.json"; done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: release
+      - name: Checksums (14 crates, 5 C libraries)
+        run: |
+          [ "$(ls release/*.crate | wc -l)" -eq 14 ] && [ "$(ls release/pqc-agility-c-*.tar.gz | wc -l)" -eq 5 ] || { ls release; exit 1; }
           (cd release && sha256sum * > SHA256SUMS)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event_name == 'push'
         with:
           subject-path: release/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -83,7 +181,9 @@ jobs:
   publish:
     name: Publish to crates.io (trusted publishing)
     needs: package
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     environment: crates-io
     permissions:
       contents: read
@@ -93,12 +193,18 @@ jobs:
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-        id: auth
-      - name: Publish in dependency order
-        run: cargo publish --locked $PUBLISHED
+      - name: Which credential (the first-release token while it exists, otherwise trusted publishing)
+        id: credential
+        run: if [ -n "$TOKEN" ]; then echo "first_release=true"; else echo "first_release=false"; fi | tee -a "$GITHUB_OUTPUT"
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.credential.outputs.first_release == 'false'
+        id: auth
+      - name: Publish in dependency order (published crates are skipped)
+        run: python3 ci/publish_crates.py
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
 
   github-release:
     name: GitHub release
@@ -119,5 +225,5 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" $pre --verify-tag \
             --title "PQC Agility for Rust $GITHUB_REF_NAME" \
-            --notes "Crates on crates.io. Attached: the packaged crates, one CycloneDX SBOM per crate, and SHA256SUMS. Verify provenance with: gh attestation verify <file> -R $GITHUB_REPOSITORY" \
+            --notes "Crates on crates.io. Attached: the packaged crates, the C library per platform, one CycloneDX SBOM per crate, and SHA256SUMS. Verify provenance with: gh attestation verify <file> -R $GITHUB_REPOSITORY" \
             release/*
