@@ -1,7 +1,8 @@
 name: fuzz
 
 # Coverage-guided fuzzing (cargo-fuzz, libFuzzer, AddressSanitizer) of every parser and decoder
-# that handles untrusted bytes. Short runs on every change; longer runs weekly.
+# that handles untrusted bytes. Short runs on every change; longer runs weekly; long runs on demand
+# (workflow_dispatch with `minutes`, for example before a release).
 on:
   push:
     branches: [main]
@@ -9,6 +10,10 @@ on:
   schedule:
     - cron: "41 4 * * 2"
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes per target (at most 330; a job may run 6 hours)
+        default: "10"
 
 permissions:
   contents: read
@@ -20,6 +25,7 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -31,10 +37,20 @@ jobs:
         with:
           toolchain: nightly-2026-12-01
       - run: cargo install cargo-fuzz@0.13.2 --locked
-      - name: Run for ${{ github.event_name == 'schedule' && '10 minutes' || '60 seconds' }}
+      - name: Run (60 seconds per change, 10 minutes weekly, or the requested minutes)
         working-directory: fuzz
+        env:
+          EVENT: ${{ github.event_name }}
+          MINUTES: ${{ inputs.minutes }}
         run: |
-          seconds=${{ github.event_name == 'schedule' && 600 || 60 }}
+          case "$EVENT" in
+            schedule) seconds=600 ;;
+            workflow_dispatch)
+              case "$MINUTES" in ''|*[!0-9]*) echo "minutes must be a number"; exit 1 ;; esac
+              [ "$MINUTES" -ge 1 ] && [ "$MINUTES" -le 330 ] || { echo "minutes must be 1 to 330"; exit 1; }
+              seconds=$((MINUTES * 60)) ;;
+            *) seconds=60 ;;
+          esac
           cargo fuzz run ${{ matrix.target }} -- -max_total_time=$seconds -rss_limit_mb=4096 -max_len=1048576
       - if: failure()
         uses: actions/upload-artifact@v7.0.2
