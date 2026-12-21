@@ -1,7 +1,7 @@
 //! Connection settings, a bounded connection pool, and TLS.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use postgres::types::Type;
@@ -14,6 +14,7 @@ use rustls::pki_types::pem::PemObject;
 use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
+use crate::timed::TimedTls;
 use crate::{db, ident};
 
 /// Connection settings. [`PgConfig::from_env`] reads them from the environment.
@@ -176,13 +177,17 @@ impl PgConfig {
             .connect_timeout(self.timeout)
             // A server that is gone answers no probes; the statement timeout runs on the server.
             .tcp_user_timeout(self.timeout)
-            .keepalives_idle(self.timeout)
+            // Whole seconds: Linux refuses 0, and no connection would open.
+            .keepalives_idle(self.timeout.max(Duration::from_secs(1)))
             .keepalives_interval(Duration::from_secs(1))
             .keepalives_retries(3)
             .application_name("pqc-agility");
         let tls = if self.require_tls {
             config.ssl_mode(postgres::config::SslMode::Require);
-            Some(self.tls()?)
+            Some(TimedTls {
+                tls: self.tls()?,
+                limit: self.timeout.saturating_add(ANSWER_MARGIN),
+            })
         } else {
             config.ssl_mode(postgres::config::SslMode::Disable);
             None
@@ -236,6 +241,10 @@ impl PgConfig {
 /// restarted, or a network device dropped it, and the client learns that only from its next request.
 const CHECK_AFTER_IDLE: Duration = Duration::from_secs(1);
 
+/// How much longer than the statement timeout the client waits, so that the server's own error
+/// arrives first.
+const ANSWER_MARGIN: Duration = Duration::from_secs(1);
+
 struct Idle {
     client: Client,
     /// When the connection must be retired (dynamic credentials).
@@ -250,7 +259,7 @@ struct PoolState {
 
 struct PoolInner {
     config: postgres::Config,
-    tls: Option<MakeRustlsConnect>,
+    tls: Option<TimedTls>,
     credentials: Option<Arc<dyn DatabaseCredentials>>,
     max: usize,
     wait: Duration,
@@ -313,57 +322,69 @@ impl PgPool {
     /// one returned within the timeout.
     pub fn get(&self) -> StoreResult<PgConn> {
         let inner = &self.inner;
+        // One limit for the whole call, however often another thread is faster.
+        let start = Instant::now();
+        let left = || inner.wait.saturating_sub(start.elapsed());
         let mut st = inner.state();
         loop {
-            while let Some(Idle {
-                mut client,
-                retire_at,
-                since,
-            }) = st.idle.pop()
-            {
-                // The check is a round trip: not while holding the lock.
+            while let Some(idle) = st.idle.pop() {
+                // The check is a round trip, and closing takes time: not while holding the lock.
                 drop(st);
-                if !client.is_closed()
-                    && !due(retire_at)
-                    && (since.elapsed() < CHECK_AFTER_IDLE || client.is_valid(inner.wait).is_ok())
-                {
-                    return Ok(PgConn {
-                        client: Some(client),
-                        retire_at,
-                        pool: inner.clone(),
-                    });
+                let mut conn = PgConn {
+                    client: Some(idle.client),
+                    retire_at: idle.retire_at,
+                    pool: inner.clone(),
+                };
+                if conn.usable(idle.since, left()) {
+                    return Ok(conn);
                 }
-                drop(client);
+                conn.discard();
                 st = inner.state();
-                st.open = st.open.saturating_sub(1);
             }
             if st.open < inner.max {
                 st.open = st.open.saturating_add(1);
                 drop(st);
-                let connected = inner.connect();
-                return match connected {
-                    Ok((client, retire_at)) => Ok(PgConn {
-                        client: Some(client),
-                        retire_at,
+                return Self::connect(
+                    PgConn {
+                        client: None,
+                        retire_at: None,
                         pool: inner.clone(),
-                    }),
-                    Err(e) => {
-                        let mut st = inner.state();
-                        st.open = st.open.saturating_sub(1);
-                        inner.freed.notify_one();
-                        Err(e)
-                    }
-                };
+                    },
+                    left(),
+                );
             }
-            let (next, timeout) = inner
-                .freed
-                .wait_timeout(st, inner.wait)
-                .unwrap_or_else(PoisonError::into_inner);
-            st = next;
-            if timeout.timed_out() && st.idle.is_empty() && st.open >= inner.max {
+            let wait = left();
+            if wait.is_zero() {
                 return Err(StoreError("postgres pool exhausted".into()));
             }
+            st = inner
+                .freed
+                .wait_timeout(st, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
+    }
+
+    /// Connects on another thread, because the driver has no time limit for a server that accepts
+    /// the connection and then says nothing. A connection that is ready too late goes to the pool;
+    /// until then it keeps its place there, so there are never more than `pool_max` attempts.
+    fn connect(mut conn: PgConn, wait: Duration) -> StoreResult<PgConn> {
+        let (done, result) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("pqca-pg-connect".into())
+            .spawn(move || {
+                let connected = conn.pool.connect().map(|(client, retire_at)| {
+                    conn.client = Some(client);
+                    conn.retire_at = retire_at;
+                    conn
+                });
+                // Nobody waits any more: dropping the connection returns it to the pool.
+                let _ = done.send(connected);
+            })
+            .map_err(|_| StoreError("cannot start a thread to connect".into()))?;
+        result
+            .recv_timeout(wait)
+            .map_err(|_| StoreError("postgres connection timed out".into()))?
     }
 }
 
@@ -381,6 +402,21 @@ impl std::fmt::Debug for PgConn {
 }
 
 impl PgConn {
+    /// Whether a connection that was idle since `since` can be used.
+    fn usable(&mut self, since: Instant, wait: Duration) -> bool {
+        let retired = due(self.retire_at);
+        self.client.as_mut().is_some_and(|client| {
+            !client.is_closed()
+                && !retired
+                && (since.elapsed() < CHECK_AFTER_IDLE || client.is_valid(wait).is_ok())
+        })
+    }
+
+    /// Closes the connection instead of returning it to the pool.
+    fn discard(mut self) {
+        drop(self.client.take());
+    }
+
     /// The client (always present until the guard is dropped).
     pub fn client(&mut self) -> StoreResult<&mut Client> {
         self.client
@@ -391,17 +427,20 @@ impl PgConn {
 
 impl Drop for PgConn {
     fn drop(&mut self) {
+        let keep = self
+            .client
+            .take()
+            .filter(|client| !client.is_closed() && !due(self.retire_at));
         let mut st = self.pool.state();
-        match self.client.take() {
-            Some(client) if !client.is_closed() && !due(self.retire_at) => {
-                st.idle.push(Idle {
-                    client,
-                    retire_at: self.retire_at,
-                    since: Instant::now(),
-                });
-            }
-            _ => st.open = st.open.saturating_sub(1),
+        match keep {
+            Some(client) => st.idle.push(Idle {
+                client,
+                retire_at: self.retire_at,
+                since: Instant::now(),
+            }),
+            None => st.open = st.open.saturating_sub(1),
         }
+        drop(st);
         self.pool.freed.notify_one();
     }
 }

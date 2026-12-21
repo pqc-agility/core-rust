@@ -40,6 +40,7 @@ pub mod erasure;
 pub mod policy;
 mod pool;
 pub mod provisioning;
+mod timed;
 
 pub use pool::{PgConfig, PgConn, PgPool};
 
