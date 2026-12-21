@@ -7,10 +7,17 @@
 //!   and returns an opaque `keys_id`. Secret material crosses the boundary once; later calls name
 //!   the key set. `release_keys` drops it (the material is wiped). Private keys given with their
 //!   registered public key are checked against it on import.
-//! * **Operations** mirror `ICryptoCore` (contracts, Execution Model): fields, blind indexes, and
-//!   log fields, with the same byte formats, lifecycle rules (writes need active keys; reads
-//!   accept active and verify-decrypt-only; lock-step bindings), and verify-before-decrypt order
-//!   as the engine form.
+//! * **Operations** mirror `ICryptoCore` (contracts, Execution Model): fields, blind indexes, log
+//!   fields, Mode C subject fields, and wire envelopes, with the same byte formats, lifecycle
+//!   rules (writes need active keys; reads accept active and verify-decrypt-only; lock-step
+//!   bindings), and verify-before-decrypt order as the engine form.
+//! * **Wire envelopes:** `import_wire_keys` imports the signer key and the recipient key;
+//!   `parse_wire` checks an envelope (receiver step 1) and returns its header so the host can
+//!   resolve those keys; `open_wire` takes the receiver's context (clock, window, replay state)
+//!   and the host records `message_id` / `sequence` only after it succeeds.
+//! * **Mode C:** `protect_subject_field` takes the unwrapped subject key. Opening is two calls,
+//!   so the subject key is unwrapped only after verification: `verify_subject_field` returns a
+//!   single-use `verified_id`, and `decrypt_subject_field` takes it with the subject key.
 //! * **Values** are returned unencoded (Base64 in JSON); encoding for storage columns is the
 //!   host's choice of `output_encoding`.
 //!
@@ -24,7 +31,7 @@
 //! The `X25519MLKEM768` shared secret is the ML-KEM secret followed by the X25519 secret, the
 //! order `KEM_DEK:v1` uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
@@ -32,13 +39,15 @@ use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::chain::{ProviderChain, Resolution};
 use pqc_agility_core::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CryptoCore, EncryptionKey, EncryptionMode,
-    LogContext, ProtectedValue, ResolvedFieldKeys,
+    LogContext, ProtectedValue, ResolvedFieldKeys, ResolvedWireKeys, SubjectKeyRef,
+    VerifiedSubjectField, WireOpenContext,
 };
 use pqc_agility_core::key_import::import_key_material;
 use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{nist_security_category, registry_algorithm_type};
 use pqc_agility_core::provider::{CryptoProvider, KeyHandle};
 use pqc_agility_core::storage::ValueEncodings;
+use pqc_agility_core::wire::{Channel, WireEnvelope, WireHeader};
 use pqc_agility_core::{composite, hybrid};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -86,11 +95,29 @@ fn provider_allows(algorithm: &str, ty: &str) -> FfiResult<()> {
     }
 }
 
+/// Most verified Mode C values waiting for their subject key; older ones are dropped.
+const MAX_VERIFIED: usize = 1024;
+
+/// An imported key set.
+#[derive(Clone)]
+enum KeySet {
+    Field(Arc<ResolvedFieldKeys>),
+    Wire(Arc<ResolvedWireKeys>),
+}
+
+/// Verified Mode C values (single use), with their key set, oldest first.
+#[derive(Default)]
+struct Verified {
+    order: VecDeque<String>,
+    values: HashMap<String, (Arc<ResolvedFieldKeys>, VerifiedSubjectField)>,
+}
+
 /// The core handle.
 pub struct CoreHandle {
     chain: Arc<ProviderChain>,
     core: CryptoCore,
-    field_keys: Mutex<HashMap<String, Arc<ResolvedFieldKeys>>>,
+    field_keys: Mutex<HashMap<String, KeySet>>,
+    verified: Mutex<Verified>,
 }
 
 impl std::fmt::Debug for CoreHandle {
@@ -156,6 +183,85 @@ fn plaintext_response(p: &[u8]) -> Zeroizing<String> {
     Zeroizing::new(format!("{{\"plaintext_b64\":\"{}\"}}", encoded.as_str()))
 }
 
+fn opt_u64_any(v: &Value, key: &str) -> FfiResult<Option<u64>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => s
+            .parse()
+            .map(Some)
+            .map_err(|_| FfiError::request(format!("{key} must be an unsigned integer"))),
+        Some(n) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| FfiError::request(format!("{key} must be an unsigned integer"))),
+    }
+}
+
+fn channel(s: &str) -> FfiResult<Channel> {
+    Ok(match s {
+        "b2b" => Channel::B2b,
+        "ws" => Channel::Ws,
+        "wt" => Channel::Wt,
+        "webhook" => Channel::Webhook,
+        _ => return Err(FfiError::request("channel must be b2b, ws, wt, or webhook")),
+    })
+}
+
+fn wire_header(req: &Value) -> FfiResult<WireHeader> {
+    let h = object(req, "header")?;
+    let own = |k: &str| opt_str(h, k).map(|o| o.map(str::to_owned));
+    Ok(WireHeader {
+        channel: channel(str_field(h, "channel")?)?,
+        sender_org_id: str_field(h, "sender_org_id")?.to_owned(),
+        receiver_org_id: str_field(h, "receiver_org_id")?.to_owned(),
+        signer_key_label: str_field(h, "signer_key_label")?.to_owned(),
+        signer_key_version: u32_field(h, "signer_key_version")?,
+        recipient_key_label: str_field(h, "recipient_key_label")?.to_owned(),
+        recipient_key_version: u32_field(h, "recipient_key_version")?,
+        message_id: own("message_id")?,
+        endpoint: own("endpoint")?,
+        session_id: own("session_id")?,
+        stream_id: opt_u64_any(h, "stream_id")?,
+        sequence: opt_u64_any(h, "sequence")?,
+        timestamp_epoch_ms: opt_u64_any(h, "timestamp_epoch_ms")?
+            .ok_or_else(|| FfiError::request("timestamp_epoch_ms is required"))?,
+    })
+}
+
+fn header_json(h: &WireHeader) -> Value {
+    let u = |n: Option<u64>| n.map(|v| v.to_string());
+    json!({
+        "channel": h.channel.as_str(),
+        "sender_org_id": h.sender_org_id,
+        "receiver_org_id": h.receiver_org_id,
+        "signer_key_label": h.signer_key_label,
+        "signer_key_version": h.signer_key_version,
+        "recipient_key_label": h.recipient_key_label,
+        "recipient_key_version": h.recipient_key_version,
+        "message_id": h.message_id,
+        "endpoint": h.endpoint,
+        "session_id": h.session_id,
+        "stream_id": u(h.stream_id),
+        "sequence": u(h.sequence),
+        "timestamp_epoch_ms": h.timestamp_epoch_ms.to_string(),
+    })
+}
+
+fn envelope(req: &Value) -> FfiResult<WireEnvelope> {
+    WireEnvelope::parse(str_field(req, "envelope")?).map_err(|e| FfiError {
+        reason: "envelope_malformed".into(),
+        message: format!("{e:?}"),
+        correlation_id: None,
+    })
+}
+
+fn subject_ref(req: &Value) -> FfiResult<(&str, &str)> {
+    Ok((
+        str_field(req, "data_subject_id")?,
+        str_field(req, "subject_key_id")?,
+    ))
+}
+
 fn log_context(v: &Value) -> FfiResult<LogContext> {
     Ok(LogContext {
         log_stream: str_field(v, "log_stream")?.to_owned(),
@@ -211,6 +317,7 @@ impl CoreHandle {
             core: CryptoCore::new(chain.clone()),
             chain,
             field_keys: Mutex::new(HashMap::new()),
+            verified: Mutex::new(Verified::default()),
         })
     }
 
@@ -535,7 +642,7 @@ impl CoreHandle {
             .collect()
     }
 
-    fn keys(&self, req: &Value) -> FfiResult<Arc<ResolvedFieldKeys>> {
+    fn key_set(&self, req: &Value) -> FfiResult<KeySet> {
         let id = str_field(req, "keys_id")?;
         self.field_keys
             .lock()
@@ -547,6 +654,63 @@ impl CoreHandle {
                 message: "unknown keys_id (released or never imported)".into(),
                 correlation_id: None,
             })
+    }
+
+    fn keys(&self, req: &Value) -> FfiResult<Arc<ResolvedFieldKeys>> {
+        match self.key_set(req)? {
+            KeySet::Field(k) => Ok(k),
+            KeySet::Wire(_) => Err(FfiError::request("keys_id names wire keys, not field keys")),
+        }
+    }
+
+    fn wire_keys(&self, req: &Value) -> FfiResult<Arc<ResolvedWireKeys>> {
+        match self.key_set(req)? {
+            KeySet::Wire(k) => Ok(k),
+            KeySet::Field(_) => Err(FfiError::request("keys_id names field keys, not wire keys")),
+        }
+    }
+
+    fn new_id(&self) -> FfiResult<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.chain
+            .new_uuid_v7(now)
+            .ok_or_else(|| FfiError::request("random number generator unavailable"))
+    }
+
+    fn hold(&self, set: KeySet) -> FfiResult<String> {
+        let id = self.new_id()?;
+        let mut map = self
+            .field_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_KEY_SETS {
+            return Err(FfiError::request(
+                "too many key sets held; release unused ones",
+            ));
+        }
+        map.insert(id.clone(), set);
+        Ok(id)
+    }
+
+    fn import_wire_keys(&self, req: &Value) -> FfiResult<String> {
+        only_keys(req, "request", &["signer", "recipient"])
+            .map_err(|e| FfiError::request(e.message))?;
+        let keys = ResolvedWireKeys {
+            signer: Arc::new(self.authentication_key(object(req, "signer")?)?),
+            recipient: Arc::new(self.encryption_key(object(req, "recipient")?)?),
+        };
+        self.hold(KeySet::Wire(Arc::new(keys)))
+    }
+
+    fn subject_key(&self, req: &Value, keys: &ResolvedFieldKeys) -> FfiResult<KeyHandle> {
+        self.import(
+            &keys.encryption.cipher,
+            &b64_field(req, "subject_key_b64")?,
+            None,
+        )
     }
 
     fn import_field_keys(&self, req: &Value) -> FfiResult<String> {
@@ -562,25 +726,7 @@ impl CoreHandle {
             blind_index: self.blind_index_keys(req)?,
             encodings: ValueEncodings::default(),
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        let id = self
-            .chain
-            .new_uuid_v7(now)
-            .ok_or_else(|| FfiError::request("random number generator unavailable"))?;
-        let mut map = self
-            .field_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if map.len() >= MAX_KEY_SETS {
-            return Err(FfiError::request(
-                "too many key sets held; release unused ones",
-            ));
-        }
-        map.insert(id.clone(), Arc::new(keys));
-        Ok(id)
+        self.hold(KeySet::Field(Arc::new(keys)))
     }
 
     /// Runs an operation; returns the response JSON (wiped on drop: it may hold plaintext). The
@@ -595,6 +741,103 @@ impl CoreHandle {
     fn dispatch(&self, operation: &str, req: &Value) -> FfiResult<Zeroizing<String>> {
         let out = match operation {
             "import_field_keys" => json!({ "keys_id": self.import_field_keys(req)? }).to_string(),
+            "import_wire_keys" => json!({ "keys_id": self.import_wire_keys(req)? }).to_string(),
+            "parse_wire" => json!({ "header": header_json(&envelope(req)?.header) }).to_string(),
+            "seal_wire" => {
+                let keys = self.wire_keys(req)?;
+                let payload = b64_field(req, "payload_b64")?;
+                let env = self.core.seal_wire(&keys, &wire_header(req)?, &payload)?;
+                json!({ "envelope": env.to_json() }).to_string()
+            }
+            "open_wire" => {
+                let keys = self.wire_keys(req)?;
+                let env = envelope(req)?;
+                let ctx = WireOpenContext {
+                    receiver_org_id: str_field(req, "receiver_org_id")?.to_owned(),
+                    channel: channel(str_field(req, "channel")?)?,
+                    now_epoch_ms: opt_u64_any(req, "now_epoch_ms")?
+                        .ok_or_else(|| FfiError::request("now_epoch_ms is required"))?,
+                    window_ms: opt_u64_any(req, "window_ms")?
+                        .ok_or_else(|| FfiError::request("window_ms is required"))?,
+                    last_sequence: opt_u64_any(req, "last_sequence")?,
+                    message_id_seen: crate::bool_field(req, "message_id_seen", false)?,
+                    endpoint: opt_str(req, "endpoint")?.map(str::to_owned),
+                };
+                let o = self.core.open_wire(&keys, &env, &ctx)?;
+                let encoded = Zeroizing::new(B64.encode(o.payload.as_slice()));
+                let head = json!({
+                    "sender_org_id": o.sender_org_id,
+                    "message_id": o.message_id,
+                    "sequence": o.sequence.map(|v| v.to_string()),
+                })
+                .to_string();
+                // {"sender_org_id":..,"message_id":..,"sequence":..,"payload_b64":".."}
+                let head = head.strip_suffix('}').unwrap_or(&head);
+                return Ok(Zeroizing::new(format!(
+                    "{head},\"payload_b64\":\"{}\"}}",
+                    encoded.as_str()
+                )));
+            }
+            "protect_subject_field" => {
+                let keys = self.keys(req)?;
+                let subject_key = self.subject_key(req, &keys)?;
+                let (data_subject_id, subject_key_id) = subject_ref(req)?;
+                let plaintext = b64_field(req, "plaintext_b64")?;
+                let v = self.core.protect_subject_field(
+                    &keys,
+                    &subject_key,
+                    SubjectKeyRef {
+                        data_subject_id,
+                        subject_key_id,
+                    },
+                    &field_context(req)?,
+                    &plaintext,
+                    opt_str(req, "normalized_for_index")?,
+                )?;
+                value_to_json(&v).to_string()
+            }
+            "verify_subject_field" => {
+                let keys = self.keys(req)?;
+                let (data_subject_id, subject_key_id) = subject_ref(req)?;
+                let verified = self.core.verify_subject_field(
+                    &keys,
+                    SubjectKeyRef {
+                        data_subject_id,
+                        subject_key_id,
+                    },
+                    &field_context(req)?,
+                    &value_from_json(req)?,
+                )?;
+                let id = self.new_id()?;
+                let mut v = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
+                while v.order.len() >= MAX_VERIFIED {
+                    if let Some(old) = v.order.pop_front() {
+                        v.values.remove(&old);
+                    }
+                }
+                v.order.push_back(id.clone());
+                v.values.insert(id.clone(), (keys, verified));
+                json!({ "verified_id": id }).to_string()
+            }
+            "decrypt_subject_field" => {
+                let id = str_field(req, "verified_id")?;
+                let entry = {
+                    let mut v = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
+                    v.order.retain(|x| x != id);
+                    v.values.remove(id)
+                };
+                let (keys, verified) = entry.ok_or_else(|| FfiError {
+                    reason: "not_verified".into(),
+                    message: "unknown verified_id (used, dropped, or never verified)".into(),
+                    correlation_id: None,
+                })?;
+                let subject_key = self.subject_key(req, &keys)?;
+                return Ok(plaintext_response(
+                    &self
+                        .core
+                        .decrypt_verified_subject_field(&keys, verified, &subject_key)?,
+                ));
+            }
             "release_keys" => {
                 let id = str_field(req, "keys_id")?;
                 let released = self
@@ -1052,6 +1295,206 @@ mod tests {
             assert_eq!(e.reason, "algorithm_not_served", "{alg}");
             assert!(e.message.contains(why), "{alg}: {}", e.message);
         }
+    }
+
+    #[test]
+    fn wire_envelopes_mode_b() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        let sender = "0190f1a2-0000-7000-8000-0000000000a1";
+        let receiver = "0190f1a2-0000-7000-8000-0000000000b2";
+        let sb = json!({"org_id": sender, "key_label": "payments-sign", "key_version": 1});
+        let rb = json!({"org_id": receiver, "key_label": "payments-in", "key_version": 2});
+        let (ds_sk, ds_pk) = material(&core, "ML-DSA-65");
+        let (kem_sk, kem_pk) = material(&core, "ML-KEM-768");
+        let signer = |secret: bool| {
+            let mut a = json!({"binding": sb, "status": "active", "algorithm": "ML-DSA-65",
+                               "public_key_b64": b64(&ds_pk)});
+            if secret {
+                a["secret_b64"] = json!(b64(&ds_sk));
+            }
+            a
+        };
+        let recipient = |private: bool| {
+            let mut e = json!({"binding": rb, "status": "active", "cipher": "AES-256-CTR", "mode": "kem",
+                               "algorithm": "ML-KEM-768", "public_key_b64": b64(&kem_pk)});
+            if private {
+                e["private_key_b64"] = json!(b64(&kem_sk));
+            }
+            e
+        };
+        let send_keys = call(
+            &core,
+            "import_wire_keys",
+            &json!({"signer": signer(true), "recipient": recipient(false)}),
+        )
+        .unwrap()["keys_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let recv_keys = call(
+            &core,
+            "import_wire_keys",
+            &json!({"signer": signer(false), "recipient": recipient(true)}),
+        )
+        .unwrap()["keys_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let now: u64 = 1_790_000_000_000;
+        let header = json!({"channel": "b2b", "sender_org_id": sender, "receiver_org_id": receiver,
+            "signer_key_label": "payments-sign", "signer_key_version": 1,
+            "recipient_key_label": "payments-in", "recipient_key_version": 2,
+            "message_id": "0190f1a2-0000-7000-8000-0000000000c3", "endpoint": "POST /v1/payments",
+            "timestamp_epoch_ms": now.to_string()});
+        let sealed = call(
+            &core,
+            "seal_wire",
+            &json!({"keys_id": send_keys, "header": header,
+            "payload_b64": b64(b"{\"amount\":\"10.00\"}")}),
+        )
+        .unwrap();
+        let env = sealed["envelope"].as_str().unwrap().to_owned();
+
+        let parsed = call(&core, "parse_wire", &json!({"envelope": env})).unwrap();
+        assert_eq!(parsed["header"]["signer_key_label"], "payments-sign");
+        assert_eq!(parsed["header"]["recipient_key_version"], 2);
+
+        let open = |keys: &str, envelope: &str, extra: Value| {
+            call(
+                &core,
+                "open_wire",
+                &with(
+                    json!({"keys_id": keys, "envelope": envelope,
+                "receiver_org_id": receiver, "channel": "b2b", "now_epoch_ms": now + 1000,
+                "window_ms": 300_000, "endpoint": "POST /v1/payments"}),
+                    extra,
+                ),
+            )
+        };
+        let o = open(&recv_keys, &env, json!({})).unwrap();
+        assert_eq!(
+            B64.decode(o["payload_b64"].as_str().unwrap()).unwrap(),
+            b"{\"amount\":\"10.00\"}"
+        );
+        assert_eq!(o["sender_org_id"], sender);
+        assert_eq!(o["message_id"], "0190f1a2-0000-7000-8000-0000000000c3");
+
+        let reason = |r: Result<Value, FfiError>| r.unwrap_err().reason;
+        assert_eq!(
+            reason(open(&recv_keys, &env, json!({"message_id_seen": true}))),
+            "replay_detected"
+        );
+        assert_eq!(
+            reason(open(
+                &recv_keys,
+                &env,
+                json!({"now_epoch_ms": now + 600_000})
+            )),
+            "stale_timestamp"
+        );
+        assert_eq!(
+            reason(open(
+                &recv_keys,
+                &env,
+                json!({"endpoint": "POST /v1/refunds"})
+            )),
+            "context_mismatch"
+        );
+        let mut tampered: Value = serde_json::from_str(&env).unwrap();
+        let mut ct = B64
+            .decode(tampered["ciphertext"].as_str().unwrap())
+            .unwrap();
+        if let Some(b) = ct.first_mut() {
+            *b ^= 1;
+        }
+        tampered["ciphertext"] = json!(B64.encode(&ct));
+        assert_eq!(
+            reason(open(&recv_keys, &tampered.to_string(), json!({}))),
+            "signature_invalid"
+        );
+        // The sender's key set cannot open (no decapsulation key); field operations refuse wire keys.
+        assert!(open(&send_keys, &env, json!({})).is_err());
+        assert!(
+            call(
+                &core,
+                "open_field",
+                &with(field(&recv_keys), json!({"value": {}}))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            reason(call(&core, "parse_wire", &json!({"envelope": "{}"}))),
+            "envelope_malformed"
+        );
+    }
+
+    #[test]
+    fn mode_c_subject_fields_verify_before_the_subject_key() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        let purpose = keys_id(&core, &mode_a(&core, "active"));
+        let (subject_key, _) = material(&core, "AES-256-CTR");
+        let subject = json!({"data_subject_id": "0190f1a2-0000-7000-8000-0000000000d4",
+                             "subject_key_id": "0190f1a2-0000-7000-8000-0000000000d5"});
+        let v = call(
+            &core,
+            "protect_subject_field",
+            &with(
+                with(field(&purpose), subject.clone()),
+                json!({"subject_key_b64": b64(&subject_key), "plaintext_b64": b64(b"diagnosis")}),
+            ),
+        )
+        .unwrap();
+
+        let verified = call(
+            &core,
+            "verify_subject_field",
+            &with(
+                with(field(&purpose), subject.clone()),
+                json!({"value": v.clone()}),
+            ),
+        )
+        .unwrap();
+        let id = verified["verified_id"].as_str().unwrap().to_owned();
+        let opened = call(
+            &core,
+            "decrypt_subject_field",
+            &json!({"verified_id": id, "subject_key_b64": b64(&subject_key)}),
+        )
+        .unwrap();
+        assert_eq!(opened["plaintext_b64"], b64(b"diagnosis"));
+        // Single use.
+        let e = call(
+            &core,
+            "decrypt_subject_field",
+            &json!({"verified_id": id, "subject_key_b64": b64(&subject_key)}),
+        )
+        .unwrap_err();
+        assert_eq!(e.reason, "not_verified");
+
+        // A tampered value, or one bound to another subject key, never yields a verified_id.
+        let mut tampered = v.clone();
+        tampered["signature_b64"] = json!(b64(&[0u8; 64]));
+        assert!(
+            call(
+                &core,
+                "verify_subject_field",
+                &with(
+                    with(field(&purpose), subject.clone()),
+                    json!({"value": tampered})
+                )
+            )
+            .is_err()
+        );
+        let mut other = subject;
+        other["subject_key_id"] = json!("0190f1a2-0000-7000-8000-0000000000d6");
+        assert!(
+            call(
+                &core,
+                "verify_subject_field",
+                &with(with(field(&purpose), other), json!({"value": v}))
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -7,7 +7,9 @@
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
  *     evaluate_policy, verify_audit_chain
  *   - core (sans-I/O: the host performs I/O and passes resolved keys): import_field_keys,
- *     release_keys, protect_field, open_field, blind_indexes, protect_log_field, open_log_field;
+ *     import_wire_keys, release_keys, protect_field, open_field, blind_indexes,
+ *     protect_log_field, open_log_field, protect_subject_field, verify_subject_field,
+ *     decrypt_subject_field, parse_wire, seal_wire, open_wire;
  *     and the provider form (single primitives for native backends running auto):
  *     random_bytes, generate_key, digest, mac, mac_verify, encrypt, decrypt, kem_encapsulate,
  *     kem_decapsulate, sign, verify

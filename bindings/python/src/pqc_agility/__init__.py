@@ -398,6 +398,97 @@ class Core(_Handle):
         )
         return base64.b64decode(r["plaintext_b64"])
 
+    # Mode C subject fields (Blueprint Section 9.2): the subject key is unwrapped by the
+    # application, and only after verify_subject_field succeeds.
+
+    def protect_subject_field(
+        self,
+        keys_id: str,
+        table: str,
+        column: str,
+        record_pk: Sequence[str],
+        data_subject_id: str,
+        subject_key_id: str,
+        subject_key: bytes,
+        plaintext: bytes,
+        normalized_for_index: Optional[str] = None,
+    ) -> dict:
+        """Encrypts with the subject key and signs with the purpose key version."""
+        return self.call(
+            "protect_subject_field",
+            {"keys_id": keys_id, "table": table, "column": column, "record_pk": list(record_pk),
+             "data_subject_id": data_subject_id, "subject_key_id": subject_key_id,
+             "subject_key_b64": _b64(subject_key), "plaintext_b64": _b64(plaintext),
+             "normalized_for_index": normalized_for_index},
+        )
+
+    def verify_subject_field(
+        self,
+        keys_id: str,
+        table: str,
+        column: str,
+        record_pk: Sequence[str],
+        data_subject_id: str,
+        subject_key_id: str,
+        value: dict,
+    ) -> str:
+        """Verifies a Mode C value; returns a single-use ``verified_id``."""
+        return self.call(
+            "verify_subject_field",
+            {"keys_id": keys_id, "table": table, "column": column, "record_pk": list(record_pk),
+             "data_subject_id": data_subject_id, "subject_key_id": subject_key_id, "value": value},
+        )["verified_id"]
+
+    def decrypt_subject_field(self, verified_id: str, subject_key: bytes) -> bytes:
+        """Decrypts a verified Mode C value with the (now unwrapped) subject key."""
+        r = self.call(
+            "decrypt_subject_field",
+            {"verified_id": verified_id, "subject_key_b64": _b64(subject_key)},
+        )
+        return base64.b64decode(r["plaintext_b64"])
+
+    # Wire envelopes (Blueprint Section 9.5).
+
+    def import_wire_keys(self, signer: dict, recipient: dict) -> str:
+        """Imports the signer key (authentication shape) and the recipient key (encryption
+        shape); returns a ``keys_id``."""
+        return self.call("import_wire_keys", {"signer": signer, "recipient": recipient})["keys_id"]
+
+    def parse_wire(self, envelope: str) -> dict:
+        """Checks an envelope (receiver step 1); returns its header, naming the keys to resolve."""
+        return self.call("parse_wire", {"envelope": envelope})["header"]
+
+    def seal_wire(self, keys_id: str, header: dict, payload: bytes) -> str:
+        """Seals a payload; returns the envelope JSON text."""
+        return self.call(
+            "seal_wire", {"keys_id": keys_id, "header": header, "payload_b64": _b64(payload)}
+        )["envelope"]
+
+    def open_wire(
+        self,
+        keys_id: str,
+        envelope: str,
+        receiver_org_id: str,
+        channel: str,
+        now_epoch_ms: int,
+        window_ms: int,
+        message_id_seen: bool = False,
+        last_sequence: Optional[int] = None,
+        endpoint: Optional[str] = None,
+    ) -> dict:
+        """Opens an envelope in the Section 9.5 receiver order. Record ``message_id`` or
+        ``sequence`` in the replay store only after this returns."""
+        r = self.call(
+            "open_wire",
+            {"keys_id": keys_id, "envelope": envelope, "receiver_org_id": receiver_org_id,
+             "channel": channel, "now_epoch_ms": str(now_epoch_ms), "window_ms": str(window_ms),
+             "message_id_seen": message_id_seen,
+             "last_sequence": None if last_sequence is None else str(last_sequence),
+             "endpoint": endpoint},
+        )
+        r["payload"] = base64.b64decode(r.pop("payload_b64"))
+        return r
+
     # Provider form: single primitives, keys in their stored formats (Blueprint Section 9.2).
 
     def generate_key(self, algorithm: str) -> tuple:

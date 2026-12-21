@@ -419,5 +419,67 @@ class ProviderForm(unittest.TestCase):
             self.assertEqual(e.exception.reason, "algorithm_not_served")
 
 
+
+def _b64s(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+class SansIoWireAndModeC(unittest.TestCase):
+    """Wire envelopes and Mode C subject fields through the core handle."""
+
+    def test_wire_and_subject_fields(self):
+        with Core({"config_version": 1, "profile": "development"}) as core:
+            sender, receiver = uuid7(), uuid7()
+            ds_sk, ds_pk = core.generate_key("ML-DSA-65")
+            kem_sk, kem_pk = core.generate_key("ML-KEM-768")
+            sb = {"org_id": sender, "key_label": "pay-sign", "key_version": 1}
+            rb = {"org_id": receiver, "key_label": "pay-in", "key_version": 1}
+
+            def recipient(private: bool) -> dict:
+                e = {"binding": rb, "status": "active", "cipher": "AES-256-CTR", "mode": "kem",
+                     "algorithm": "ML-KEM-768", "public_key_b64": _b64s(kem_pk)}
+                if private:
+                    e["private_key_b64"] = _b64s(kem_sk)
+                return e
+
+            def signer(secret: bool) -> dict:
+                a = {"binding": sb, "status": "active", "algorithm": "ML-DSA-65",
+                     "public_key_b64": _b64s(ds_pk)}
+                if secret:
+                    a["secret_b64"] = _b64s(ds_sk)
+                return a
+
+            out_keys = core.import_wire_keys(signer(True), recipient(False))
+            in_keys = core.import_wire_keys(signer(False), recipient(True))
+            now = int(time.time() * 1000)
+            header = {"channel": "b2b", "sender_org_id": sender, "receiver_org_id": receiver,
+                      "signer_key_label": "pay-sign", "signer_key_version": 1,
+                      "recipient_key_label": "pay-in", "recipient_key_version": 1,
+                      "message_id": uuid7(), "endpoint": "POST /v1/payments", "timestamp_epoch_ms": now}
+            payload = json.dumps({"amount": "10.00"}).encode()
+            env = core.seal_wire(out_keys, header, payload)
+            self.assertEqual(core.parse_wire(env)["signer_key_label"], "pay-sign")
+            opened = core.open_wire(in_keys, env, receiver, "b2b", now, 300_000, endpoint="POST /v1/payments")
+            self.assertEqual(opened["payload"], payload)
+            with self.assertRaises(PqcaError) as e:
+                core.open_wire(in_keys, env, receiver, "b2b", now, 300_000, message_id_seen=True)
+            self.assertEqual(e.exception.reason, "replay_detected")
+
+            pb = {"org_id": uuid7(), "key_label": "records", "key_version": 1}
+            purpose = core.import_field_keys(
+                {"binding": pb, "status": "active", "cipher": "AES-256-CTR", "mode": "symmetric",
+                 "key_b64": _b64s(secrets.token_bytes(32))},
+                {"binding": pb, "status": "active", "algorithm": "HMAC-SHA512",
+                 "secret_b64": _b64s(secrets.token_bytes(64))})
+            subject_key, _ = core.generate_key("AES-256-CTR")
+            row, ds, sk_id = [uuid7()], uuid7(), uuid7()
+            v = core.protect_subject_field(purpose, "records", "diagnosis", row, ds, sk_id, subject_key, b"flu")
+            vid = core.verify_subject_field(purpose, "records", "diagnosis", row, ds, sk_id, v)
+            self.assertEqual(core.decrypt_subject_field(vid, subject_key), b"flu")
+            with self.assertRaises(PqcaError) as e:
+                core.decrypt_subject_field(vid, subject_key)
+            self.assertEqual(e.exception.reason, "not_verified")
+
+
 if __name__ == "__main__":
     unittest.main()
