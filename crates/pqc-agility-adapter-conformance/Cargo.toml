@@ -13,7 +13,7 @@ keywords = ["post-quantum", "conformance", "testing", "cryptography", "pqc"]
 categories = ["cryptography", "development-tools::testing"]
 
 [dependencies]
-pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.3" }
+pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.4" }
 
 [dev-dependencies]
 pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
