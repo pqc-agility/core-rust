@@ -23,3 +23,12 @@ Each measurement lasts 3 seconds after a warm-up of 0.5 seconds and is repeated 
 ## The results in `results.csv`
 
 Version `0.1.0-beta.4`, 21 December 2026: AMD Ryzen 7 250 (8 cores), Windows 11, containers in Rancher Desktop sharing 8 virtual CPUs. Other programs there used about 5% of the CPU.
+
+## A long run
+
+```bash
+benchmarks/soak.sh 480 30    # 480 minutes; ends all connections every 30 minutes
+benchmarks/soak.sh stop      # removes the containers
+```
+
+`soak.sh` runs all three databases at the same time, in the background, with a client at a steady rate for each. Every round protects, searches, and opens a value and checks it. Once a minute, `target/bench/soak/*.csv` gets a line with the correct rounds, errors, times, memory, open files, and threads; `examples/soak.rs` describes the columns.

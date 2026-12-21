@@ -1,14 +1,14 @@
 //! Measures `Engine` operations against a database. Use `benchmarks/run.sh`, which starts the
 //! databases; `benchmarks/README.md` explains what is measured.
 //!
-//! Arguments: database name for the output, seconds per measurement, repetition number.
-//! Connection settings: `PQCA_PROV_*` and `PQCA_DB_*`, as for the library, without `POOL_MAX`.
+//! Arguments: database name for the output, seconds per measurement, repetition number, threads.
+//! Connection settings: `PQCA_PROV_*` and `PQCA_DB_*`, as for the library, with
+//! `PQCA_DB_POOL_MAX` equal to the number of threads.
 //! Output, one line per measurement: database, keys, operation, threads, repetition, operations per
 //! second, median, 95%, and 99% in microseconds.
 
 // A measuring tool: it stops at the first error.
 #![allow(
-    unsafe_code,
     clippy::unwrap_used,
     clippy::panic,
     clippy::indexing_slicing,
@@ -97,6 +97,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (database, repetition) = (&args[1], &args[3]);
     let lasting = Duration::from_secs_f64(args[2].parse().unwrap());
+    let threads: usize = args[4].parse().unwrap();
     let kind = if database.starts_with("PostgreSQL") {
         "postgresql"
     } else {
@@ -139,27 +140,23 @@ fn main() {
         );
     }
 
-    for threads in [1, 4, 16, 64] {
-        // SAFETY: no other thread runs here.
-        unsafe { std::env::set_var("PQCA_DB_POOL_MAX", threads.to_string()) };
-        let mut c = config("PQCA_DB");
-        c["service_name"] = json!(service);
-        let engine = EngineHandle::open(&c.to_string()).unwrap();
-        for (column, operation) in [
-            ("symmetric", "protect"),
-            ("symmetric", "open"),
-            ("symmetric", "search"),
-            ("asymmetric", "protect"),
-            ("asymmetric", "open"),
-        ] {
-            let (rate, us) = measure(&engine, &org, column, operation, threads, lasting);
-            let at = |percent: usize| us[(us.len() - 1) * percent / 100];
-            println!(
-                "{database},{column},{operation},{threads},{repetition},{rate:.0},{:.0},{:.0},{:.0}",
-                at(50),
-                at(95),
-                at(99)
-            );
-        }
+    let mut c = config("PQCA_DB");
+    c["service_name"] = json!(service);
+    let engine = EngineHandle::open(&c.to_string()).unwrap();
+    for (column, operation) in [
+        ("symmetric", "protect"),
+        ("symmetric", "open"),
+        ("symmetric", "search"),
+        ("asymmetric", "protect"),
+        ("asymmetric", "open"),
+    ] {
+        let (rate, us) = measure(&engine, &org, column, operation, threads, lasting);
+        let at = |percent: usize| us[(us.len() - 1) * percent / 100];
+        println!(
+            "{database},{column},{operation},{threads},{repetition},{rate:.0},{:.0},{:.0},{:.0}",
+            at(50),
+            at(95),
+            at(99)
+        );
     }
 }
