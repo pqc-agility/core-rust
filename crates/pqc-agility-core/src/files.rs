@@ -21,7 +21,11 @@
 //! the one-shot encryption of the whole file. `XCHACHA20` files need a block-counter parameter the
 //! provider port does not yet offer and are rejected.
 
+use std::borrow::Borrow;
+
 use zeroize::Zeroizing;
+
+use crate::provider::KeyHandle;
 
 use crate::crypto_core::{
     Binding, CoreResult, CryptoCore, CryptoError, DataKey, EncryptionMode, Reason,
@@ -234,11 +238,37 @@ pub struct SealedFile {
     pub plaintext_length: u64,
 }
 
-/// Constant-memory sealing of one file.
-pub struct FileSealer<'a> {
-    core: &'a CryptoCore,
-    keys: &'a ResolvedFieldKeys,
-    data_key: DataKey<'a>,
+/// The data key of a file: the key set's symmetric key (Modes A and C), or a key derived for this
+/// file from a KEM (Mode B). Held this way so the sealer and opener borrow nothing and can be
+/// kept between calls (the C ABI's sans-I/O form).
+enum FileKey {
+    Keys,
+    Derived(KeyHandle),
+}
+
+impl FileKey {
+    fn from_data_key(d: DataKey<'_>) -> Self {
+        match d {
+            DataKey::Borrowed(_) => FileKey::Keys,
+            DataKey::Owned(h) => FileKey::Derived(h),
+        }
+    }
+
+    fn get<'s>(&'s self, keys: &'s ResolvedFieldKeys) -> CoreResult<DataKey<'s>> {
+        match (self, &keys.encryption.mode) {
+            (FileKey::Derived(h), _) => Ok(DataKey::Borrowed(h)),
+            (FileKey::Keys, EncryptionMode::Symmetric(h)) => Ok(DataKey::Borrowed(h)),
+            (FileKey::Keys, EncryptionMode::Kem { .. }) => fail(Reason::AlgorithmMismatch),
+        }
+    }
+}
+
+/// Constant-memory sealing of one file. `K` is how the key set is held: a reference, or an
+/// `Arc` when the sealer outlives the call that created it.
+pub struct FileSealer<K: Borrow<ResolvedFieldKeys>> {
+    core: CryptoCore,
+    keys: K,
+    data_key: FileKey,
     file_id: String,
     header_bytes: Vec<u8>,
     chunk_size: u32,
@@ -248,7 +278,7 @@ pub struct FileSealer<'a> {
     sealed_final: bool,
 }
 
-impl FileSealer<'_> {
+impl<K: Borrow<ResolvedFieldKeys>> FileSealer<K> {
     /// `"PQCF" || uint32_be(header_length) || header`: the first bytes of the object.
     pub fn prefix(&self) -> CoreResult<Vec<u8>> {
         let len = u32::try_from(self.header_bytes.len()).map_err(|_| malformed())?;
@@ -278,9 +308,13 @@ impl FileSealer<'_> {
             return fail(Reason::InvalidInput);
         }
         let iv = chunk_iv(&self.base_iv, index, self.chunk_size)?;
-        let ciphertext =
-            self.core
-                .encrypt_with(&self.keys.encryption.cipher, &self.data_key, &iv, plaintext)?;
+        let keys = self.keys.borrow();
+        let ciphertext = self.core.encrypt_with(
+            &keys.encryption.cipher,
+            &self.data_key.get(keys)?,
+            &iv,
+            plaintext,
+        )?;
         self.hashes.push(file_format::chunk_hash(
             &self.file_id,
             index,
@@ -303,7 +337,9 @@ impl FileSealer<'_> {
         }
         let input =
             file_format::signed_input(&self.file_id, &self.header_bytes, &self.hashes, self.total)?;
-        let signature = self.core.authenticate(&self.keys.authentication, &input)?;
+        let signature = self
+            .core
+            .authenticate(&self.keys.borrow().authentication, &input)?;
         let footer = file_format::footer(&self.hashes, self.total, &signature)?;
         let mut suffix = footer.clone();
         suffix.extend_from_slice(
@@ -314,7 +350,7 @@ impl FileSealer<'_> {
         Ok(SealedFile {
             suffix,
             file_id: self.file_id,
-            binding: self.keys.encryption.binding.clone(),
+            binding: self.keys.borrow().encryption.binding.clone(),
             file_signature: signature,
             chunk_count: u64::try_from(self.hashes.len()).map_err(|_| malformed())?,
             plaintext_length: self.total,
@@ -323,17 +359,17 @@ impl FileSealer<'_> {
 }
 
 /// A verified file, ready to release chunk plaintext (progressive and ranged reads).
-pub struct FileOpener<'a> {
-    core: &'a CryptoCore,
-    keys: &'a ResolvedFieldKeys,
-    data_key: DataKey<'a>,
+pub struct FileOpener<K: Borrow<ResolvedFieldKeys>> {
+    core: CryptoCore,
+    keys: K,
+    data_key: FileKey,
     header: ParsedFileHeader,
     hashes: Vec<[u8; 64]>,
     total: u64,
     final_len: u64,
 }
 
-impl FileOpener<'_> {
+impl<K: Borrow<ResolvedFieldKeys>> FileOpener<K> {
     /// File identifier.
     pub fn file_id(&self) -> &str {
         &self.header.file_id
@@ -416,9 +452,10 @@ impl FileOpener<'_> {
     pub fn open_chunk(&self, index: u64, ciphertext: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
         self.verify_chunk(index, ciphertext)?;
         let iv = chunk_iv(&self.header.base_iv, index, self.header.chunk_size)?;
+        let keys = self.keys.borrow();
         self.core.decrypt_with(
-            &self.keys.encryption.cipher,
-            &self.data_key,
+            &keys.encryption.cipher,
+            &self.data_key.get(keys)?,
             &iv,
             ciphertext,
         )
@@ -426,16 +463,16 @@ impl FileOpener<'_> {
 }
 
 /// Whole-file verification in one front-to-back pass, releasing no plaintext.
-pub struct FileStreamVerifier<'a> {
-    core: &'a CryptoCore,
-    keys: &'a ResolvedFieldKeys,
+pub struct FileStreamVerifier<K: Borrow<ResolvedFieldKeys>> {
+    core: CryptoCore,
+    keys: K,
     header: ParsedFileHeader,
     hashes: Vec<[u8; 64]>,
     total: u64,
     saw_final: bool,
 }
 
-impl FileStreamVerifier<'_> {
+impl<K: Borrow<ResolvedFieldKeys>> FileStreamVerifier<K> {
     /// Plaintext bytes per chunk (the caller splits the body accordingly).
     pub fn chunk_size(&self) -> u32 {
         self.header.chunk_size
@@ -475,13 +512,16 @@ impl FileStreamVerifier<'_> {
             &self.hashes,
             self.total,
         )?;
-        self.core
-            .verify(&self.keys.authentication, &input, &parsed.signature)
+        self.core.verify(
+            &self.keys.borrow().authentication,
+            &input,
+            &parsed.signature,
+        )
     }
 }
 
 // Debug output shows identifiers and counts only, never key material.
-impl std::fmt::Debug for FileSealer<'_> {
+impl<K: Borrow<ResolvedFieldKeys>> std::fmt::Debug for FileSealer<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileSealer")
             .field("file_id", &self.file_id)
@@ -490,7 +530,7 @@ impl std::fmt::Debug for FileSealer<'_> {
     }
 }
 
-impl std::fmt::Debug for FileOpener<'_> {
+impl<K: Borrow<ResolvedFieldKeys>> std::fmt::Debug for FileOpener<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileOpener")
             .field("file_id", &self.header.file_id)
@@ -499,7 +539,7 @@ impl std::fmt::Debug for FileOpener<'_> {
     }
 }
 
-impl std::fmt::Debug for FileStreamVerifier<'_> {
+impl<K: Borrow<ResolvedFieldKeys>> std::fmt::Debug for FileStreamVerifier<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileStreamVerifier")
             .field("file_id", &self.header.file_id)
@@ -509,12 +549,13 @@ impl std::fmt::Debug for FileStreamVerifier<'_> {
 
 impl CryptoCore {
     /// Starts sealing a file under the given keys (`AES-256-CTR`).
-    pub fn seal_file<'a>(
-        &'a self,
-        keys: &'a ResolvedFieldKeys,
+    pub fn seal_file<K: Borrow<ResolvedFieldKeys>>(
+        &self,
+        holder: K,
         file_id: &str,
         chunk_size: u32,
-    ) -> CoreResult<FileSealer<'a>> {
+    ) -> CoreResult<FileSealer<K>> {
+        let keys = holder.borrow();
         check_keys(keys, true)?;
         check_chunk_size(chunk_size)?;
         if keys.encryption.cipher != "AES-256-CTR" {
@@ -535,9 +576,10 @@ impl CryptoCore {
             kem_ciphertext: kem_ciphertext.as_deref(),
         }
         .encode()?;
+        let data_key = FileKey::from_data_key(data_key);
         Ok(FileSealer {
-            core: self,
-            keys,
+            core: self.clone(),
+            keys: holder,
             data_key,
             file_id: file_id.to_owned(),
             header_bytes,
@@ -551,12 +593,13 @@ impl CryptoCore {
 
     /// Opens a file progressively: verifies the file signature over the footer's chunk-hash list
     /// before anything else (including Mode B decapsulation). `footer` excludes the trailing length.
-    pub fn open_file<'a>(
-        &'a self,
-        keys: &'a ResolvedFieldKeys,
+    pub fn open_file<K: Borrow<ResolvedFieldKeys>>(
+        &self,
+        holder: K,
         prefix: &[u8],
         footer: &[u8],
-    ) -> CoreResult<FileOpener<'a>> {
+    ) -> CoreResult<FileOpener<K>> {
+        let keys = holder.borrow();
         let header = parse_prefix(prefix)?;
         check_header(keys, &header)?;
         let parsed = parse_footer(footer)?;
@@ -569,11 +612,12 @@ impl CryptoCore {
             parsed.plaintext_length,
         )?;
         self.verify(&keys.authentication, &input, &parsed.signature)?;
-        let data_key =
-            self.data_key_for_read(&keys.encryption, header.kem_ciphertext.as_deref())?;
+        let data_key = FileKey::from_data_key(
+            self.data_key_for_read(&keys.encryption, header.kem_ciphertext.as_deref())?,
+        );
         Ok(FileOpener {
-            core: self,
-            keys,
+            core: self.clone(),
+            keys: holder,
             data_key,
             header,
             hashes: parsed.chunk_hashes,
@@ -583,16 +627,16 @@ impl CryptoCore {
     }
 
     /// Starts whole-file verification of a front-to-back stream.
-    pub fn verify_file_stream<'a>(
-        &'a self,
-        keys: &'a ResolvedFieldKeys,
+    pub fn verify_file_stream<K: Borrow<ResolvedFieldKeys>>(
+        &self,
+        holder: K,
         prefix: &[u8],
-    ) -> CoreResult<FileStreamVerifier<'a>> {
+    ) -> CoreResult<FileStreamVerifier<K>> {
         let header = parse_prefix(prefix)?;
-        check_header(keys, &header)?;
+        check_header(holder.borrow(), &header)?;
         Ok(FileStreamVerifier {
-            core: self,
-            keys,
+            core: self.clone(),
+            keys: holder,
             header,
             hashes: Vec::new(),
             total: 0,

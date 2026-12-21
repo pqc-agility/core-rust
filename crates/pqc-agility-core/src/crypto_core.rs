@@ -509,7 +509,8 @@ impl Parts {
 
 // ----------------------------------------------------------------------------- the core
 
-/// The sans-I/O cryptographic core over a provider chain.
+/// The sans-I/O cryptographic core over a provider chain (cheap to clone: it holds an `Arc`).
+#[derive(Clone)]
 pub struct CryptoCore {
     chain: Arc<ProviderChain>,
 }

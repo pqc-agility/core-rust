@@ -343,7 +343,8 @@ pub unsafe extern "C" fn pqca_core_close(core: *mut PqcaCore) {
 /// Runs a core operation: sans-I/O (`import_field_keys`, `import_wire_keys`, `release_keys`,
 /// `protect_field`, `open_field`, `blind_indexes`, `protect_log_field`, `open_log_field`,
 /// `protect_subject_field`, `verify_subject_field`, `decrypt_subject_field`, `parse_wire`,
-/// `seal_wire`, `open_wire`) or provider form
+/// `seal_wire`, `open_wire`, and the file operations `seal_file_*`, `open_file_*`,
+/// `verify_file_*`, `file_*`) or provider form
 /// (`random_bytes`, `generate_key`, `digest`, `mac`, `mac_verify`, `encrypt`, `decrypt`,
 /// `kem_encapsulate`, `kem_decapsulate`, `sign`, `verify`). The handle may be used from several
 /// threads at once. On success `*response_json` receives the response.

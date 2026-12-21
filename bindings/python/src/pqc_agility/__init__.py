@@ -281,6 +281,18 @@ def _b64(b: bytes) -> str:
     return base64.b64encode(b).decode("ascii")
 
 
+def _read_exact(src, n: int) -> bytes:
+    """Reads up to ``n`` bytes, fewer only at the end of the stream."""
+    parts, have = [], 0
+    while have < n:
+        b = src.read(n - have)
+        if not b:
+            break
+        parts.append(b)
+        have += len(b)
+    return b"".join(parts)
+
+
 class Core(_Handle):
     """The sans-I/O core: same byte formats and rules as :class:`Engine`, keys supplied by the
     application.
@@ -397,6 +409,62 @@ class Core(_Handle):
             },
         )
         return base64.b64decode(r["plaintext_b64"])
+
+    # Files (Blueprint Section 9.4): constant memory; the application moves the bytes.
+
+    def seal_file(self, keys_id: str, file_id: str, src, dst, chunk_size: int = 1024 * 1024) -> dict:
+        """Seals the readable binary stream ``src`` into ``dst``; returns ``file_id``,
+        ``binding``, ``file_signature_b64``, ``chunk_count``, and ``plaintext_length``.
+        ``chunk_size`` is a multiple of 16, at most 8 MiB."""
+        start = self.call("seal_file_start", {"keys_id": keys_id, "file_id": file_id, "chunk_size": chunk_size})
+        state = start["file_state_id"]
+        try:
+            dst.write(base64.b64decode(start["prefix_b64"]))
+            chunk = _read_exact(src, chunk_size)
+            while True:
+                nxt = _read_exact(src, chunk_size) if len(chunk) == chunk_size else b""
+                final = len(nxt) == 0
+                if chunk or final:
+                    r = self.call("seal_file_chunk", {"file_state_id": state, "plaintext_b64": _b64(chunk),
+                                                      "is_final": final})
+                    dst.write(base64.b64decode(r["ciphertext_b64"]))
+                if final:
+                    break
+                chunk = nxt
+            r = self.call("seal_file_finish", {"file_state_id": state})
+        except BaseException:
+            self.call("file_close", {"file_state_id": state})
+            raise
+        dst.write(base64.b64decode(r.pop("suffix_b64")))
+        return r
+
+    def open_file(self, keys_id: str, src, dst) -> int:
+        """Verifies and opens a sealed object from the seekable binary stream ``src`` into
+        ``dst``; returns the plaintext length. The file signature is verified before any
+        decryption, and each chunk is checked before its plaintext is written."""
+        src.seek(0)
+        head = src.read(8)
+        plen = self.call("file_prefix_length", {"head_b64": _b64(head)})["length"]
+        end = src.seek(0, 2)
+        src.seek(end - 8)
+        flen = int(self.call("file_footer_length", {"tail_b64": _b64(src.read(8))})["length"])
+        src.seek(0)
+        prefix = src.read(plen)
+        src.seek(end - 8 - flen)
+        footer = src.read(flen)
+        info = self.call("open_file_start", {"keys_id": keys_id, "prefix_b64": _b64(prefix),
+                                             "footer_b64": _b64(footer)})
+        state = info["file_state_id"]
+        try:
+            for index in range(int(info["chunk_count"])):
+                loc = self.call("file_chunk_location", {"file_state_id": state, "index": index})
+                src.seek(int(loc["offset"]))
+                ct = src.read(int(loc["length"]))
+                r = self.call("open_file_chunk", {"file_state_id": state, "index": index, "ciphertext_b64": _b64(ct)})
+                dst.write(base64.b64decode(r["plaintext_b64"]))
+        finally:
+            self.call("file_close", {"file_state_id": state})
+        return int(info["plaintext_length"])
 
     # Mode C subject fields (Blueprint Section 9.2): the subject key is unwrapped by the
     # application, and only after verify_subject_field succeeds.

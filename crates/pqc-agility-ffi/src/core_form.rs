@@ -15,6 +15,15 @@
 //!   `parse_wire` checks an envelope (receiver step 1) and returns its header so the host can
 //!   resolve those keys; `open_wire` takes the receiver's context (clock, window, replay state)
 //!   and the host records `message_id` / `sequence` only after it succeeds.
+//! * **Files** (Blueprint Section 9.4): the host moves the bytes; the core keeps per-file state
+//!   under an opaque id. Sealing: `seal_file_start` (prefix), `seal_file_chunk` per chunk,
+//!   `seal_file_finish` (suffix and `file_ds`). Opening: `file_prefix_length` and
+//!   `file_footer_length` from the object's first and last 8 bytes, then `open_file_start`
+//!   (verifies `file_ds` before anything else), `open_file_chunk` (checks the chunk's hash, then
+//!   decrypts), and `file_chunks_for_range` / `file_chunk_location` for ranged reads.
+//!   Whole-file verification without plaintext: `verify_file_start`, `verify_file_chunk`,
+//!   `verify_file_finish`. `file_close` drops any file state. Chunks are at most 8 MiB here, so a
+//!   chunk fits in one request.
 //! * **Mode C:** `protect_subject_field` takes the unwrapped subject key. Opening is two calls,
 //!   so the subject key is unwrapped only after verification: `verify_subject_field` returns a
 //!   single-use `verified_id`, and `decrypt_subject_field` takes it with the subject key.
@@ -42,6 +51,7 @@ use pqc_agility_core::crypto_core::{
     LogContext, ProtectedValue, ResolvedFieldKeys, ResolvedWireKeys, SubjectKeyRef,
     VerifiedSubjectField, WireOpenContext,
 };
+use pqc_agility_core::files::{FileOpener, FileSealer, FileStreamVerifier, footer_len, prefix_len};
 use pqc_agility_core::key_import::import_key_material;
 use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{nist_security_category, registry_algorithm_type};
@@ -98,6 +108,19 @@ fn provider_allows(algorithm: &str, ty: &str) -> FfiResult<()> {
 /// Most verified Mode C values waiting for their subject key; older ones are dropped.
 const MAX_VERIFIED: usize = 1024;
 
+/// Most files being sealed, opened, or verified at once.
+const MAX_FILES: usize = 256;
+
+/// Largest file chunk through the C ABI (a chunk and its Base64 fit in one request).
+const MAX_FFI_CHUNK: u32 = 8 * 1024 * 1024;
+
+/// State of a file between calls.
+enum FileState {
+    Sealer(FileSealer<Arc<ResolvedFieldKeys>>),
+    Opener(Arc<FileOpener<Arc<ResolvedFieldKeys>>>),
+    Verifier(FileStreamVerifier<Arc<ResolvedFieldKeys>>),
+}
+
 /// An imported key set.
 #[derive(Clone)]
 enum KeySet {
@@ -118,6 +141,7 @@ pub struct CoreHandle {
     core: CryptoCore,
     field_keys: Mutex<HashMap<String, KeySet>>,
     verified: Mutex<Verified>,
+    files: Mutex<HashMap<String, FileState>>,
 }
 
 impl std::fmt::Debug for CoreHandle {
@@ -318,6 +342,7 @@ impl CoreHandle {
             chain,
             field_keys: Mutex::new(HashMap::new()),
             verified: Mutex::new(Verified::default()),
+            files: Mutex::new(HashMap::new()),
         })
     }
 
@@ -705,6 +730,191 @@ impl CoreHandle {
         self.hold(KeySet::Wire(Arc::new(keys)))
     }
 
+    fn file_not_found() -> FfiError {
+        FfiError {
+            reason: "file_not_found".into(),
+            message: "unknown file id (finished, closed, or never started)".into(),
+            correlation_id: None,
+        }
+    }
+
+    fn hold_file(&self, state: FileState) -> FfiResult<String> {
+        let id = self.new_id()?;
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        if files.len() >= MAX_FILES {
+            return Err(FfiError::request(
+                "too many files in progress; finish or close some",
+            ));
+        }
+        files.insert(id.clone(), state);
+        Ok(id)
+    }
+
+    /// Runs `f` on a sealer or verifier held under `id` (they change with each chunk).
+    fn with_file<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut FileState) -> FfiResult<T>,
+    ) -> FfiResult<T> {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = files.get_mut(id).ok_or_else(Self::file_not_found)?;
+        f(state)
+    }
+
+    fn opener(&self, id: &str) -> FfiResult<Arc<FileOpener<Arc<ResolvedFieldKeys>>>> {
+        match self
+            .files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+        {
+            Some(FileState::Opener(o)) => Ok(o.clone()),
+            _ => Err(Self::file_not_found()),
+        }
+    }
+
+    fn take_file(&self, id: &str) -> FfiResult<FileState> {
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
+            .ok_or_else(Self::file_not_found)
+    }
+
+    fn file_op(&self, operation: &str, req: &Value) -> FfiResult<Option<Zeroizing<String>>> {
+        let id = || str_field(req, "file_state_id");
+        let wrong = || FfiError::request("file_state_id names another kind of file operation");
+        let out = match operation {
+            "file_prefix_length" => {
+                let head = b64_field(req, "head_b64")?;
+                json!({ "length": prefix_len(&head)? }).to_string()
+            }
+            "file_footer_length" => {
+                let tail = b64_field(req, "tail_b64")?;
+                json!({ "length": footer_len(&tail)?.to_string() }).to_string()
+            }
+            "seal_file_start" => {
+                let keys = self.keys(req)?;
+                let chunk_size = u32_field(req, "chunk_size")?;
+                if chunk_size > MAX_FFI_CHUNK {
+                    return Err(FfiError::request(
+                        "chunk_size is at most 8 MiB through the C ABI",
+                    ));
+                }
+                let sealer = self
+                    .core
+                    .seal_file(keys, str_field(req, "file_id")?, chunk_size)?;
+                let prefix = sealer.prefix()?;
+                let id = self.hold_file(FileState::Sealer(sealer))?;
+                json!({ "file_state_id": id, "prefix_b64": B64.encode(prefix) }).to_string()
+            }
+            "seal_file_chunk" => {
+                let plaintext = b64_field(req, "plaintext_b64")?;
+                let is_final = crate::bool_field(req, "is_final", false)?;
+                let ct = self.with_file(id()?, |st| match st {
+                    FileState::Sealer(s) => Ok(s.seal_chunk(&plaintext, is_final)?),
+                    _ => Err(wrong()),
+                })?;
+                json!({ "ciphertext_b64": B64.encode(ct) }).to_string()
+            }
+            "seal_file_finish" => {
+                let FileState::Sealer(sealer) = self.take_file(id()?)? else {
+                    return Err(wrong());
+                };
+                let f = sealer.finish()?;
+                json!({
+                    "suffix_b64": B64.encode(&f.suffix),
+                    "file_id": f.file_id,
+                    "binding": binding_json(&f.binding),
+                    "file_signature_b64": B64.encode(&f.file_signature),
+                    "chunk_count": f.chunk_count.to_string(),
+                    "plaintext_length": f.plaintext_length.to_string(),
+                })
+                .to_string()
+            }
+            "open_file_start" => {
+                let keys = self.keys(req)?;
+                let opener = self.core.open_file(
+                    keys,
+                    &b64_field(req, "prefix_b64")?,
+                    &b64_field(req, "footer_b64")?,
+                )?;
+                let info = json!({
+                    "file_id": opener.file_id(),
+                    "binding": binding_json(opener.binding()),
+                    "chunk_count": opener.chunk_count().to_string(),
+                    "chunk_size": opener.chunk_size(),
+                    "plaintext_length": opener.plaintext_length().to_string(),
+                });
+                let id = self.hold_file(FileState::Opener(Arc::new(opener)))?;
+                let mut info = info;
+                if let Some(m) = info.as_object_mut() {
+                    m.insert("file_state_id".into(), json!(id));
+                }
+                info.to_string()
+            }
+            "open_file_chunk" => {
+                let opener = self.opener(id()?)?;
+                let index = opt_u64_any(req, "index")?
+                    .ok_or_else(|| FfiError::request("index is required"))?;
+                let ct = b64_field(req, "ciphertext_b64")?;
+                return Ok(Some(plaintext_response(&opener.open_chunk(index, &ct)?)));
+            }
+            "file_chunk_location" => {
+                let opener = self.opener(id()?)?;
+                let index = opt_u64_any(req, "index")?
+                    .ok_or_else(|| FfiError::request("index is required"))?;
+                let (offset, length) = opener.chunk_location(index)?;
+                json!({ "offset": offset.to_string(), "length": length.to_string() }).to_string()
+            }
+            "file_chunks_for_range" => {
+                let opener = self.opener(id()?)?;
+                let (first, last) = opener.chunks_for_range(
+                    opt_u64_any(req, "offset")?.unwrap_or(0),
+                    opt_u64_any(req, "length")?
+                        .ok_or_else(|| FfiError::request("length is required"))?,
+                )?;
+                json!({ "first": first.to_string(), "last": last.to_string() }).to_string()
+            }
+            "verify_file_start" => {
+                let keys = self.keys(req)?;
+                let v = self
+                    .core
+                    .verify_file_stream(keys, &b64_field(req, "prefix_b64")?)?;
+                let chunk_size = v.chunk_size();
+                let id = self.hold_file(FileState::Verifier(v))?;
+                json!({ "file_state_id": id, "chunk_size": chunk_size }).to_string()
+            }
+            "verify_file_chunk" => {
+                let ct = b64_field(req, "ciphertext_b64")?;
+                let is_final = crate::bool_field(req, "is_final", false)?;
+                self.with_file(id()?, |st| match st {
+                    FileState::Verifier(v) => Ok(v.update(&ct, is_final)?),
+                    _ => Err(wrong()),
+                })?;
+                "{}".to_owned()
+            }
+            "verify_file_finish" => {
+                let FileState::Verifier(v) = self.take_file(id()?)? else {
+                    return Err(wrong());
+                };
+                v.finish(&b64_field(req, "footer_b64")?)?;
+                json!({ "valid": true }).to_string()
+            }
+            "file_close" => {
+                let closed = self
+                    .files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(id()?)
+                    .is_some();
+                json!({ "closed": closed }).to_string()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Zeroizing::new(out)))
+    }
+
     fn subject_key(&self, req: &Value, keys: &ResolvedFieldKeys) -> FfiResult<KeyHandle> {
         self.import(
             &keys.encryption.cipher,
@@ -895,6 +1105,9 @@ impl CoreHandle {
                 )?));
             }
             other => {
+                if let Some(out) = self.file_op(other, req)? {
+                    return Ok(out);
+                }
                 return self
                     .provider_op(other, req)?
                     .ok_or_else(|| FfiError::request(format!("unknown operation {other}")));
@@ -906,7 +1119,13 @@ impl CoreHandle {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )]
     use super::*;
     use pqc_agility_core::memory::generate_key_material;
 
@@ -1492,6 +1711,213 @@ mod tests {
                 &core,
                 "verify_subject_field",
                 &with(with(field(&purpose), other), json!({"value": v}))
+            )
+            .is_err()
+        );
+    }
+
+    fn s(v: &Value, k: &str) -> String {
+        v.get(k).and_then(Value::as_str).unwrap().to_owned()
+    }
+
+    fn u(v: &Value, k: &str) -> u64 {
+        v.get(k).and_then(Value::as_str).unwrap().parse().unwrap()
+    }
+
+    /// Seals `plaintext` in 32-byte chunks; returns the whole object as the host would store it.
+    fn seal_object(core: &CoreHandle, keys: &str, plaintext: &[u8]) -> Vec<u8> {
+        let start = call(
+            core,
+            "seal_file_start",
+            &json!({"keys_id": keys,
+            "file_id": "0190f1a2-0000-7000-8000-0000000000f1", "chunk_size": 32}),
+        )
+        .unwrap();
+        let id = s(&start, "file_state_id");
+        let mut object = b64d(&start["prefix_b64"]);
+        let chunks: Vec<&[u8]> = plaintext.chunks(32).collect();
+        for (i, c) in chunks.iter().enumerate() {
+            let r = call(
+                core,
+                "seal_file_chunk",
+                &json!({"file_state_id": id,
+                "plaintext_b64": b64(c), "is_final": i + 1 == chunks.len()}),
+            )
+            .unwrap();
+            object.extend(b64d(&r["ciphertext_b64"]));
+        }
+        let fin = call(core, "seal_file_finish", &json!({"file_state_id": id})).unwrap();
+        assert_eq!(u(&fin, "plaintext_length"), plaintext.len() as u64);
+        object.extend(b64d(&fin["suffix_b64"]));
+        object
+    }
+
+    /// Splits an object into (prefix, body, footer) the way a host does with ranged reads.
+    fn split(core: &CoreHandle, object: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let head = object.get(..8).unwrap();
+        let tail = object.get(object.len() - 8..).unwrap();
+        let plen =
+            call(core, "file_prefix_length", &json!({"head_b64": b64(head)})).unwrap()["length"]
+                .as_u64()
+                .unwrap() as usize;
+        let flen = u(
+            &call(core, "file_footer_length", &json!({"tail_b64": b64(tail)})).unwrap(),
+            "length",
+        ) as usize;
+        let footer_start = object.len() - 8 - flen;
+        (
+            object.get(..plen).unwrap().to_vec(),
+            object.get(plen..footer_start).unwrap().to_vec(),
+            object.get(footer_start..object.len() - 8).unwrap().to_vec(),
+        )
+    }
+
+    #[test]
+    fn files_seal_open_ranges_and_stream_verification() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        let plaintext: Vec<u8> = (0u8..80).collect(); // chunks of 32, 32, 16
+        let (kem_sk, kem_pk) = material(&core, "ML-KEM-768");
+        let (ds_sk, ds_pk) = material(&core, "ML-DSA-65");
+        let mode_b = json!({
+            "encryption": {"binding": binding(1), "status": "active", "cipher": "AES-256-CTR", "mode": "kem",
+                           "algorithm": "ML-KEM-768", "public_key_b64": b64(&kem_pk),
+                           "private_key_b64": b64(&kem_sk)},
+            "authentication": {"binding": binding(1), "status": "active", "algorithm": "ML-DSA-65",
+                               "secret_b64": b64(&ds_sk), "public_key_b64": b64(&ds_pk)}});
+        for set in [mode_a(&core, "active"), mode_b] {
+            let keys = keys_id(&core, &set);
+            let object = seal_object(&core, &keys, &plaintext);
+            let (prefix, body, footer) = split(&core, &object);
+
+            let open = call(
+                &core,
+                "open_file_start",
+                &json!({"keys_id": keys,
+                "prefix_b64": b64(&prefix), "footer_b64": b64(&footer)}),
+            )
+            .unwrap();
+            assert_eq!(u(&open, "chunk_count"), 3);
+            let id = s(&open, "file_state_id");
+            let mut out = Vec::new();
+            for (i, c) in body.chunks(32).enumerate() {
+                let p = call(
+                    &core,
+                    "open_file_chunk",
+                    &json!({"file_state_id": id, "index": i,
+                    "ciphertext_b64": b64(c)}),
+                )
+                .unwrap();
+                out.extend(b64d(&p["plaintext_b64"]));
+            }
+            assert_eq!(out, plaintext);
+
+            // Ranged read: bytes 40..70 are in chunks 1 and 2, at the offsets the opener reports.
+            let r = call(
+                &core,
+                "file_chunks_for_range",
+                &json!({"file_state_id": id,
+                "offset": 40, "length": 30}),
+            )
+            .unwrap();
+            assert_eq!((u(&r, "first"), u(&r, "last")), (1, 2));
+            let loc = call(
+                &core,
+                "file_chunk_location",
+                &json!({"file_state_id": id, "index": 2}),
+            )
+            .unwrap();
+            let (off, len) = (u(&loc, "offset") as usize, u(&loc, "length") as usize);
+            assert_eq!(len, 16);
+            let chunk2 = object.get(off..off + len).unwrap();
+            let p = call(
+                &core,
+                "open_file_chunk",
+                &json!({"file_state_id": id, "index": 2,
+                "ciphertext_b64": b64(chunk2)}),
+            )
+            .unwrap();
+            assert_eq!(b64d(&p["plaintext_b64"]), plaintext.get(64..).unwrap());
+
+            // A modified chunk is refused before decryption; a modified footer at the start.
+            let mut bad = chunk2.to_vec();
+            bad[0] ^= 1;
+            let e = call(
+                &core,
+                "open_file_chunk",
+                &json!({"file_state_id": id, "index": 2,
+                "ciphertext_b64": b64(&bad)}),
+            )
+            .unwrap_err();
+            assert_eq!(e.reason, "signature_invalid");
+            let mut bad_footer = footer.clone();
+            bad_footer[3] ^= 1;
+            assert!(
+                call(
+                    &core,
+                    "open_file_start",
+                    &json!({"keys_id": keys,
+                "prefix_b64": b64(&prefix), "footer_b64": b64(&bad_footer)})
+                )
+                .is_err()
+            );
+
+            // Whole-file verification, no plaintext.
+            let v = call(
+                &core,
+                "verify_file_start",
+                &json!({"keys_id": keys, "prefix_b64": b64(&prefix)}),
+            )
+            .unwrap();
+            let vid = s(&v, "file_state_id");
+            let parts: Vec<&[u8]> = body.chunks(32).collect();
+            for (i, c) in parts.iter().enumerate() {
+                call(
+                    &core,
+                    "verify_file_chunk",
+                    &json!({"file_state_id": vid,
+                    "ciphertext_b64": b64(c), "is_final": i + 1 == parts.len()}),
+                )
+                .unwrap();
+            }
+            let ok = call(
+                &core,
+                "verify_file_finish",
+                &json!({"file_state_id": vid,
+                "footer_b64": b64(&footer)}),
+            )
+            .unwrap();
+            assert_eq!(ok["valid"], true);
+
+            // State kinds are not interchangeable; closing drops state.
+            assert!(
+                call(
+                    &core,
+                    "seal_file_chunk",
+                    &json!({"file_state_id": id,
+                "plaintext_b64": b64(b"x")})
+                )
+                .is_err()
+            );
+            assert_eq!(
+                call(&core, "file_close", &json!({"file_state_id": id})).unwrap()["closed"],
+                true
+            );
+            let e = call(
+                &core,
+                "open_file_chunk",
+                &json!({"file_state_id": id, "index": 0,
+                "ciphertext_b64": b64(b"x")}),
+            )
+            .unwrap_err();
+            assert_eq!(e.reason, "file_not_found");
+        }
+        let keys = keys_id(&core, &mode_a(&core, "active"));
+        assert!(
+            call(
+                &core,
+                "seal_file_start",
+                &json!({"keys_id": keys,
+            "file_id": "0190f1a2-0000-7000-8000-0000000000f2", "chunk_size": 16 * 1024 * 1024})
             )
             .is_err()
         );

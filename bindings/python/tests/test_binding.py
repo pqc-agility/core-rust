@@ -481,5 +481,31 @@ class SansIoWireAndModeC(unittest.TestCase):
             self.assertEqual(e.exception.reason, "not_verified")
 
 
+class SansIoFiles(unittest.TestCase):
+    """Files through the core handle: streamed sealing and verified opening."""
+
+    def test_seal_and_open_streams(self):
+        import io as _io
+        with Core({"config_version": 1, "profile": "development"}) as core:
+            b = {"org_id": uuid7(), "key_label": "docs", "key_version": 1}
+            keys = core.import_field_keys(
+                {"binding": b, "status": "active", "cipher": "AES-256-CTR", "mode": "symmetric",
+                 "key_b64": _b64s(secrets.token_bytes(32))},
+                {"binding": b, "status": "active", "algorithm": "HMAC-SHA512",
+                 "secret_b64": _b64s(secrets.token_bytes(64))})
+            for size in (0, 15, 4096, 4096 * 3 + 7):
+                data = secrets.token_bytes(size)
+                sealed = _io.BytesIO()
+                info = core.seal_file(keys, uuid7(), _io.BytesIO(data), sealed, chunk_size=4096)
+                self.assertEqual(int(info["plaintext_length"]), size)
+                out = _io.BytesIO()
+                self.assertEqual(core.open_file(keys, sealed, out), size)
+                self.assertEqual(out.getvalue(), data)
+            obj = bytearray(sealed.getvalue())
+            obj[200] ^= 1
+            with self.assertRaises(PqcaError):
+                core.open_file(keys, _io.BytesIO(bytes(obj)), _io.BytesIO())
+
+
 if __name__ == "__main__":
     unittest.main()

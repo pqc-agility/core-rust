@@ -181,7 +181,7 @@ impl Engine {
             let binding = block_on(self.inner.current(org_id, key_label))?;
             let keys = block_on(self.inner.resolver.resolve(&binding))?;
             let file_id = self.new_file_id()?;
-            let mut sealer = self.inner.core.seal_file(&keys, &file_id, size)?;
+            let mut sealer = self.inner.core.seal_file(&*keys, &file_id, size)?;
             let mut written: u64 = 0;
             let mut emit = |bytes: &[u8]| -> CoreResult<()> {
                 output.write_all(bytes).map_err(io)?;
@@ -266,7 +266,10 @@ impl Engine {
     }
 
     /// The object must consist of exactly the prefix, the chunks, and the footer.
-    fn check_object_length(opener: &FileOpener<'_>, loc: &Located) -> CoreResult<()> {
+    fn check_object_length<K: std::borrow::Borrow<crate::crypto_core::ResolvedFieldKeys>>(
+        opener: &FileOpener<K>,
+        loc: &Located,
+    ) -> CoreResult<()> {
         let expected = u64::try_from(loc.prefix.len())
             .ok()
             .and_then(|p| p.checked_add(opener.plaintext_length()))
@@ -291,7 +294,7 @@ impl Engine {
             let opener = self
                 .inner
                 .core
-                .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
+                .open_file(&*loc.keys, &loc.prefix, &loc.footer)?;
             Self::check_object_length(&opener, &loc)?;
             let chunk = |i: u64| -> CoreResult<Vec<u8>> {
                 let (offset, len) = opener.chunk_location(i)?;
@@ -335,7 +338,7 @@ impl Engine {
             let opener = self
                 .inner
                 .core
-                .open_file(&loc.keys, &loc.prefix, &loc.footer)?;
+                .open_file(&*loc.keys, &loc.prefix, &loc.footer)?;
             Self::check_object_length(&opener, &loc)?;
             let (first, last) = opener.chunks_for_range(offset, length)?;
             let size = u64::from(opener.chunk_size());
