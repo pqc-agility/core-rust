@@ -2,8 +2,8 @@
 //! that becomes slow, fails, or goes silent. Every call must return a correct value or a clear
 //! error, in bounded time, and the engine must recover by itself. About 20 seconds.
 //!
-//! Environment: `PQCA_TEST_PG_HOST`, `PQCA_TEST_PG_PORT`, `PQCA_TEST_PG_CA_FILE` (over TLS, as in
-//! production), and `PQCA_STRESS=1`.
+//! Environment: `PQCA_STRESS=postgresql` or `mysql` (also for MariaDB), and `PQCA_TEST_PG_HOST`,
+//! `_PORT`, `_CA_FILE`, or the same with `PQCA_TEST_MYSQL` (over TLS, as in production).
 
 // Tests may panic: a failed assertion or unwrap is a test failure.
 #![allow(
@@ -93,15 +93,21 @@ impl Network {
     }
 }
 
-fn role(prefix: &str, user: &str, password: &str, (host, port): (&str, &str), pool: usize) {
-    let ca = std::env::var("PQCA_TEST_PG_CA_FILE").unwrap();
+fn role(
+    prefix: &str,
+    user: &str,
+    password: &str,
+    (host, port): (&str, &str),
+    ca: &str,
+    pool: usize,
+) {
     for (k, v) in [
         ("HOST", host),
         ("PORT", port),
         ("USER", user),
         ("PASSWORD", password),
         ("ACTOR_ID", "0190f1a2-0000-7000-8000-000000000001"),
-        ("CA_FILE", &ca),
+        ("CA_FILE", ca),
         ("POOL_MAX", &pool.to_string()),
         ("TIMEOUT_MS", &TIMEOUT.as_millis().to_string()),
     ] {
@@ -196,15 +202,15 @@ fn only_unavailable(seen: &Seen) {
 
 #[test]
 fn engine_under_stress() {
-    let (Ok(host), Ok(port), Ok(_), Ok(_)) = (
-        std::env::var("PQCA_TEST_PG_HOST"),
-        std::env::var("PQCA_TEST_PG_PORT"),
-        std::env::var("PQCA_TEST_PG_CA_FILE"),
-        std::env::var("PQCA_STRESS"),
-    ) else {
-        eprintln!("skipped: PQCA_STRESS and the PostgreSQL environment are not set");
+    let Ok(kind) = std::env::var("PQCA_STRESS") else {
+        eprintln!("skipped: PQCA_STRESS is not set");
         return;
     };
+    let var = |name: &str| {
+        let database = if kind == "mysql" { "MYSQL" } else { "PG" };
+        std::env::var(format!("PQCA_TEST_{database}_{name}")).unwrap()
+    };
+    let (host, port, ca) = (var("HOST"), var("PORT"), var("CA_FILE"));
     let (net, proxy) = Network::start(format!("{host}:{port}"));
     // Two: the development secret store takes a second connection while a key is added.
     role(
@@ -212,6 +218,7 @@ fn engine_under_stress() {
         "pqca_prov",
         "prov-test-only",
         (&host, &port),
+        &ca,
         2,
     );
     role(
@@ -219,12 +226,13 @@ fn engine_under_stress() {
         "pqca_rt",
         "rt-test-only",
         ("127.0.0.1", &proxy.to_string()),
+        &ca,
         4,
     );
     let config = |prefix: &str| {
         json!({"config_version": 1, "profile": "development", "io": "rust",
             "crypto": {"core_providers": ["aws-lc"]},
-            "database": {"kind": "postgresql", "env_prefix": prefix},
+            "database": {"kind": kind, "env_prefix": prefix},
             "secrets": {"kind": "dev_database"}})
     };
     let (org, service) = (uuid(1), format!("stress-{}", &uuid(2)[24..]));

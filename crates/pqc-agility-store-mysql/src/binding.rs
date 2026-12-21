@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use mysql::prelude::Queryable;
-use mysql::{PooledConn, Row, Value};
+use mysql::{Row, Value};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext};
 use pqc_agility_core::engine::{StoreError, StoreResult};
@@ -102,7 +102,7 @@ impl MySqlSidecarBinding {
         })
     }
 
-    fn conn(&self) -> StoreResult<PooledConn> {
+    fn conn(&self) -> StoreResult<crate::PooledConn> {
         self.pool.get_conn().map_err(db)
     }
 
@@ -362,7 +362,7 @@ impl MySqlInlineBinding {
         })
     }
 
-    fn conn(&self) -> StoreResult<PooledConn> {
+    fn conn(&self) -> StoreResult<crate::PooledConn> {
         self.pool.get_conn().map_err(db)
     }
 

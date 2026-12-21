@@ -168,7 +168,7 @@ impl MySqlProvisioning {
     }
 
     /// Starts a transaction and locks the audit chain head (serializing provisioning writers).
-    fn open<'c>(&self, conn: &'c mut mysql::PooledConn) -> ProvisioningResult<Tx<'c>> {
+    fn open<'c>(&self, conn: &'c mut crate::PooledConn) -> ProvisioningResult<Tx<'c>> {
         let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
         let head: Option<String> = tx
             .exec_first(
@@ -1568,7 +1568,7 @@ impl MySqlProvisioning {
     /// The latest inventory observation per node, service, and provider within the window.
     fn provider_uses(
         &self,
-        conn: &mut mysql::PooledConn,
+        conn: &mut crate::PooledConn,
         as_of: &str,
     ) -> ProvisioningResult<Vec<ProviderUse>> {
         let k = &self.k;

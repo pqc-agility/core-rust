@@ -26,7 +26,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use mysql::prelude::Queryable;
-use mysql::{OptsBuilder, PoolConstraints, PoolOpts, SslOpts};
+use mysql::{OptsBuilder, SslOpts};
 use pqc_agility_core::chain::{CapabilityReport, ProviderChain};
 use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
@@ -49,7 +49,7 @@ pub mod policy;
 mod pool;
 pub mod provisioning;
 
-pub use pool::MySqlPool;
+pub use pool::{MySqlPool, PooledConn};
 mod time;
 
 /// Connection settings. [`MySqlConfig::from_env`] reads them from the environment.
@@ -191,8 +191,6 @@ impl MySqlConfig {
         if !pqc_agility_core::ids::is_canonical_uuid(&self.actor_id) {
             return Err(StoreError("ACTOR_ID must be a lowercase UUID".into()));
         }
-        let constraints =
-            PoolConstraints::new(1, self.pool_max.max(1)).ok_or(StoreError("POOL_MAX".into()))?;
         let ssl = if self.require_tls {
             let mut ssl = SslOpts::default();
             if let Some(ca) = &self.ca_file {
@@ -209,14 +207,13 @@ impl MySqlConfig {
             .ssl_opts(ssl)
             .tcp_connect_timeout(Some(self.timeout))
             .read_timeout(Some(self.timeout))
-            .write_timeout(Some(self.timeout))
-            .pool_opts(PoolOpts::default().with_constraints(constraints));
+            .write_timeout(Some(self.timeout));
         if self.credentials.is_none() {
             opts = opts
                 .user(Some(self.user.clone()))
                 .pass(Some(self.password.as_str().to_owned()));
         }
-        MySqlPool::open(opts, self.credentials.clone()).map_err(db)
+        MySqlPool::open(opts, self.credentials.clone(), self.pool_max, self.timeout).map_err(db)
     }
 }
 
@@ -580,7 +577,7 @@ impl MySqlStore {
         }
     }
 
-    fn conn(&self) -> StoreResult<mysql::PooledConn> {
+    fn conn(&self) -> StoreResult<PooledConn> {
         self.pool.get_conn().map_err(db)
     }
 
