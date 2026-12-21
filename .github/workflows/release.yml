@@ -1,0 +1,123 @@
+name: release
+
+# Publishes a version: pushing the tag v<workspace version> (for example v0.1.0-beta.1) from a commit
+# on main whose CI passed. Crates go to crates.io through trusted publishing (no stored token);
+# the packaged crates and their CycloneDX SBOMs get signed build provenance (Sigstore, verifiable
+# with `gh attestation verify`) and are attached to a GitHub release.
+#
+# The `crates-io` environment can require an approval before anything is published
+# (repository Settings > Environments).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PUBLISHED: >-
+    --workspace --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl
+
+jobs:
+  check:
+    name: Tag, version, and CI of the tagged commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+      - name: The tag names the workspace version and the commit is on main
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tagged commit is not on main"; exit 1; }
+      - name: CI, supply-chain checks, and fuzzing passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wf in ci supply-chain fuzz; do
+            c=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$wf" --commit "$GITHUB_SHA" --event push \
+                  --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
+            [ "${c:-0}" -ge 1 ] || { echo "workflow $wf has no successful run for $GITHUB_SHA"; exit 1; }
+          done
+
+  package:
+    name: Package, SBOMs, provenance
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: Package every published crate (each verified from its own archive)
+        run: cargo package --locked $PUBLISHED
+      - name: CycloneDX SBOMs
+        run: |
+          cargo cyclonedx --format json --spec-version 1.6
+          mkdir -p release
+          cp target/package/*.crate release/
+          for f in crates/*/*.cdx.json; do cp "$f" "release/$(basename "$(dirname "$f")").cdx.json"; done
+          (cd release && sha256sum * > SHA256SUMS)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to crates.io (trusted publishing)
+    needs: package
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish in dependency order
+        run: cargo publish --locked $PUBLISHED
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    name: GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Create the release with the crates, SBOMs, and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" $pre --verify-tag \
+            --title "PQC Agility for Rust $GITHUB_REF_NAME" \
+            --notes "Crates on crates.io. Attached: the packaged crates, one CycloneDX SBOM per crate, and SHA256SUMS. Verify provenance with: gh attestation verify <file> -R $GITHUB_REPOSITORY" \
+            release/*
