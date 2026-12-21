@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use mysql::prelude::Queryable;
-use mysql::{Pool, Transaction, TxOpts};
+use mysql::{Transaction, TxOpts};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::erasure::{
     check_optional_label, check_ref, check_subject, deferral_outcome, retention_rule_columns,
@@ -39,7 +39,7 @@ fn dbe(e: mysql::Error) -> ProvisioningError {
 
 /// The erasure service.
 pub struct MySqlErasureService {
-    pool: Pool,
+    pool: crate::MySqlPool,
     k: String,
     s: String,
     chain: Arc<ProviderChain>,
@@ -70,7 +70,7 @@ impl MySqlErasureService {
     /// Uses `pool` (erasure operator credential); schemas are normally `security_keys` and
     /// `security_subject_keys`.
     pub fn new(
-        pool: Pool,
+        pool: crate::MySqlPool,
         keys_schema: &str,
         subject_schema: &str,
         chain: Arc<ProviderChain>,

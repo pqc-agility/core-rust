@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use mysql::prelude::Queryable;
-use mysql::{Pool, Transaction, TxOpts};
+use mysql::{Transaction, TxOpts};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::chain::ProviderObservation;
@@ -55,7 +55,7 @@ type EncUseRow = (Option<String>, String, u32, String, Option<String>, bool);
 
 /// The provisioning service.
 pub struct MySqlProvisioning {
-    pool: Pool,
+    pool: crate::MySqlPool,
     k: String,
     chain: Arc<ProviderChain>,
     secrets: Arc<dyn SecretKeyWriter>,
@@ -85,7 +85,7 @@ impl MySqlProvisioning {
     /// Connects the service. `pool` must use the provisioning credential; `keys_schema` is normally
     /// `security_keys`.
     pub fn new(
-        pool: Pool,
+        pool: crate::MySqlPool,
         keys_schema: &str,
         chain: Arc<ProviderChain>,
         secrets: Arc<dyn SecretKeyWriter>,

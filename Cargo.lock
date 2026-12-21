@@ -1670,6 +1670,7 @@ dependencies = [
  "pqc-agility-adapter-conformance",
  "pqc-agility-core",
  "pqc-agility-provider-aws-lc",
+ "pqc-agility-secrets-vault",
  "rustls",
  "serde_json",
  "sha2 0.10.9",

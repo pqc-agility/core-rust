@@ -20,6 +20,7 @@ mysql = { version = "28.0.4", default-features = false, features = ["minimal-rus
 [dev-dependencies]
 pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
 pqc-agility-adapter-conformance = { path = "../pqc-agility-adapter-conformance" }
+pqc-agility-secrets-vault = { path = "../pqc-agility-secrets-vault" }
 # Same version and backend as the driver's rustls (feature `rustls-tls`); used to check its provider.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use mysql::TxOpts;
 use mysql::prelude::Queryable;
-use mysql::{Pool, TxOpts};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
@@ -24,7 +24,7 @@ pub const PROVIDER_ID: &str = "dev_database_table";
 
 /// Key material in `dev_secret_store`; the reference is the `secret_id`.
 pub struct DevSecretStore {
-    pool: Pool,
+    pool: crate::MySqlPool,
     select: String,
     insert: String,
 }
@@ -37,7 +37,7 @@ impl std::fmt::Debug for DevSecretStore {
 
 impl DevSecretStore {
     /// Uses `schema` (normally `security_keys_dev`).
-    pub fn new(pool: Pool, schema: &str) -> StoreResult<Self> {
+    pub fn new(pool: crate::MySqlPool, schema: &str) -> StoreResult<Self> {
         let s = ident(schema)?;
         Ok(Self {
             pool,
@@ -151,7 +151,7 @@ impl SecretKeyStore for DevSecretStore {
 
 /// Writes key metadata, counterparties, and policies for development and tests.
 pub struct DevProvisioner {
-    pool: Pool,
+    pool: crate::MySqlPool,
     k: String,
     actor_id: String,
     secrets: Arc<DevSecretStore>,
@@ -174,7 +174,7 @@ fn hex_sha256(b: &[u8]) -> String {
 impl DevProvisioner {
     /// `keys_schema` is normally `security_keys`; `actor_id` is recorded in the audit columns.
     pub fn new(
-        pool: Pool,
+        pool: crate::MySqlPool,
         keys_schema: &str,
         actor_id: &str,
         secrets: Arc<DevSecretStore>,

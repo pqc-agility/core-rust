@@ -26,8 +26,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use mysql::prelude::Queryable;
-use mysql::{OptsBuilder, Pool, PoolConstraints, PoolOpts, SslOpts};
+use mysql::{OptsBuilder, PoolConstraints, PoolOpts, SslOpts};
 use pqc_agility_core::chain::{CapabilityReport, ProviderChain};
+use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
@@ -45,7 +46,10 @@ pub mod binding;
 pub mod dev;
 pub mod erasure;
 pub mod policy;
+mod pool;
 pub mod provisioning;
+
+pub use pool::MySqlPool;
 mod time;
 
 /// Connection settings. [`MySqlConfig::from_env`] reads them from the environment.
@@ -75,6 +79,9 @@ pub struct MySqlConfig {
     pub pool_max: usize,
     /// Connect, read, and write timeout.
     pub timeout: Duration,
+    /// Dynamic credentials (for example users issued by Vault / OpenBao), used instead of `user`
+    /// and `password`; the pool is rebuilt with new credentials when they are due for renewal.
+    pub credentials: Option<Arc<dyn DatabaseCredentials>>,
 }
 
 impl std::fmt::Debug for MySqlConfig {
@@ -84,6 +91,7 @@ impl std::fmt::Debug for MySqlConfig {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("require_tls", &self.require_tls)
+            .field("dynamic_credentials", &self.credentials.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -109,6 +117,7 @@ impl MySqlConfig {
             ca_file: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
+            credentials: None,
         }
     }
 
@@ -131,9 +140,15 @@ impl MySqlConfig {
                 );
                 raw.trim_end_matches(['\r', '\n']).to_owned()
             }
-            None => need("PASSWORD")?,
+            // Optional here: dynamic credentials may supply them (checked when the pool opens).
+            None => var("PASSWORD").unwrap_or_default(),
         };
-        let mut c = Self::new(need("HOST")?, need("USER")?, password, need("ACTOR_ID")?);
+        let mut c = Self::new(
+            need("HOST")?,
+            var("USER").unwrap_or_default(),
+            password,
+            need("ACTOR_ID")?,
+        );
         if let Some(p) = var("PORT") {
             c.port = p.parse().map_err(|_| StoreError("PORT".into()))?;
         }
@@ -157,7 +172,12 @@ impl MySqlConfig {
     }
 
     /// Opens a connection pool with these settings.
-    pub fn pool(&self) -> StoreResult<Pool> {
+    pub fn pool(&self) -> StoreResult<MySqlPool> {
+        if self.credentials.is_none() && (self.user.is_empty() || self.password.is_empty()) {
+            return Err(StoreError(
+                "USER and PASSWORD (or dynamic credentials) are required".into(),
+            ));
+        }
         for schema in [
             Some(&self.keys_schema),
             Some(&self.subject_schema),
@@ -182,18 +202,21 @@ impl MySqlConfig {
         } else {
             None
         };
-        let opts = OptsBuilder::new()
+        let mut opts = OptsBuilder::new()
             .ip_or_hostname(Some(self.host.clone()))
             .tcp_port(self.port)
-            .user(Some(self.user.clone()))
-            .pass(Some(self.password.as_str().to_owned()))
             .prefer_socket(false)
             .ssl_opts(ssl)
             .tcp_connect_timeout(Some(self.timeout))
             .read_timeout(Some(self.timeout))
             .write_timeout(Some(self.timeout))
             .pool_opts(PoolOpts::default().with_constraints(constraints));
-        Pool::new(opts).map_err(db)
+        if self.credentials.is_none() {
+            opts = opts
+                .user(Some(self.user.clone()))
+                .pass(Some(self.password.as_str().to_owned()));
+        }
+        MySqlPool::open(opts, self.credentials.clone()).map_err(db)
     }
 }
 
@@ -431,7 +454,7 @@ impl Sql {
 /// The MySQL store: implements the metadata, policy, counterparty, wire, replay, and subject-key
 /// ports over one connection pool.
 pub struct MySqlStore {
-    pool: Pool,
+    pool: MySqlPool,
     material: Arc<dyn SecretKeyStore>,
     actor_id: String,
     has_app_schema: bool,
@@ -539,7 +562,11 @@ impl MySqlStore {
     }
 
     /// Uses an existing pool.
-    pub fn with_pool(pool: Pool, config: &MySqlConfig, material: Arc<dyn SecretKeyStore>) -> Self {
+    pub fn with_pool(
+        pool: MySqlPool,
+        config: &MySqlConfig,
+        material: Arc<dyn SecretKeyStore>,
+    ) -> Self {
         let app = config
             .app_schema
             .clone()

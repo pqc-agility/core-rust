@@ -427,11 +427,6 @@ impl Deployment {
                 None
             }
             Some("vault_dynamic") => {
-                if database == DatabaseKind::MySql {
-                    return Err(FfiError::config(
-                        "database.authentication vault_dynamic is not available for mysql in this build",
-                    ));
-                }
                 let cr = db
                     .get("credentials")
                     .ok_or_else(|| FfiError::config("database.credentials is required"))?;
@@ -555,31 +550,38 @@ impl Deployment {
     }
 
     /// PostgreSQL settings from the environment, with dynamic credentials when configured.
+    /// Dynamic database credentials (`vault_dynamic`), when configured.
+    fn dynamic_credentials(
+        &self,
+    ) -> FfiResult<Option<Arc<dyn pqc_agility_core::credentials::DatabaseCredentials>>> {
+        Ok(match &self.database_credentials {
+            Some((prefix, mount, role)) => {
+                let vault = |e: pqc_agility_secrets_vault::VaultError| {
+                    FfiError::config(format!("database.credentials ({prefix}): {e}"))
+                };
+                let server =
+                    pqc_agility_secrets_vault::VaultConfig::from_env(prefix).map_err(vault)?;
+                if !self.development && server.allow_plain_http {
+                    return Err(FfiError::config(
+                        "database.credentials: plain HTTP is refused in the production profile",
+                    ));
+                }
+                let token = pqc_agility_secrets_vault::token_from_env(prefix).map_err(vault)?;
+                Some(Arc::new(
+                    pqc_agility_secrets_vault::VaultDatabaseCredentials::new(
+                        &server, token, mount, role,
+                    )
+                    .map_err(vault)?,
+                ))
+            }
+            None => None,
+        })
+    }
+
+    /// PostgreSQL settings, with dynamic credentials and the production TLS rule.
     fn pg_config(&self) -> FfiResult<pqc_agility_store_postgres::PgConfig> {
         // The credentials source first, so configuration errors surface before environment ones.
-        let credentials: Option<Arc<dyn pqc_agility_core::credentials::DatabaseCredentials>> =
-            match &self.database_credentials {
-                Some((prefix, mount, role)) => {
-                    let vault = |e: pqc_agility_secrets_vault::VaultError| {
-                        FfiError::config(format!("database.credentials ({prefix}): {e}"))
-                    };
-                    let server =
-                        pqc_agility_secrets_vault::VaultConfig::from_env(prefix).map_err(vault)?;
-                    if !self.development && server.allow_plain_http {
-                        return Err(FfiError::config(
-                            "database.credentials: plain HTTP is refused in the production profile",
-                        ));
-                    }
-                    let token = pqc_agility_secrets_vault::token_from_env(prefix).map_err(vault)?;
-                    Some(Arc::new(
-                        pqc_agility_secrets_vault::VaultDatabaseCredentials::new(
-                            &server, token, mount, role,
-                        )
-                        .map_err(vault)?,
-                    ))
-                }
-                None => None,
-            };
+        let credentials = self.dynamic_credentials()?;
         let mut cfg = pqc_agility_store_postgres::PgConfig::from_env(&self.database_prefix)?;
         self.check_database_tls(cfg.require_tls)?;
         cfg.credentials = credentials;
@@ -597,10 +599,12 @@ impl Deployment {
         Ok(())
     }
 
-    /// MySQL / MariaDB settings, with the production TLS rule.
+    /// MySQL / MariaDB settings, with dynamic credentials and the production TLS rule.
     fn mysql_config(&self) -> FfiResult<pqc_agility_store_mysql::MySqlConfig> {
-        let cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&self.database_prefix)?;
+        let credentials = self.dynamic_credentials()?;
+        let mut cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&self.database_prefix)?;
         self.check_database_tls(cfg.require_tls)?;
+        cfg.credentials = credentials;
         Ok(cfg)
     }
 
@@ -1122,7 +1126,7 @@ mod tests {
                 c["database"]["authentication"] = json!("vault_dynamic");
                 c["database"]["credentials"] = json!({"env_prefix": "X", "role": "r"});
             },
-            "not available for mysql",
+            "ADDR is required",
         );
         refused(
             &|c| c["crypto"] = json!({"backend": "native"}),

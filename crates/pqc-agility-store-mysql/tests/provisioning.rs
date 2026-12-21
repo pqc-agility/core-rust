@@ -37,9 +37,9 @@ struct Env {
     chain: Arc<ProviderChain>,
     rt: Arc<MySqlStore>,
     rt_secrets: Arc<DevSecretStore>,
-    prov_pool: mysql::Pool,
+    prov_pool: pqc_agility_store_mysql::MySqlPool,
     prov_secrets: Arc<DevSecretStore>,
-    pol_pool: mysql::Pool,
+    pol_pool: pqc_agility_store_mysql::MySqlPool,
 }
 
 fn now_ms() -> u64 {

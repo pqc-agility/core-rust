@@ -15,7 +15,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use mysql::Pool;
 use mysql::prelude::Queryable;
 use pqc_agility_adapter_conformance::{
     Fixture, IMPLEMENTED, StorageTarget, SubjectRoles, Target, failures, run,
@@ -25,6 +24,7 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{BlindIndexMode, FieldPolicy};
 use pqc_agility_core::memory::KeySetSpec;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
+use pqc_agility_store_mysql::MySqlPool as Pool;
 use pqc_agility_store_mysql::binding::{
     InlineField, InlineTable, MySqlInlineBinding, MySqlSidecarBinding,
 };

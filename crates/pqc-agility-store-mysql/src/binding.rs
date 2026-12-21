@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use mysql::prelude::Queryable;
-use mysql::{Pool, PooledConn, Row, Value};
+use mysql::{PooledConn, Row, Value};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext};
 use pqc_agility_core::engine::{StoreError, StoreResult};
@@ -66,7 +66,7 @@ fn epoch(ms: u64) -> i64 {
 
 /// Pattern B: the `crypto_envelopes` sidecar of one service.
 pub struct MySqlSidecarBinding {
-    pool: Pool,
+    pool: crate::MySqlPool,
     service: String,
     t: String,
     chain: Arc<ProviderChain>,
@@ -82,7 +82,7 @@ impl MySqlSidecarBinding {
     /// The sidecar `schema.table` (normally the service's own database and `crypto_envelopes`)
     /// for `service_name`.
     pub fn new(
-        pool: Pool,
+        pool: crate::MySqlPool,
         service_name: &str,
         schema: &str,
         table: &str,
@@ -336,7 +336,7 @@ fn pk_params(t: &InlineTable, record_pk: &[String]) -> StoreResult<Vec<Value>> {
 
 /// Pattern A: inline columns on business tables.
 pub struct MySqlInlineBinding {
-    pool: Pool,
+    pool: crate::MySqlPool,
     schema: String,
     tables: Vec<InlineTable>,
 }
@@ -349,7 +349,11 @@ impl std::fmt::Debug for MySqlInlineBinding {
 
 impl MySqlInlineBinding {
     /// Binds the described tables of `schema` (the service's own database).
-    pub fn new(pool: Pool, schema: &str, tables: Vec<InlineTable>) -> StoreResult<Self> {
+    pub fn new(
+        pool: crate::MySqlPool,
+        schema: &str,
+        tables: Vec<InlineTable>,
+    ) -> StoreResult<Self> {
         tables.iter().try_for_each(check_layout)?;
         Ok(Self {
             pool,

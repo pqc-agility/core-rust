@@ -142,6 +142,19 @@ jobs:
           for f in spec/schema/mysql/0*.sql spec/policy-packs/core/2026.12.4/pack.mysql.sql ci/mysql-test-users.sql; do
             docker exec -i pqca-mysql mysql -h127.0.0.1 -uroot -p"$PW" < "$f"
           done
+          echo "PQCA_CI_MYSQL_ROOT_PW=$PW" >> "$GITHUB_ENV"
+      - name: OpenBao with the database secrets engine for MySQL (dynamic users in pqca_runtime)
+        run: |
+          TOKEN=$(openssl rand -hex 16)
+          echo "::add-mask::$TOKEN"
+          docker run -d --name openbao --network host openbao/openbao:2.7.3 server -dev             -dev-root-token-id="$TOKEN" -dev-listen-address=127.0.0.1:18230
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18230/v1/sys/health >/dev/null && break; sleep 1; done
+          api() { curl -sf -H "X-Vault-Token: $TOKEN" -X POST "http://127.0.0.1:18230/v1/$1" --data "$2" >/dev/null; }
+          api sys/mounts/database '{"type": "database"}'
+          api database/config/pqca "$(python3 -c 'import json,os; print(json.dumps({"plugin_name": "mysql-database-plugin", "connection_url": "{{username}}:{{password}}@tcp(127.0.0.1:13306)/", "username": "root", "password": os.environ["PQCA_CI_MYSQL_ROOT_PW"], "allowed_roles": "pqca-runtime"}))')"
+          api database/roles/pqca-runtime "$(python3 -c 'import json; print(json.dumps({"db_name": "pqca", "default_ttl": "30s", "max_ttl": "30s", "creation_statements": ["CREATE USER '"'"'{{name}}'"'"'@'"'"'%'"'"' IDENTIFIED BY '"'"'{{password}}'"'"'", "GRANT '"'"'pqca_runtime'"'"' TO '"'"'{{name}}'"'"'@'"'"'%'"'"'", "SET DEFAULT ROLE '"'"'pqca_runtime'"'"' TO '"'"'{{name}}'"'"'@'"'"'%'"'"'"]}))')"
+          echo "PQCA_TEST_VAULT_DB_ADDR=http://127.0.0.1:18230" >> "$GITHUB_ENV"
+          echo "PQCA_TEST_VAULT_DB_TOKEN=$TOKEN" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked -p pqc-agility-store-mysql -- --nocapture
         env:
