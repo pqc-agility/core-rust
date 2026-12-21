@@ -397,3 +397,56 @@ class Core(_Handle):
             },
         )
         return base64.b64decode(r["plaintext_b64"])
+
+    # Provider form: single primitives, keys in their stored formats (Blueprint Section 9.2).
+
+    def generate_key(self, algorithm: str) -> tuple:
+        """A new key: (secret in its stored format, public key or None)."""
+        r = self.call("generate_key", {"algorithm": algorithm})
+        pk = r.get("public_key_b64")
+        return base64.b64decode(r["secret_b64"]), (base64.b64decode(pk) if pk else None)
+
+    def kem_encapsulate(self, algorithm: str, public_key: bytes) -> tuple:
+        """(ciphertext, shared secret); X25519MLKEM768 returns the ML-KEM then the X25519 secret."""
+        r = self.call("kem_encapsulate", {"algorithm": algorithm, "public_key_b64": _b64(public_key)})
+        return base64.b64decode(r["ciphertext_b64"]), base64.b64decode(r["shared_secret_b64"])
+
+    def kem_decapsulate(self, algorithm: str, private_key: bytes, ciphertext: bytes) -> bytes:
+        """The shared secret."""
+        r = self.call(
+            "kem_decapsulate",
+            {"algorithm": algorithm, "private_key_b64": _b64(private_key), "ciphertext_b64": _b64(ciphertext)},
+        )
+        return base64.b64decode(r["shared_secret_b64"])
+
+    def sign(self, algorithm: str, private_key: bytes, message: bytes, context: bytes = b"") -> bytes:
+        """A signature (ML-DSA, SLH-DSA, or an RFC 10073 composite)."""
+        r = self.call(
+            "sign",
+            {"algorithm": algorithm, "private_key_b64": _b64(private_key), "message_b64": _b64(message),
+             "context_b64": _b64(context)},
+        )
+        return base64.b64decode(r["signature_b64"])
+
+    def verify(self, algorithm: str, public_key: bytes, message: bytes, signature: bytes,
+               context: bytes = b"") -> bool:
+        """Whether the signature is valid."""
+        r = self.call(
+            "verify",
+            {"algorithm": algorithm, "public_key_b64": _b64(public_key), "message_b64": _b64(message),
+             "signature_b64": _b64(signature), "context_b64": _b64(context)},
+        )
+        return bool(r["valid"])
+
+    def mac(self, algorithm: str, key: bytes, data: bytes) -> bytes:
+        """A MAC tag (HMAC-SHA256/384/512, KMAC256)."""
+        r = self.call("mac", {"algorithm": algorithm, "key_b64": _b64(key), "data_b64": _b64(data)})
+        return base64.b64decode(r["tag_b64"])
+
+    def digest(self, algorithm: str, data: bytes) -> bytes:
+        """A SHA-2 digest."""
+        return base64.b64decode(self.call("digest", {"algorithm": algorithm, "data_b64": _b64(data)})["digest_b64"])
+
+    def random_bytes(self, length: int) -> bytes:
+        """Random bytes from the core's first provider."""
+        return base64.b64decode(self.call("random_bytes", {"length": length})["bytes_b64"])

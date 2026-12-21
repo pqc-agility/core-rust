@@ -13,20 +13,33 @@
 //!   as the engine form.
 //! * **Values** are returned unencoded (Base64 in JSON); encoding for storage columns is the
 //!   host's choice of `output_encoding`.
+//!
+//! The same handle offers the **provider form**: single primitive operations, so a language
+//! package's native backend running `auto` can delegate individual algorithms to the core
+//! (`random_bytes`, `generate_key`, `digest`, `mac`, `mac_verify`, `encrypt`, `decrypt`,
+//! `kem_encapsulate`, `kem_decapsulate`, `sign`, `verify`). Keys are passed per call in their
+//! stored formats. Served: post-quantum, hybrid, and composite KEMs and signatures at security
+//! category 3 or above (the default floor, Blueprint Section 7.7), AES-256-CTR, the registry's
+//! MACs, and SHA-2 hashes. Classical algorithms are served only inside hybrids and composites.
+//! The `X25519MLKEM768` shared secret is the ML-KEM secret followed by the X25519 secret, the
+//! order `KEM_DEK:v1` uses.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::chain::{ProviderChain, Resolution};
 use pqc_agility_core::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CryptoCore, EncryptionKey, EncryptionMode,
     LogContext, ProtectedValue, ResolvedFieldKeys,
 };
 use pqc_agility_core::key_import::import_key_material;
-use pqc_agility_core::provider::KeyHandle;
+use pqc_agility_core::memory::generate_key_material;
+use pqc_agility_core::policy::{nist_security_category, registry_algorithm_type};
+use pqc_agility_core::provider::{CryptoProvider, KeyHandle};
 use pqc_agility_core::storage::ValueEncodings;
+use pqc_agility_core::{composite, hybrid};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -35,8 +48,43 @@ use crate::{
     opt_str, opt_u32, parse, str_field, u32_field, wipe_json,
 };
 
+/// The provider serving an algorithm, or the two serving a hybrid or composite.
+enum Served<'a> {
+    One(&'a dyn CryptoProvider),
+    Two(&'a dyn CryptoProvider, &'a dyn CryptoProvider),
+}
+
 /// Most key sets one handle holds at a time (a host releases them or reuses their ids).
 const MAX_KEY_SETS: usize = 4096;
+
+/// Largest `random_bytes` request.
+const MAX_RANDOM: usize = 1024 * 1024;
+
+/// Minimum security category of KEMs, signatures, and ciphers in the provider form.
+const PROVIDER_FLOOR: u8 = 3;
+
+/// Whether the provider form serves `algorithm` for an operation of type `ty`.
+fn provider_allows(algorithm: &str, ty: &str) -> FfiResult<()> {
+    let refused = |why: &str| {
+        Err(FfiError {
+            reason: "algorithm_not_served".into(),
+            message: format!("{algorithm}: {why}"),
+            correlation_id: None,
+        })
+    };
+    match registry_algorithm_type(algorithm) {
+        None => refused("not in the algorithm registry"),
+        Some(t) if t != ty => refused(&format!("is a {t}, not a {ty}")),
+        Some("mac" | "hash") => Ok(()),
+        Some(_) => match nist_security_category(algorithm) {
+            Some(c) if c >= PROVIDER_FLOOR => Ok(()),
+            Some(c) => refused(&format!(
+                "security category {c} is below the minimum {PROVIDER_FLOOR}"
+            )),
+            None => refused("served only inside a hybrid or composite"),
+        },
+    }
+}
 
 /// The core handle.
 pub struct CoreHandle {
@@ -164,6 +212,206 @@ impl CoreHandle {
             chain,
             field_keys: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn provider(&self, name: &str) -> FfiResult<&dyn CryptoProvider> {
+        self.chain.by_name(name).ok_or_else(|| FfiError {
+            reason: "provider_unavailable".into(),
+            message: "provider unavailable".into(),
+            correlation_id: None,
+        })
+    }
+
+    /// The single provider serving `algorithm`, or the two serving a hybrid or composite.
+    fn resolve(&self, algorithm: &str) -> FfiResult<Served<'_>> {
+        let at = |i: usize| {
+            self.chain.provider(i).ok_or_else(|| FfiError {
+                reason: "provider_unavailable".into(),
+                message: "provider unavailable".into(),
+                correlation_id: None,
+            })
+        };
+        Ok(
+            match self
+                .chain
+                .resolve(algorithm)
+                .map_err(pqc_agility_core::crypto_core::CryptoError::from)?
+            {
+                Resolution::Direct(i) => Served::One(at(i)?),
+                Resolution::Composed { pq, classical } => Served::Two(at(pq)?, at(classical)?),
+            },
+        )
+    }
+
+    /// Exports a secret handle (a KEM shared secret) from the provider holding it.
+    fn export(&self, handle: &KeyHandle) -> FfiResult<Zeroizing<Vec<u8>>> {
+        Ok(self
+            .provider(handle.provider())?
+            .export_key(handle)
+            .map_err(pqc_agility_core::crypto_core::CryptoError::from)?)
+    }
+
+    fn provider_op(&self, operation: &str, req: &Value) -> FfiResult<Option<Zeroizing<String>>> {
+        use pqc_agility_core::crypto_core::CryptoError;
+        let alg = || str_field(req, "algorithm");
+        let ce = CryptoError::from;
+        let out = match operation {
+            "random_bytes" => {
+                let n = usize::try_from(u32_field(req, "length")?).unwrap_or(usize::MAX);
+                if n == 0 || n > MAX_RANDOM {
+                    return Err(FfiError::request("length must be between 1 and 1048576"));
+                }
+                let p = self
+                    .chain
+                    .provider(0)
+                    .ok_or_else(|| FfiError::request("no provider"))?;
+                let bytes = Zeroizing::new(p.random_bytes(n).map_err(ce)?);
+                let encoded = Zeroizing::new(B64.encode(bytes.as_slice()));
+                return Ok(Some(Zeroizing::new(format!(
+                    "{{\"bytes_b64\":\"{}\"}}",
+                    encoded.as_str()
+                ))));
+            }
+            "generate_key" => {
+                let a = alg()?;
+                let ty = registry_algorithm_type(a).unwrap_or("unknown");
+                provider_allows(a, ty)?;
+                if !matches!(ty, "cipher" | "kem" | "signature" | "mac") {
+                    return Err(FfiError::request("generate_key needs a key algorithm"));
+                }
+                let (secret, public) = generate_key_material(&self.chain, a)?;
+                let encoded = Zeroizing::new(B64.encode(secret.as_slice()));
+                let public = if public.is_empty() {
+                    "null".to_owned()
+                } else {
+                    format!("\"{}\"", B64.encode(&public))
+                };
+                return Ok(Some(Zeroizing::new(format!(
+                    "{{\"secret_b64\":\"{}\",\"public_key_b64\":{public}}}",
+                    encoded.as_str()
+                ))));
+            }
+            "digest" => {
+                let a = alg()?;
+                provider_allows(a, "hash")?;
+                let data = b64_field(req, "data_b64")?;
+                let Served::One(p) = self.resolve(a)? else {
+                    return Err(FfiError::request("hash"));
+                };
+                json!({ "digest_b64": B64.encode(p.digest(a, &data).map_err(ce)?) }).to_string()
+            }
+            "mac" | "mac_verify" => {
+                let a = alg()?;
+                provider_allows(a, "mac")?;
+                let key = self.import(a, &b64_field(req, "key_b64")?, None)?;
+                let p = self.provider(key.provider())?;
+                let data = b64_field(req, "data_b64")?;
+                if operation == "mac" {
+                    json!({ "tag_b64": B64.encode(p.mac(a, &key, &data).map_err(ce)?) }).to_string()
+                } else {
+                    let tag = b64_field(req, "tag_b64")?;
+                    json!({ "valid": p.mac_verify(a, &key, &data, &tag).map_err(ce)? }).to_string()
+                }
+            }
+            "encrypt" | "decrypt" => {
+                let a = alg()?;
+                provider_allows(a, "cipher")?;
+                let key = self.import(a, &b64_field(req, "key_b64")?, None)?;
+                let p = self.provider(key.provider())?;
+                let iv = b64_field(req, "iv_b64")?;
+                let data = b64_field(req, "data_b64")?;
+                let result = if operation == "encrypt" {
+                    Zeroizing::new(p.encrypt(a, &key, &iv, &data).map_err(ce)?)
+                } else {
+                    p.decrypt(a, &key, &iv, &data).map_err(ce)?
+                };
+                let encoded = Zeroizing::new(B64.encode(result.as_slice()));
+                return Ok(Some(Zeroizing::new(format!(
+                    "{{\"data_b64\":\"{}\"}}",
+                    encoded.as_str()
+                ))));
+            }
+            "kem_encapsulate" => {
+                let a = alg()?;
+                provider_allows(a, "kem")?;
+                let pk = b64_field(req, "public_key_b64")?;
+                let (ciphertext, secret) = match self.resolve(a)? {
+                    Served::One(p) => {
+                        let e = p.kem_encapsulate(a, &pk).map_err(ce)?;
+                        (e.ciphertext, self.export(&e.shared_secret)?)
+                    }
+                    Served::Two(pq, classical) if a == hybrid::X25519_MLKEM768 => {
+                        let e = hybrid::encapsulate(pq, classical, &pk).map_err(ce)?;
+                        let mut s = Zeroizing::new(Vec::new());
+                        for part in e.shared_secret.ikm() {
+                            s.extend_from_slice(&self.export(part)?);
+                        }
+                        (e.ciphertext, s)
+                    }
+                    Served::Two(..) => return Err(FfiError::request("unsupported KEM")),
+                };
+                let encoded = Zeroizing::new(B64.encode(secret.as_slice()));
+                return Ok(Some(Zeroizing::new(format!(
+                    "{{\"ciphertext_b64\":\"{}\",\"shared_secret_b64\":\"{}\"}}",
+                    B64.encode(&ciphertext),
+                    encoded.as_str()
+                ))));
+            }
+            "kem_decapsulate" => {
+                let a = alg()?;
+                provider_allows(a, "kem")?;
+                let key = self.import(a, &b64_field(req, "private_key_b64")?, None)?;
+                let ct = b64_field(req, "ciphertext_b64")?;
+                let secret = match self.resolve(a)? {
+                    Served::One(p) => self.export(&p.kem_decapsulate(a, &key, &ct).map_err(ce)?)?,
+                    Served::Two(pq, classical) if a == hybrid::X25519_MLKEM768 => {
+                        let h = hybrid::decapsulate(pq, classical, &key, &ct).map_err(ce)?;
+                        let mut s = Zeroizing::new(Vec::new());
+                        for part in h.ikm() {
+                            s.extend_from_slice(&self.export(part)?);
+                        }
+                        s
+                    }
+                    Served::Two(..) => return Err(FfiError::request("unsupported KEM")),
+                };
+                let encoded = Zeroizing::new(B64.encode(secret.as_slice()));
+                return Ok(Some(Zeroizing::new(format!(
+                    "{{\"shared_secret_b64\":\"{}\"}}",
+                    encoded.as_str()
+                ))));
+            }
+            "sign" => {
+                let a = alg()?;
+                provider_allows(a, "signature")?;
+                let key = self.import(a, &b64_field(req, "private_key_b64")?, None)?;
+                let msg = b64_field(req, "message_b64")?;
+                let ctx = opt_b64(req, "context_b64")?.unwrap_or_default();
+                let sig = match self.resolve(a)? {
+                    Served::One(p) => p.sign(a, &key, &msg, &ctx).map_err(ce)?,
+                    Served::Two(pq, classical) => {
+                        composite::sign(a, pq, classical, &key, &msg, &ctx).map_err(ce)?
+                    }
+                };
+                json!({ "signature_b64": B64.encode(sig) }).to_string()
+            }
+            "verify" => {
+                let a = alg()?;
+                provider_allows(a, "signature")?;
+                let pk = b64_field(req, "public_key_b64")?;
+                let msg = b64_field(req, "message_b64")?;
+                let sig = b64_field(req, "signature_b64")?;
+                let ctx = opt_b64(req, "context_b64")?.unwrap_or_default();
+                let valid = match self.resolve(a)? {
+                    Served::One(p) => p.verify(a, &pk, &msg, &sig, &ctx).map_err(ce)?,
+                    Served::Two(pq, classical) => {
+                        composite::verify(a, pq, classical, &pk, &msg, &sig, &ctx).map_err(ce)?
+                    }
+                };
+                json!({ "valid": valid }).to_string()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Zeroizing::new(out)))
     }
 
     fn import(
@@ -403,7 +651,11 @@ impl CoreHandle {
                     &v,
                 )?));
             }
-            other => return Err(FfiError::request(format!("unknown operation {other}"))),
+            other => {
+                return self
+                    .provider_op(other, req)?
+                    .ok_or_else(|| FfiError::request(format!("unknown operation {other}")));
+            }
         };
         Ok(Zeroizing::new(out))
     }
@@ -644,6 +896,162 @@ mod tests {
         let mut unknown = mode_a(&core, "active");
         unknown["extra"] = json!(1);
         assert!(call(&core, "import_field_keys", &unknown).is_err());
+    }
+
+    fn b64d(v: &Value) -> Vec<u8> {
+        B64.decode(v.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn provider_form_kems() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        for (alg, secret_len) in [
+            ("ML-KEM-768", 32),
+            ("ML-KEM-1024", 32),
+            ("X25519MLKEM768", 64),
+        ] {
+            let k = call(&core, "generate_key", &json!({"algorithm": alg})).unwrap();
+            let e = call(
+                &core,
+                "kem_encapsulate",
+                &json!({"algorithm": alg, "public_key_b64": k["public_key_b64"]}),
+            )
+            .unwrap();
+            let d = call(
+                &core,
+                "kem_decapsulate",
+                &json!({"algorithm": alg,
+                "private_key_b64": k["secret_b64"], "ciphertext_b64": e["ciphertext_b64"]}),
+            )
+            .unwrap();
+            assert_eq!(e["shared_secret_b64"], d["shared_secret_b64"], "{alg}");
+            assert_eq!(b64d(&d["shared_secret_b64"]).len(), secret_len, "{alg}");
+        }
+    }
+
+    #[test]
+    fn provider_form_signatures_macs_ciphers_hashes() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        for alg in [
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "MLDSA65-Ed25519-SHA512",
+            "MLDSA87-ECDSA-P384-SHA512",
+        ] {
+            let k = call(&core, "generate_key", &json!({"algorithm": alg})).unwrap();
+            let msg = b64(b"canonical signed input");
+            let s = call(
+                &core,
+                "sign",
+                &json!({"algorithm": alg,
+                "private_key_b64": k["secret_b64"], "message_b64": msg}),
+            )
+            .unwrap();
+            let ok = call(
+                &core,
+                "verify",
+                &json!({"algorithm": alg, "public_key_b64": k["public_key_b64"],
+                "message_b64": msg, "signature_b64": s["signature_b64"]}),
+            )
+            .unwrap();
+            assert_eq!(ok["valid"], true, "{alg}");
+            let bad = call(
+                &core,
+                "verify",
+                &json!({"algorithm": alg, "public_key_b64": k["public_key_b64"],
+                "message_b64": b64(b"another input"), "signature_b64": s["signature_b64"]}),
+            )
+            .unwrap();
+            assert_eq!(bad["valid"], false, "{alg}");
+        }
+
+        let key = call(&core, "generate_key", &json!({"algorithm": "HMAC-SHA256"})).unwrap();
+        let t = call(
+            &core,
+            "mac",
+            &json!({"algorithm": "HMAC-SHA256",
+            "key_b64": key["secret_b64"], "data_b64": b64(b"data")}),
+        )
+        .unwrap();
+        let v = call(
+            &core,
+            "mac_verify",
+            &json!({"algorithm": "HMAC-SHA256", "key_b64": key["secret_b64"],
+            "data_b64": b64(b"data"), "tag_b64": t["tag_b64"]}),
+        )
+        .unwrap();
+        assert_eq!(v["valid"], true);
+        let v = call(
+            &core,
+            "mac_verify",
+            &json!({"algorithm": "HMAC-SHA256", "key_b64": key["secret_b64"],
+            "data_b64": b64(b"other"), "tag_b64": t["tag_b64"]}),
+        )
+        .unwrap();
+        assert_eq!(v["valid"], false);
+
+        let key = call(&core, "generate_key", &json!({"algorithm": "AES-256-CTR"})).unwrap();
+        assert!(key["public_key_b64"].is_null());
+        let iv = b64(&[7u8; 16]);
+        let c = call(
+            &core,
+            "encrypt",
+            &json!({"algorithm": "AES-256-CTR", "key_b64": key["secret_b64"],
+            "iv_b64": iv, "data_b64": b64(b"plaintext")}),
+        )
+        .unwrap();
+        let p = call(
+            &core,
+            "decrypt",
+            &json!({"algorithm": "AES-256-CTR", "key_b64": key["secret_b64"],
+            "iv_b64": iv, "data_b64": c["data_b64"]}),
+        )
+        .unwrap();
+        assert_eq!(b64d(&p["data_b64"]), b"plaintext");
+
+        let d = call(
+            &core,
+            "digest",
+            &json!({"algorithm": "SHA-256", "data_b64": b64(b"abc")}),
+        )
+        .unwrap();
+        let hex: String = b64d(&d["digest_b64"])
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let r = call(&core, "random_bytes", &json!({"length": 32})).unwrap();
+        assert_eq!(b64d(&r["bytes_b64"]).len(), 32);
+        assert!(call(&core, "random_bytes", &json!({"length": 0})).is_err());
+    }
+
+    #[test]
+    fn provider_form_refuses_what_it_does_not_serve() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        for (op, alg, why) in [
+            ("generate_key", "Ed25519", "inside a hybrid"),
+            ("generate_key", "X25519", "inside a hybrid"),
+            ("generate_key", "RSA-4096", "inside a hybrid"),
+            ("generate_key", "XCHACHA20", "inside a hybrid"),
+            ("generate_key", "SLH-DSA-SHA2-128s", "below the minimum"),
+            ("generate_key", "MD5", "not in the algorithm registry"),
+            ("digest", "HMAC-SHA256", "not a hash"),
+            ("sign", "ML-KEM-768", "not a signature"),
+        ] {
+            let e = call(
+                &core,
+                op,
+                &json!({"algorithm": alg, "data_b64": "", "private_key_b64": "",
+                "message_b64": ""}),
+            )
+            .unwrap_err();
+            assert_eq!(e.reason, "algorithm_not_served", "{alg}");
+            assert!(e.message.contains(why), "{alg}: {}", e.message);
+        }
     }
 
     #[test]

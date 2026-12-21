@@ -340,8 +340,10 @@ pub unsafe extern "C" fn pqca_core_close(core: *mut PqcaCore) {
     }));
 }
 
-/// Runs a core operation (`import_field_keys`, `release_keys`, `protect_field`, `open_field`,
-/// `blind_indexes`, `protect_log_field`, `open_log_field`). The handle may be used from several
+/// Runs a core operation: sans-I/O (`import_field_keys`, `release_keys`, `protect_field`,
+/// `open_field`, `blind_indexes`, `protect_log_field`, `open_log_field`) or provider form
+/// (`random_bytes`, `generate_key`, `digest`, `mac`, `mac_verify`, `encrypt`, `decrypt`,
+/// `kem_encapsulate`, `kem_decapsulate`, `sign`, `verify`). The handle may be used from several
 /// threads at once. On success `*response_json` receives the response.
 ///
 /// # Safety

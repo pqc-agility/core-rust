@@ -398,5 +398,26 @@ class SansIoCore(unittest.TestCase):
             self.assertEqual(e.exception.reason, "key_not_found")
 
 
+class ProviderForm(unittest.TestCase):
+    """Single primitives through the core handle (for a native backend running auto)."""
+
+    def test_kem_signature_mac_digest(self):
+        with Core({"config_version": 1, "profile": "development"}) as core:
+            sk, pk = core.generate_key("X25519MLKEM768")
+            ct, ss = core.kem_encapsulate("X25519MLKEM768", pk)
+            self.assertEqual(core.kem_decapsulate("X25519MLKEM768", sk, ct), ss)
+            self.assertEqual(len(ss), 64)
+            sk, pk = core.generate_key("MLDSA65-Ed25519-SHA512")
+            sig = core.sign("MLDSA65-Ed25519-SHA512", sk, b"message")
+            self.assertTrue(core.verify("MLDSA65-Ed25519-SHA512", pk, b"message", sig))
+            self.assertFalse(core.verify("MLDSA65-Ed25519-SHA512", pk, b"other", sig))
+            self.assertEqual(len(core.mac("HMAC-SHA512", secrets.token_bytes(64), b"d")), 64)
+            self.assertEqual(core.digest("SHA-256", b"abc").hex()[:8], "ba7816bf")
+            self.assertEqual(len(core.random_bytes(16)), 16)
+            with self.assertRaises(PqcaError) as e:
+                core.generate_key("Ed25519")
+            self.assertEqual(e.exception.reason, "algorithm_not_served")
+
+
 if __name__ == "__main__":
     unittest.main()
