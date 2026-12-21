@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/pqc-agility-adapter-conformance"
 keywords = ["post-quantum", "conformance", "testing", "cryptography", "pqc"]
