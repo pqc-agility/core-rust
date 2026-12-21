@@ -105,3 +105,5 @@ Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 [Apache License 2.0](LICENSE).
+
+Built by a person with AI: see [who is behind it](https://pqcagility.dev/about/#who-is-behind-it).
