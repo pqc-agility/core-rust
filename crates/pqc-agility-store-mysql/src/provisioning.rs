@@ -1897,7 +1897,10 @@ impl MySqlProvisioning {
         let k = &self.k;
         let mut conn = self.pool.get_conn().map_err(dbe)?;
         let timestamp: String = conn
-            .query_first("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ')")
+            .exec_first(
+                "SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ')",
+                (),
+            )
             .map_err(dbe)?
             .ok_or(ProvisioningError::Store("server time".into()))?;
         // One statement, so the document shows one consistent state of the keys.
