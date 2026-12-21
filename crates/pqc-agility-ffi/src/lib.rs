@@ -581,7 +581,26 @@ impl Deployment {
                 None => None,
             };
         let mut cfg = pqc_agility_store_postgres::PgConfig::from_env(&self.database_prefix)?;
+        self.check_database_tls(cfg.require_tls)?;
         cfg.credentials = credentials;
+        Ok(cfg)
+    }
+
+    /// The production profile always connects to the database over verified TLS.
+    fn check_database_tls(&self, require_tls: bool) -> FfiResult<()> {
+        if !self.development && !require_tls {
+            return Err(FfiError::config(format!(
+                "database ({}): REQUIRE_TLS=false is refused in the production profile",
+                self.database_prefix
+            )));
+        }
+        Ok(())
+    }
+
+    /// MySQL / MariaDB settings, with the production TLS rule.
+    fn mysql_config(&self) -> FfiResult<pqc_agility_store_mysql::MySqlConfig> {
+        let cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&self.database_prefix)?;
+        self.check_database_tls(cfg.require_tls)?;
         Ok(cfg)
     }
 
@@ -727,7 +746,7 @@ impl EngineHandle {
         let ttl = d.key_ttl_seconds;
         let chain = d.chain()?;
         let external = d.external_store(&chain)?;
-        let (kind, prefix) = (d.database, d.database_prefix.clone());
+        let kind = d.database;
         type Ports = (
             Arc<dyn KeyMetadataRepository>,
             Arc<dyn SecretKeyStore>,
@@ -750,7 +769,7 @@ impl EngineHandle {
             )?);
             (store.clone(), secrets, store)
         } else {
-            let cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&prefix)?;
+            let cfg = d.mysql_config()?;
             let pool = cfg.pool()?;
             let secrets: Arc<dyn SecretKeyStore> = match (&external, &d.secrets) {
                 (Some((reader, _)), _) => reader.clone(),
@@ -890,7 +909,7 @@ impl ProvisioningHandle {
             inventory_window_days: cfg(opt_u32(&p, "inventory_window_days"))?.unwrap_or(7),
         };
         let external = d.external_store(&chain)?;
-        let (kind, prefix) = (d.database, d.database_prefix.clone());
+        let kind = d.database;
         let inner = if kind == DatabaseKind::Postgres {
             use pqc_agility_store_postgres as pg;
             let cfg = d.pg_config()?;
@@ -912,7 +931,7 @@ impl ProvisioningHandle {
             )?)
         } else {
             use pqc_agility_store_mysql as my;
-            let cfg = my::MySqlConfig::from_env(&prefix)?;
+            let cfg = d.mysql_config()?;
             let pool = cfg.pool()?;
             let writer: Arc<dyn SecretKeyWriter> = match (&external, &d.secrets) {
                 (Some((_, writer)), _) => writer.clone(),

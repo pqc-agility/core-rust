@@ -73,6 +73,7 @@ class WithoutDatabase(unittest.TestCase):
 
 
 HOST = os.environ.get("PQCA_TEST_PG_HOST")
+PG_CA = os.environ.get("PQCA_TEST_PG_CA_FILE")
 AWS_SM = os.environ.get("PQCA_TEST_AWS_SM_ENDPOINT")
 PORT = os.environ.get("PQCA_TEST_PG_PORT")
 
@@ -87,9 +88,13 @@ def role_env(prefix: str, user: str, password: str) -> None:
             f"{prefix}_PASSWORD": password,
             f"{prefix}_ACTOR_ID": ACTOR_ID,
             f"{prefix}_APP_SCHEMA": "app_service_example",
-            f"{prefix}_REQUIRE_TLS": "false",  # disposable test server
         }
     )
+    # Verified TLS when the test server has a certificate (required by the production profile).
+    if PG_CA:
+        os.environ.update({f"{prefix}_REQUIRE_TLS": "true", f"{prefix}_CA_FILE": PG_CA})
+    else:
+        os.environ[f"{prefix}_REQUIRE_TLS"] = "false"
 
 
 def config(prefix: str, required=None, **extra) -> dict:
@@ -198,7 +203,7 @@ VAULT_CA = os.environ.get("PQCA_TEST_VAULT_CA_FILE")
 
 
 @unittest.skipUnless(
-    HOST and PORT and VAULT_ADDR and VAULT_TOKEN and VAULT_CA,
+    HOST and PORT and PG_CA and VAULT_ADDR and VAULT_TOKEN and VAULT_CA,
     "PostgreSQL and a TLS-enabled OpenBao or Vault (PQCA_TEST_VAULT_TLS_ADDR, _TOKEN, _CA_FILE) not set",
 )
 class ProductionProfileWithVaultKv(unittest.TestCase):
@@ -222,6 +227,13 @@ class ProductionProfileWithVaultKv(unittest.TestCase):
         with self.assertRaises(PqcaError) as e:
             Engine(dict(config("PQCA_PY_RT", service_name=service), profile="production"))
         self.assertIn("development", e.exception.message)
+
+        # A database connection without TLS is refused in production.
+        os.environ["PQCA_PY_RT_REQUIRE_TLS"] = "false"
+        with self.assertRaises(PqcaError) as e:
+            Engine(production("PQCA_PY_RT", service_name=service))
+        self.assertIn("REQUIRE_TLS", e.exception.message)
+        os.environ["PQCA_PY_RT_REQUIRE_TLS"] = "true"
 
         with Provisioning(production("PQCA_PY_POL")) as admin:
             admin.assign_profile("NIST_FIPS", "2026-01-01", actor(), org_id=org)
@@ -249,7 +261,7 @@ class ProductionProfileWithVaultKv(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    HOST and PORT and VAULT_ADDR and VAULT_TOKEN and VAULT_CA,
+    HOST and PORT and PG_CA and VAULT_ADDR and VAULT_TOKEN and VAULT_CA,
     "PostgreSQL and OpenBao with the database secrets engine not set",
 )
 class ProductionProfileWithDynamicDatabaseUsers(unittest.TestCase):
