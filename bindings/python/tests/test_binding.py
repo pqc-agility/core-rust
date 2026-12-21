@@ -507,5 +507,65 @@ class SansIoFiles(unittest.TestCase):
                 core.open_file(keys, _io.BytesIO(bytes(obj)), _io.BytesIO())
 
 
+@unittest.skipUnless(HOST and PORT, "PQCA_TEST_PG_HOST / PQCA_TEST_PG_PORT not set")
+class EngineModeCAndWire(unittest.TestCase):
+    """Mode C subject fields and wire envelopes through the engine form (Rust adapters do the I/O)."""
+
+    def test_subject_fields_and_wire_between_two_organizations(self):
+        role_env("PQCA_PY_WPROV", "pqca_prov", "prov-test-only")
+        role_env("PQCA_PY_WRT", "pqca_rt", "rt-test-only")
+        sender, receiver, service = uuid7(), uuid7(), f"py-w-{uuid7()[24:]}"
+        with Provisioning(config("PQCA_PY_WPROV")) as prov:
+            prov.add_key_version("py-subj", actor(), org_id=sender, subject_kek=True)
+            prov.upsert_field_policy(
+                actor(), service_name=service, table_name="patients", column_name="diagnosis",
+                classification="sensitive", key_label="py-subj", data_subject_scope=True,
+            )
+            prov.add_key_version("py-out", actor(), org_id=sender)
+            prov.add_key_version("py-in", actor(), org_id=receiver, kem_algorithm="ML-KEM-768")
+
+        with Engine(config("PQCA_PY_WRT", service_name=service)) as engine:
+            # Mode C: a per-subject key, verified before it is unwrapped.
+            row, subject = [uuid7()], uuid7()
+            v = engine.protect_subject_field("patients", "diagnosis", row, b"flu", subject, org_id=sender)
+            self.assertEqual(engine.open_subject_field("patients", "diagnosis", row, v, subject), b"flu")
+            with self.assertRaises(PqcaError):
+                engine.open_subject_field("patients", "diagnosis", row, v, uuid7())
+
+            # Each organization publishes its public keys and registers the other as a counterparty.
+            sign_pub = engine.public_keys("py-out", 1, org_id=sender)
+            kem_pub = engine.public_keys("py-in", 1, org_id=receiver)
+            self.assertIsNotNone(sign_pub["signature"])
+            self.assertEqual(kem_pub["encryption"]["kem_algorithm"], "ML-KEM-768")
+
+        with Provisioning(config("PQCA_PY_WPROV")) as prov:
+            to_receiver = prov.register_counterparty(receiver, "Receiver Bank", actor(), org_id=sender)
+            prov.import_counterparty_keys(to_receiver, "py-in", 1, actor(), encryption=kem_pub["encryption"])
+            prov.upsert_wire_channel_policy(
+                actor(), org_id=sender, counterparty_id=to_receiver, channel="b2b", direction="outbound",
+                signer_key_label="py-out", recipient_key_label="py-in", replay_window_seconds=300,
+            )
+            from_sender = prov.register_counterparty(sender, "Sender Bank", actor(), org_id=receiver)
+            prov.import_counterparty_keys(from_sender, "py-out", 1, actor(), signature=sign_pub["signature"])
+            prov.upsert_wire_channel_policy(
+                actor(), org_id=receiver, counterparty_id=from_sender, channel="b2b", direction="inbound",
+                signer_key_label="py-out", recipient_key_label="py-in", replay_window_seconds=300,
+            )
+
+        with Engine(config("PQCA_PY_WRT", service_name=service)) as engine:
+            message_id = uuid7()
+            env = engine.seal_wire("b2b", sender, b'{"amount":"10.00"}', counterparty_id=to_receiver,
+                                   message_id=message_id, endpoint="POST /v1/payments")
+            opened = engine.open_wire(env, "b2b", receiver, endpoint="POST /v1/payments")
+            self.assertEqual(opened["payload"], b'{"amount":"10.00"}')
+            self.assertEqual((opened["sender_org_id"], opened["message_id"]), (sender, message_id))
+            with self.assertRaises(PqcaError) as e:
+                engine.open_wire(env, "b2b", receiver, endpoint="POST /v1/payments")
+            self.assertEqual(e.exception.reason, "replay_detected")
+            with self.assertRaises(PqcaError) as e:
+                engine.open_wire(env, "b2b", receiver, endpoint="POST /v1/refunds")
+            self.assertEqual(e.exception.reason, "context_mismatch")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -197,6 +197,88 @@ class Engine(_Handle):
         return list(r["blind_indexes"])
 
 
+    def protect_subject_field(
+        self,
+        table: str,
+        column: str,
+        record_pk: Sequence[str],
+        plaintext: bytes,
+        data_subject_id: str,
+        org_id: Optional[str] = None,
+        row_version: Optional[int] = None,
+    ) -> dict:
+        """Mode C: encrypts with the data subject's key (created on first use, wrapped by the
+        configured key-encryption key) and signs with the purpose key version."""
+        return self.call(
+            "protect_subject_field",
+            {"table": table, "column": column, "record_pk": list(record_pk), "row_version": row_version,
+             "org_id": org_id, "data_subject_id": data_subject_id,
+             "plaintext_b64": base64.b64encode(plaintext).decode("ascii")},
+        )
+
+    def open_subject_field(
+        self,
+        table: str,
+        column: str,
+        record_pk: Sequence[str],
+        value: dict,
+        data_subject_id: str,
+        row_version: Optional[int] = None,
+    ) -> bytes:
+        """Mode C: verifies, then unwraps the subject key and decrypts. Fails with
+        ``subject_erased`` once the data subject is erased."""
+        r = self.call(
+            "open_subject_field",
+            {"table": table, "column": column, "record_pk": list(record_pk), "row_version": row_version,
+             "value": value, "data_subject_id": data_subject_id},
+        )
+        return base64.b64decode(r["plaintext_b64"])
+
+    def seal_wire(
+        self,
+        channel: str,
+        org_id: str,
+        payload: bytes,
+        counterparty_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        session_id: Optional[str] = None,
+        stream_id: Optional[int] = None,
+        sequence: Optional[int] = None,
+        internal_receiver_org_id: Optional[str] = None,
+    ) -> str:
+        """Seals an outbound message under the channel policy; returns the envelope JSON text."""
+        return self.call(
+            "seal_wire",
+            {"channel": channel, "org_id": org_id, "counterparty_id": counterparty_id,
+             "internal_receiver_org_id": internal_receiver_org_id, "message_id": message_id,
+             "endpoint": endpoint, "session_id": session_id,
+             "stream_id": None if stream_id is None else str(stream_id),
+             "sequence": None if sequence is None else str(sequence),
+             "payload_b64": base64.b64encode(payload).decode("ascii")},
+        )["envelope"]
+
+    def open_wire(self, envelope: str, channel: str, org_id: str, endpoint: Optional[str] = None) -> dict:
+        """Opens an inbound envelope (Section 9.5 receiver order; replay state recorded only on
+        success). Returns ``sender_org_id``, ``message_id``, ``sequence``, and ``payload``."""
+        r = self.call("open_wire", {"envelope": envelope, "channel": channel, "org_id": org_id,
+                                    "endpoint": endpoint})
+        r["payload"] = base64.b64decode(r.pop("payload_b64"))
+        return r
+
+    def public_keys(self, key_label: str, key_version: int, org_id: Optional[str] = None) -> dict:
+        """This organization's public keys of a key version, to give to partners."""
+        return self.call("public_keys", {"org_id": org_id, "key_label": key_label, "key_version": key_version})
+
+    def invalidate_counterparty(self, counterparty_id: str) -> None:
+        """Drops cached records and keys of a counterparty."""
+        self.call("invalidate_counterparty", {"counterparty_id": counterparty_id})
+
+    def clear_wire_cache(self) -> None:
+        """Drops every cached wire record and key."""
+        self.call("clear_wire_cache", {})
+
+
 class Provisioning(_Handle):
     """The provisioning service (provisioning or policy administration credential)."""
 
@@ -247,6 +329,44 @@ class Provisioning(_Handle):
                 "actor": actor.to_json(),
             },
         )
+
+    def register_counterparty(
+        self, partner_org_id: str, display_name: str, actor: Actor, org_id: Optional[str] = None
+    ) -> str:
+        """Registers a partner organization; returns its ``counterparty_id``."""
+        return self.call(
+            "register_counterparty",
+            {"org_id": org_id, "partner_org_id": partner_org_id, "display_name": display_name,
+             "actor": actor.to_json()},
+        )["counterparty_id"]
+
+    def set_counterparty_status(self, counterparty_id: str, status: str, reason: str, actor: Actor) -> None:
+        """Suspends, reactivates, or offboards a counterparty."""
+        self.call("set_counterparty_status", {"counterparty_id": counterparty_id, "status": status,
+                                              "reason": reason, "actor": actor.to_json()})
+
+    def import_counterparty_keys(
+        self,
+        counterparty_id: str,
+        key_label: str,
+        key_version: int,
+        actor: Actor,
+        encryption: Optional[dict] = None,
+        signature: Optional[dict] = None,
+    ) -> None:
+        """Registers a partner's public keys: ``encryption`` (``cipher``, ``kem_algorithm``,
+        ``public_key_b64``) and/or ``signature`` (``algorithm``, ``public_key_b64``), as
+        :meth:`Engine.public_keys` returns them."""
+        self.call(
+            "import_counterparty_keys",
+            {"counterparty_id": counterparty_id, "key_label": key_label, "key_version": key_version,
+             "encryption": encryption, "signature": signature, "actor": actor.to_json()},
+        )
+
+    def upsert_wire_channel_policy(self, actor: Actor, **policy: Any) -> None:
+        """Inserts or updates a wire channel policy (``org_id``, ``counterparty_id``, ``channel``,
+        ``direction``, ``signer_key_label``, ``recipient_key_label``, ``replay_window_seconds``)."""
+        self.call("upsert_wire_channel_policy", dict(policy, actor=actor.to_json()))
 
     def upsert_field_policy(self, actor: Actor, **policy: Any) -> None:
         """Inserts or updates a field policy (``service_name``, ``table_name``, ``column_name``,

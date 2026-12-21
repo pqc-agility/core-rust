@@ -1529,6 +1529,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "pqc-agility-core",
+ "pqc-agility-keywrap-awskms",
+ "pqc-agility-keywrap-transit",
  "pqc-agility-provider-aws-lc",
  "pqc-agility-provider-rustcrypto",
  "pqc-agility-secrets-aws",

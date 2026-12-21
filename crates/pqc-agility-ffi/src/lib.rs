@@ -22,7 +22,7 @@ use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};
 use pqc_agility_core::engine::{
     Engine, FieldPolicyRepository, KeyMetadataRepository, SecretKeyStore, SecretKeyWriter,
-    StoreError, SystemClock,
+    StoreError, SubjectPorts, SystemClock, WirePorts,
 };
 use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::provisioning::{
@@ -418,6 +418,57 @@ impl CryptoSettings {
     }
 }
 
+/// A store adapter that implements the Mode C and wire ports (PostgreSQL and MySQL stores).
+trait StorePorts: Send + Sync {
+    fn subject_keys(
+        self: Arc<Self>,
+    ) -> Arc<dyn pqc_agility_core::subject::DataSubjectKeyRepository>;
+    fn counterparties(self: Arc<Self>)
+    -> Arc<dyn pqc_agility_core::engine::CounterpartyRepository>;
+    fn wire_policies(
+        self: Arc<Self>,
+    ) -> Arc<dyn pqc_agility_core::engine::WireChannelPolicyRepository>;
+    fn replay(self: Arc<Self>) -> Arc<dyn pqc_agility_core::engine::ReplayGuardStore>;
+}
+
+macro_rules! store_ports {
+    ($t:ty) => {
+        impl StorePorts for $t {
+            fn subject_keys(
+                self: Arc<Self>,
+            ) -> Arc<dyn pqc_agility_core::subject::DataSubjectKeyRepository> {
+                self
+            }
+            fn counterparties(
+                self: Arc<Self>,
+            ) -> Arc<dyn pqc_agility_core::engine::CounterpartyRepository> {
+                self
+            }
+            fn wire_policies(
+                self: Arc<Self>,
+            ) -> Arc<dyn pqc_agility_core::engine::WireChannelPolicyRepository> {
+                self
+            }
+            fn replay(self: Arc<Self>) -> Arc<dyn pqc_agility_core::engine::ReplayGuardStore> {
+                self
+            }
+        }
+    };
+}
+store_ports!(pqc_agility_store_postgres::PgStore);
+store_ports!(pqc_agility_store_mysql::MySqlStore);
+
+/// Key-encryption keys for Mode C subject keys.
+#[derive(Debug, Clone)]
+enum KeyWrapping {
+    /// KEK from the secrets store, used in process.
+    Local,
+    /// Vault / OpenBao Transit (`env_prefix`).
+    VaultTransit(String),
+    /// AWS KMS (`env_prefix`).
+    AwsKms(String),
+}
+
 /// The deployment configuration (`spec/interfaces/schemas/deployment-config-v1.schema.json`),
 /// checked strictly: unknown keys are refused, and options this build does not provide are
 /// refused by name rather than ignored.
@@ -431,6 +482,7 @@ struct Deployment {
     /// `vault_dynamic`: (env_prefix, mount, role) of the database secrets engine.
     database_credentials: Option<(String, String, String)>,
     secrets: Secrets,
+    key_wrapping: KeyWrapping,
     key_ttl_seconds: u64,
     provisioning: Value,
 }
@@ -578,16 +630,25 @@ impl Deployment {
         };
 
         let kw = c.get("key_wrapping").cloned().unwrap_or(Value::Null);
-        if !kw.is_null() {
+        let key_wrapping = if kw.is_null() {
+            KeyWrapping::Local
+        } else {
             match cfg(str_field(&kw, "kind"))? {
-                "local" => only_keys(&kw, "key_wrapping", &["kind"])?,
-                other => {
-                    return Err(FfiError::config(format!(
-                        "key_wrapping.kind {other} is not available in this build"
-                    )));
+                "local" => {
+                    only_keys(&kw, "key_wrapping", &["kind"])?;
+                    KeyWrapping::Local
                 }
+                "vault_transit" => {
+                    only_keys(&kw, "key_wrapping", &["kind", "env_prefix"])?;
+                    KeyWrapping::VaultTransit(env_prefix(&kw, "key_wrapping")?)
+                }
+                "aws_kms" => {
+                    only_keys(&kw, "key_wrapping", &["kind", "env_prefix"])?;
+                    KeyWrapping::AwsKms(env_prefix(&kw, "key_wrapping")?)
+                }
+                other => return Err(FfiError::config(format!("key_wrapping.kind {other}"))),
             }
-        }
+        };
 
         let cache = c.get("cache").cloned().unwrap_or(Value::Null);
         only_keys(&cache, "cache", &["key_ttl_seconds"])?;
@@ -618,9 +679,63 @@ impl Deployment {
             database_prefix,
             database_credentials,
             secrets,
+            key_wrapping,
             key_ttl_seconds,
             provisioning,
         })
+    }
+
+    /// The key-encryption-key adapter for Mode C subject keys when it is a key service (Transit
+    /// or KMS); `None` for local wrapping, which needs the secrets store. Built before any
+    /// database connection, so its configuration errors are reported first.
+    fn remote_key_wrapper(
+        &self,
+        chain: &Arc<ProviderChain>,
+    ) -> FfiResult<Option<Arc<dyn pqc_agility_core::subject::KeyWrapper>>> {
+        Ok(Some(match &self.key_wrapping {
+            KeyWrapping::Local => return Ok(None),
+            KeyWrapping::VaultTransit(prefix) => {
+                let vault = |e: pqc_agility_secrets_vault::VaultError| {
+                    FfiError::config(format!("key_wrapping ({prefix}): {e}"))
+                };
+                let server =
+                    pqc_agility_secrets_vault::VaultConfig::from_env(prefix).map_err(vault)?;
+                if !self.development && server.allow_plain_http {
+                    return Err(FfiError::config(
+                        "key_wrapping: plain HTTP is refused in the production profile",
+                    ));
+                }
+                let token = pqc_agility_secrets_vault::token_from_env(prefix).map_err(vault)?;
+                Arc::new(
+                    pqc_agility_keywrap_transit::TransitKeyWrapper::new(
+                        &server,
+                        token,
+                        chain.clone(),
+                    )
+                    .map_err(|e| FfiError::config(format!("key_wrapping ({prefix}): {e}")))?,
+                )
+            }
+            KeyWrapping::AwsKms(prefix) => {
+                let kms = |e: pqc_agility_keywrap_awskms::AwsKmsError| {
+                    FfiError::config(format!("key_wrapping ({prefix}): {e}"))
+                };
+                let c = pqc_agility_keywrap_awskms::AwsKmsConfig::from_env(prefix)
+                    .map_err(|e| FfiError::config(format!("key_wrapping ({prefix}): {e}")))?;
+                if !self.development && c.allow_plain_http {
+                    return Err(FfiError::config(
+                        "key_wrapping: plain HTTP is refused in the production profile",
+                    ));
+                }
+                Arc::new(
+                    pqc_agility_keywrap_awskms::AwsKmsKeyWrapper::new(
+                        &c,
+                        Arc::new(pqc_agility_keywrap_awskms::EnvCredentials),
+                        chain.clone(),
+                    )
+                    .map_err(kms)?,
+                )
+            }
+        }))
     }
 
     /// Dynamic database credentials (`vault_dynamic`), when configured.
@@ -789,8 +904,33 @@ impl EngineHandle {
             Arc<dyn KeyMetadataRepository>,
             Arc<dyn SecretKeyStore>,
             Arc<dyn FieldPolicyRepository>,
+            SubjectPorts,
+            WirePorts,
         );
-        let (metadata, secrets, policies): Ports = if kind == DatabaseKind::Postgres {
+        let remote_wrapper = d.remote_key_wrapper(&chain)?;
+        let ports = |store: Arc<dyn StorePorts>,
+                     secrets: &Arc<dyn SecretKeyStore>|
+         -> FfiResult<_> {
+            let wrapper: Arc<dyn pqc_agility_core::subject::KeyWrapper> = match &remote_wrapper {
+                Some(w) => w.clone(),
+                None => Arc::new(pqc_agility_core::subject::LocalKeyWrapper::new(
+                    chain.clone(),
+                    secrets.clone(),
+                )),
+            };
+            let subject = SubjectPorts {
+                keys: store.clone().subject_keys(),
+                wrapper,
+            };
+            let wire = WirePorts {
+                counterparties: store.clone().counterparties(),
+                policies: store.clone().wire_policies(),
+                replay: store.replay(),
+            };
+            Ok((subject, wire))
+        };
+        let (metadata, secrets, policies, subject, wire): Ports = if kind == DatabaseKind::Postgres
+        {
             let cfg = d.pg_config()?;
             let pool = cfg.pool()?;
             let secrets: Arc<dyn SecretKeyStore> = match (&external, &d.secrets) {
@@ -805,7 +945,8 @@ impl EngineHandle {
                 &cfg,
                 secrets.clone(),
             )?);
-            (store.clone(), secrets, store)
+            let (subject, wire) = ports(store.clone(), &secrets)?;
+            (store.clone(), secrets, store, subject, wire)
         } else {
             let cfg = d.mysql_config()?;
             let pool = cfg.pool()?;
@@ -821,18 +962,22 @@ impl EngineHandle {
                 &cfg,
                 secrets.clone(),
             ));
-            (store.clone(), secrets, store)
+            let (subject, wire) = ports(store.clone(), &secrets)?;
+            (store.clone(), secrets, store, subject, wire)
         };
+        let chain_for_engine = chain.clone();
         Ok(Self {
             engine: Engine::new(
                 &service,
-                chain,
+                chain_for_engine,
                 metadata,
                 secrets,
                 policies,
                 Arc::new(SystemClock),
                 ttl,
-            ),
+            )
+            .with_data_subjects(subject)
+            .with_wire(wire),
         })
     }
 
@@ -871,6 +1016,118 @@ impl EngineHandle {
                     "{{\"plaintext_b64\":\"{}\"}}",
                     encoded.as_str()
                 )));
+            }
+            "protect_subject_field" => {
+                let ctx = field_context(req)?;
+                let plaintext = Zeroizing::new(
+                    B64.decode(str_field(req, "plaintext_b64")?)
+                        .map_err(|_| FfiError::request("plaintext_b64 is not Base64"))?,
+                );
+                let v = self.engine.protect_subject_field(
+                    &ctx,
+                    &plaintext,
+                    str_field(req, "data_subject_id")?,
+                    opt_str(req, "org_id")?,
+                )?;
+                stored_to_json(&self.engine.to_stored(&v)?).to_string()
+            }
+            "open_subject_field" => {
+                let ctx = field_context(req)?;
+                let stored = stored_from_json(
+                    req.get("value")
+                        .ok_or_else(|| FfiError::request("value is required"))?,
+                )?;
+                let pv = self.engine.from_stored(&stored)?;
+                let plaintext = self.engine.open_subject_field(
+                    &ctx,
+                    &pv,
+                    str_field(req, "data_subject_id")?,
+                )?;
+                let encoded = Zeroizing::new(B64.encode(plaintext.as_slice()));
+                return Ok(Zeroizing::new(format!(
+                    "{{\"plaintext_b64\":\"{}\"}}",
+                    encoded.as_str()
+                )));
+            }
+            "seal_wire" => {
+                let payload = Zeroizing::new(
+                    B64.decode(str_field(req, "payload_b64")?)
+                        .map_err(|_| FfiError::request("payload_b64 is not Base64"))?,
+                );
+                let own = |k: &str| opt_str(req, k).map(|o| o.map(str::to_owned));
+                let send = pqc_agility_core::engine::WireSendRequest {
+                    channel: core_form::channel(str_field(req, "channel")?)?,
+                    org_id: str_field(req, "org_id")?.to_owned(),
+                    counterparty_id: own("counterparty_id")?,
+                    internal_receiver_org_id: own("internal_receiver_org_id")?,
+                    message_id: own("message_id")?,
+                    endpoint: own("endpoint")?,
+                    session_id: own("session_id")?,
+                    stream_id: core_form::opt_u64_any(req, "stream_id")?,
+                    sequence: core_form::opt_u64_any(req, "sequence")?,
+                };
+                json!({ "envelope": self.engine.seal_wire(&send, &payload)? }).to_string()
+            }
+            "open_wire" => {
+                let rx = pqc_agility_core::engine::WireReceiveContext {
+                    channel: core_form::channel(str_field(req, "channel")?)?,
+                    org_id: str_field(req, "org_id")?.to_owned(),
+                    endpoint: opt_str(req, "endpoint")?.map(str::to_owned),
+                };
+                let o = self.engine.open_wire(str_field(req, "envelope")?, &rx)?;
+                let encoded = Zeroizing::new(B64.encode(o.payload.as_slice()));
+                let head = json!({
+                    "sender_org_id": o.sender_org_id,
+                    "message_id": o.message_id,
+                    "sequence": o.sequence.map(|v| v.to_string()),
+                })
+                .to_string();
+                let head = head.strip_suffix('}').unwrap_or(&head);
+                return Ok(Zeroizing::new(format!(
+                    "{head},\"payload_b64\":\"{}\"}}",
+                    encoded.as_str()
+                )));
+            }
+            "public_keys" => {
+                let b = Binding {
+                    org_id: opt_str(req, "org_id")?.map(str::to_owned),
+                    key_label: str_field(req, "key_label")?.to_owned(),
+                    key_version: u32_field(req, "key_version")?,
+                };
+                let keys = self.engine.resolve_keys(&b)?;
+                let encryption = match &keys.encryption.mode {
+                    pqc_agility_core::crypto_core::EncryptionMode::Kem {
+                        algorithm,
+                        public_key,
+                        ..
+                    } => json!({
+                        "cipher": keys.encryption.cipher,
+                        "kem_algorithm": algorithm,
+                        "public_key_b64": B64.encode(public_key),
+                    }),
+                    pqc_agility_core::crypto_core::EncryptionMode::Symmetric(_) => Value::Null,
+                };
+                let signature = keys.authentication.public_key.as_ref().map(|pk| {
+                    json!({
+                        "algorithm": keys.authentication.algorithm,
+                        "public_key_b64": B64.encode(pk),
+                    })
+                });
+                json!({
+                    "binding": binding_json(&b),
+                    "encryption": encryption,
+                    "signature": signature,
+                })
+                .to_string()
+            }
+            "invalidate_counterparty" => {
+                self.engine
+                    .invalidate_counterparty(str_field(req, "counterparty_id")?);
+                "{}".to_owned()
+            }
+            "clear_wire_cache" => {
+                self.engine.clear_wire_cache();
+                "{}".to_owned()
             }
             "blind_index_query" => {
                 let values = self.engine.blind_index_query_values(
@@ -1025,6 +1282,72 @@ impl ProvisioningHandle {
                 let reason = str_field(&req, "reason")?;
                 let a = actor(&req)?;
                 both!(self, p => p.change_key_status(&b, status, reason, &a))?;
+                "{}".to_owned()
+            }
+            "register_counterparty" => {
+                let a = actor(&req)?;
+                let id = both!(self, p => p.register_counterparty(
+                    opt_str(&req, "org_id")?,
+                    str_field(&req, "partner_org_id")?,
+                    str_field(&req, "display_name")?,
+                    &a,
+                ))?;
+                json!({ "counterparty_id": id }).to_string()
+            }
+            "set_counterparty_status" => {
+                let a = actor(&req)?;
+                both!(self, p => p.set_counterparty_status(
+                    str_field(&req, "counterparty_id")?,
+                    str_field(&req, "status")?,
+                    str_field(&req, "reason")?,
+                    &a,
+                ))?;
+                "{}".to_owned()
+            }
+            "import_counterparty_keys" => {
+                let b64 = |v: &Value, k: &str| -> FfiResult<Vec<u8>> {
+                    B64.decode(str_field(v, k)?)
+                        .map_err(|_| FfiError::request(format!("{k} is not Base64")))
+                };
+                let encryption = match req.get("encryption").filter(|v| !v.is_null()) {
+                    Some(e) => Some((
+                        str_field(e, "cipher")?.to_owned(),
+                        str_field(e, "kem_algorithm")?.to_owned(),
+                        b64(e, "public_key_b64")?,
+                    )),
+                    None => None,
+                };
+                let signature = match req.get("signature").filter(|v| !v.is_null()) {
+                    Some(sg) => Some((
+                        str_field(sg, "algorithm")?.to_owned(),
+                        b64(sg, "public_key_b64")?,
+                    )),
+                    None => None,
+                };
+                let r = pqc_agility_core::provisioning::CounterpartyKeyImport {
+                    counterparty_id: str_field(&req, "counterparty_id")?.to_owned(),
+                    key_label: str_field(&req, "key_label")?.to_owned(),
+                    key_version: u32_field(&req, "key_version")?,
+                    encryption,
+                    signature,
+                };
+                let a = actor(&req)?;
+                both!(self, p => p.import_counterparty_keys(&r, &a))?;
+                "{}".to_owned()
+            }
+            "upsert_wire_channel_policy" => {
+                let spec = pqc_agility_core::provisioning::WirePolicySpec {
+                    org_id: opt_str(&req, "org_id")?.map(str::to_owned),
+                    counterparty_id: opt_str(&req, "counterparty_id")?.map(str::to_owned),
+                    channel: str_field(&req, "channel")?.to_owned(),
+                    direction: str_field(&req, "direction")?.to_owned(),
+                    signer_key_label: str_field(&req, "signer_key_label")?.to_owned(),
+                    recipient_key_label: str_field(&req, "recipient_key_label")?.to_owned(),
+                    replay_window_seconds: opt_u32(&req, "replay_window_seconds")?.unwrap_or(300),
+                    enabled: bool_field(&req, "enabled", true)?,
+                };
+                let a = actor(&req)?;
+                both!(self, p => p.upsert_wire_channel_policy(&spec, &a))?;
                 "{}".to_owned()
             }
             "upsert_field_policy" => {
@@ -1213,8 +1536,19 @@ mod tests {
             "secrets.mount",
         );
         refused(
-            &|c| c["key_wrapping"] = json!({"kind": "aws_kms", "env_prefix": "PQCA_KMS"}),
-            "not available",
+            &|c| c["key_wrapping"] = json!({"kind": "aws_kms", "env_prefix": "PQCA_FFI_UNSET_KMS"}),
+            "REGION is required",
+        );
+        refused(
+            &|c| {
+                c["key_wrapping"] =
+                    json!({"kind": "vault_transit", "env_prefix": "PQCA_FFI_UNSET_TRANSIT"})
+            },
+            "ADDR is required",
+        );
+        refused(
+            &|c| c["key_wrapping"] = json!({"kind": "hsm"}),
+            "key_wrapping.kind hsm",
         );
         refused(
             &|c| c["cache"] = json!({"key_ttl_seconds": 100_000}),

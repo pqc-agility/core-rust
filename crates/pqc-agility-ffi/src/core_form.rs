@@ -207,7 +207,7 @@ fn plaintext_response(p: &[u8]) -> Zeroizing<String> {
     Zeroizing::new(format!("{{\"plaintext_b64\":\"{}\"}}", encoded.as_str()))
 }
 
-fn opt_u64_any(v: &Value, key: &str) -> FfiResult<Option<u64>> {
+pub(crate) fn opt_u64_any(v: &Value, key: &str) -> FfiResult<Option<u64>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => s
@@ -221,7 +221,7 @@ fn opt_u64_any(v: &Value, key: &str) -> FfiResult<Option<u64>> {
     }
 }
 
-fn channel(s: &str) -> FfiResult<Channel> {
+pub(crate) fn channel(s: &str) -> FfiResult<Channel> {
     Ok(match s {
         "b2b" => Channel::B2b,
         "ws" => Channel::Ws,
