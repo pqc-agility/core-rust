@@ -34,6 +34,9 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 pub mod abi;
+pub mod core_form;
+
+pub use core_form::CoreHandle;
 
 /// Library version.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
@@ -118,6 +121,17 @@ fn parse(json: &str) -> FfiResult<Value> {
         return Err(FfiError::request("request too large"));
     }
     serde_json::from_str(json).map_err(|_| FfiError::request("request is not JSON"))
+}
+
+/// Wipes every string in a parsed request (requests may carry key material or plaintext).
+fn wipe_json(v: &mut Value) {
+    use zeroize::Zeroize as _;
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(a) => a.iter_mut().for_each(wipe_json),
+        Value::Object(m) => m.values_mut().for_each(wipe_json),
+        _ => {}
+    }
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> FfiResult<&'a str> {
@@ -298,58 +312,17 @@ fn kv_path(v: &Value, key: &str) -> FfiResult<Option<String>> {
     }
 }
 
-/// The deployment configuration (`spec/interfaces/schemas/deployment-config-v1.schema.json`),
-/// checked strictly: unknown keys are refused, and options this build does not provide are
-/// refused by name rather than ignored.
+/// The `crypto` section: through the C ABI the backend is the Rust core.
 #[derive(Debug, Clone)]
-struct Deployment {
-    development: bool,
-    service_name: Option<String>,
+pub(crate) struct CryptoSettings {
     core_providers: Vec<String>,
     required_algorithms: Vec<String>,
     require_validated_module: bool,
-    database: DatabaseKind,
-    database_prefix: String,
-    /// `vault_dynamic`: (env_prefix, mount, role) of the database secrets engine.
-    database_credentials: Option<(String, String, String)>,
-    secrets: Secrets,
-    key_ttl_seconds: u64,
-    provisioning: Value,
 }
 
-impl Deployment {
-    fn parse(config_json: &str) -> FfiResult<Self> {
-        let c = parse(config_json).map_err(|_| FfiError::config("config is not JSON"))?;
-        only_keys(
-            &c,
-            "config",
-            &[
-                "config_version",
-                "profile",
-                "service_name",
-                "crypto",
-                "io",
-                "database",
-                "secrets",
-                "key_wrapping",
-                "cache",
-                "provisioning",
-            ],
-        )?;
-        if c.get("config_version").and_then(Value::as_u64) != Some(1) {
-            return Err(FfiError::config("config_version must be 1"));
-        }
-        let development = match cfg(str_field(&c, "profile"))? {
-            "development" => true,
-            "production" => false,
-            _ => {
-                return Err(FfiError::config(
-                    "profile must be development or production",
-                ));
-            }
-        };
-
-        // crypto: through the C ABI the backend is the Rust core.
+impl CryptoSettings {
+    /// Reads the `crypto` section of a configuration document.
+    pub(crate) fn parse(c: &Value) -> FfiResult<Self> {
         let crypto = c.get("crypto").cloned().unwrap_or(Value::Null);
         only_keys(
             &crypto,
@@ -393,12 +366,115 @@ impl Deployment {
             return Err(FfiError::config("crypto.core_providers must not be empty"));
         }
 
+        Ok(Self {
+            core_providers,
+            required_algorithms: cfg(strings(&crypto, "required_algorithms"))?,
+            require_validated_module: cfg(bool_field(&crypto, "require_validated_module", false))?,
+        })
+    }
+
+    /// The provider chain, with the startup capability check (Section 6.1).
+    pub(crate) fn chain(&self) -> FfiResult<Arc<ProviderChain>> {
+        let mut providers: Vec<Arc<dyn CryptoProvider>> = Vec::new();
+        for n in &self.core_providers {
+            providers.push(match n.as_str() {
+                "aws-lc" => Arc::new(
+                    pqc_agility_provider_aws_lc::AwsLcProvider::new()
+                        .map_err(|_| FfiError::config("aws-lc provider unavailable"))?,
+                ),
+                "rustcrypto" => {
+                    Arc::new(pqc_agility_provider_rustcrypto::RustCryptoProvider::new())
+                }
+                "openssl" => {
+                    return Err(FfiError::config(
+                        "crypto.core_providers openssl is not available in this build",
+                    ));
+                }
+                other => {
+                    return Err(FfiError::config(format!(
+                        "crypto.core_providers: unknown provider {other}"
+                    )));
+                }
+            });
+        }
+        let chain = ProviderChain::new(providers, self.require_validated_module);
+        if !self.required_algorithms.is_empty() {
+            let refs: Vec<&str> = self
+                .required_algorithms
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let report = chain.check(&refs);
+            if !report.is_complete() {
+                let missing: Vec<&str> =
+                    report.unresolved.iter().map(|(a, _)| a.as_str()).collect();
+                return Err(FfiError::config(format!(
+                    "no installed provider serves {}",
+                    missing.join(", ")
+                )));
+            }
+        }
+        Ok(Arc::new(chain))
+    }
+}
+
+/// The deployment configuration (`spec/interfaces/schemas/deployment-config-v1.schema.json`),
+/// checked strictly: unknown keys are refused, and options this build does not provide are
+/// refused by name rather than ignored.
+#[derive(Debug, Clone)]
+struct Deployment {
+    development: bool,
+    service_name: Option<String>,
+    crypto: CryptoSettings,
+    database: DatabaseKind,
+    database_prefix: String,
+    /// `vault_dynamic`: (env_prefix, mount, role) of the database secrets engine.
+    database_credentials: Option<(String, String, String)>,
+    secrets: Secrets,
+    key_ttl_seconds: u64,
+    provisioning: Value,
+}
+
+impl Deployment {
+    fn parse(config_json: &str) -> FfiResult<Self> {
+        let c = parse(config_json).map_err(|_| FfiError::config("config is not JSON"))?;
+        only_keys(
+            &c,
+            "config",
+            &[
+                "config_version",
+                "profile",
+                "service_name",
+                "crypto",
+                "io",
+                "database",
+                "secrets",
+                "key_wrapping",
+                "cache",
+                "provisioning",
+            ],
+        )?;
+        if c.get("config_version").and_then(Value::as_u64) != Some(1) {
+            return Err(FfiError::config("config_version must be 1"));
+        }
+        let development = match cfg(str_field(&c, "profile"))? {
+            "development" => true,
+            "production" => false,
+            _ => {
+                return Err(FfiError::config(
+                    "profile must be development or production",
+                ));
+            }
+        };
+
+        let crypto = CryptoSettings::parse(&c)?;
+
         // io: the engine form performs I/O with the Rust adapters.
         match cfg(opt_str(&c, "io"))? {
             None | Some("rust") => {}
             Some("native") => {
                 return Err(FfiError::config(
-                    "io native needs the sans-I/O form of the C ABI, which this build does not provide",
+                    "io native performs I/O in the host: use the sans-I/O core handle (pqca_core_open)",
                 ));
             }
             Some(other) => return Err(FfiError::config(format!("io {other}"))),
@@ -537,9 +613,7 @@ impl Deployment {
         Ok(Self {
             development,
             service_name: cfg(opt_str(&c, "service_name"))?.map(str::to_owned),
-            core_providers,
-            required_algorithms: cfg(strings(&crypto, "required_algorithms"))?,
-            require_validated_module: cfg(bool_field(&crypto, "require_validated_module", false))?,
+            crypto,
             database,
             database_prefix,
             database_credentials,
@@ -549,7 +623,6 @@ impl Deployment {
         })
     }
 
-    /// PostgreSQL settings from the environment, with dynamic credentials when configured.
     /// Dynamic database credentials (`vault_dynamic`), when configured.
     fn dynamic_credentials(
         &self,
@@ -669,46 +742,7 @@ impl Deployment {
 
     /// The provider chain, with the startup capability check (Section 6.1).
     fn chain(&self) -> FfiResult<Arc<ProviderChain>> {
-        let mut providers: Vec<Arc<dyn CryptoProvider>> = Vec::new();
-        for n in &self.core_providers {
-            providers.push(match n.as_str() {
-                "aws-lc" => Arc::new(
-                    pqc_agility_provider_aws_lc::AwsLcProvider::new()
-                        .map_err(|_| FfiError::config("aws-lc provider unavailable"))?,
-                ),
-                "rustcrypto" => {
-                    Arc::new(pqc_agility_provider_rustcrypto::RustCryptoProvider::new())
-                }
-                "openssl" => {
-                    return Err(FfiError::config(
-                        "crypto.core_providers openssl is not available in this build",
-                    ));
-                }
-                other => {
-                    return Err(FfiError::config(format!(
-                        "crypto.core_providers: unknown provider {other}"
-                    )));
-                }
-            });
-        }
-        let chain = ProviderChain::new(providers, self.require_validated_module);
-        if !self.required_algorithms.is_empty() {
-            let refs: Vec<&str> = self
-                .required_algorithms
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let report = chain.check(&refs);
-            if !report.is_complete() {
-                let missing: Vec<&str> =
-                    report.unresolved.iter().map(|(a, _)| a.as_str()).collect();
-                return Err(FfiError::config(format!(
-                    "no installed provider serves {}",
-                    missing.join(", ")
-                )));
-            }
-        }
-        Ok(Arc::new(chain))
+        self.crypto.chain()
     }
 }
 
@@ -805,21 +839,27 @@ impl EngineHandle {
     /// Runs an operation; returns the response JSON. Responses holding plaintext are wrapped in
     /// [`Zeroizing`] so they are wiped when dropped.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
-        let req = parse(request_json)?;
+        let mut req = parse(request_json)?;
+        let result = self.dispatch(operation, &req);
+        wipe_json(&mut req);
+        result
+    }
+
+    fn dispatch(&self, operation: &str, req: &Value) -> FfiResult<Zeroizing<String>> {
         let out = match operation {
             "protect_field" => {
-                let ctx = field_context(&req)?;
+                let ctx = field_context(req)?;
                 let plaintext = Zeroizing::new(
-                    B64.decode(str_field(&req, "plaintext_b64")?)
+                    B64.decode(str_field(req, "plaintext_b64")?)
                         .map_err(|_| FfiError::request("plaintext_b64 is not Base64"))?,
                 );
                 let v = self
                     .engine
-                    .protect_field(&ctx, &plaintext, opt_str(&req, "org_id")?)?;
+                    .protect_field(&ctx, &plaintext, opt_str(req, "org_id")?)?;
                 stored_to_json(&self.engine.to_stored(&v)?).to_string()
             }
             "open_field" => {
-                let ctx = field_context(&req)?;
+                let ctx = field_context(req)?;
                 let stored = stored_from_json(
                     req.get("value")
                         .ok_or_else(|| FfiError::request("value is required"))?,
@@ -834,10 +874,10 @@ impl EngineHandle {
             }
             "blind_index_query" => {
                 let values = self.engine.blind_index_query_values(
-                    str_field(&req, "table")?,
-                    str_field(&req, "column")?,
-                    str_field(&req, "value")?,
-                    opt_str(&req, "org_id")?,
+                    str_field(req, "table")?,
+                    str_field(req, "column")?,
+                    str_field(req, "value")?,
+                    opt_str(req, "org_id")?,
                 )?;
                 json!({ "blind_indexes": values }).to_string()
             }

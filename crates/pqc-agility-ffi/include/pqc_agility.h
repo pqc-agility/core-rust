@@ -1,11 +1,13 @@
 /*
  * PQC Agility library: C ABI (crate pqc-agility-ffi). Apache-2.0.
  *
- * Two opaque handles, each driven by named operations with JSON requests and responses, so new
- * operations never change this ABI:
- *   - engine: protect_field, open_field, blind_index_query
+ * Three opaque handles, each driven by named operations with JSON requests and responses, so
+ * new operations never change this ABI:
+ *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
  *     evaluate_policy, verify_audit_chain
+ *   - core (sans-I/O: the host performs I/O and passes resolved keys): import_field_keys,
+ *     release_keys, protect_field, open_field, blind_indexes, protect_log_field, open_log_field
  *
  * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
  * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).
@@ -34,6 +36,7 @@ extern "C" {
 
 typedef struct pqca_engine pqca_engine;
 typedef struct pqca_provisioning pqca_provisioning;
+typedef struct pqca_core pqca_core;
 
 /* The library version (static; do not free). */
 const char *pqca_version(void);
@@ -49,6 +52,14 @@ int pqca_provisioning_open(const char *config_json, pqca_provisioning **out, cha
 void pqca_provisioning_close(pqca_provisioning *handle);
 int pqca_provisioning_call(const pqca_provisioning *handle, const char *operation,
                            const char *request_json, char **response_json, char **error_json);
+
+/* Sans-I/O core: no database, network, file, or clock access. Key sets imported with
+ * import_field_keys are held under an opaque keys_id until release_keys or pqca_core_close, which
+ * wipe them. */
+int pqca_core_open(const char *config_json, pqca_core **out, char **error_json);
+void pqca_core_close(pqca_core *core);
+int pqca_core_call(const pqca_core *core, const char *operation, const char *request_json,
+                   char **response_json, char **error_json);
 
 /* Wipes and frees a string returned by this library (NULL is ignored). */
 void pqca_string_free(char *s);

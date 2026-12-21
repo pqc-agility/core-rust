@@ -27,13 +27,11 @@ use crate::async_ports::{
 use crate::async_ports::{AsyncRotationSource, AsyncStorageBinding};
 use crate::cache::TtlCache;
 use crate::chain::{ProviderChain, Resolution};
-use crate::composite;
 use crate::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CoreResult, CryptoCore, CryptoError, EncryptionKey,
     EncryptionMode, FieldContext, KeyStatus, LogContext, ProtectedValue, Reason, ResolvedFieldKeys,
     ResolvedWireKeys, SubjectKeyRef, WireOpenContext, WireOpened, fail,
 };
-use crate::hybrid;
 use crate::logging::{AUDITED_OPERATIONS, EventSink, NoopSink, Outcome, SecurityEvent};
 use crate::provider::KeyHandle;
 use crate::storage::{
@@ -765,39 +763,7 @@ impl KeyResolver {
         material: &[u8],
         public_key: Option<&[u8]>,
     ) -> CoreResult<KeyHandle> {
-        let provider_at = |i: usize| {
-            self.chain
-                .provider(i)
-                .ok_or(CryptoError::new(Reason::ProviderUnavailable))
-        };
-        let handle = match self.chain.resolve(algorithm)? {
-            Resolution::Direct(i) => provider_at(i)?.import_key(algorithm, material)?,
-            Resolution::Composed { pq, classical } => {
-                let (pq, classical) = (provider_at(pq)?, provider_at(classical)?);
-                if algorithm == hybrid::X25519_MLKEM768 {
-                    hybrid::import(pq, classical, material)?
-                } else {
-                    composite::import(algorithm, pq, classical, material)?
-                }
-            }
-        };
-        // Fingerprint check for single-algorithm private keys (hybrid and composite handles hold
-        // their components' fingerprints internally).
-        if let (Some(pk), Some(fp)) = (public_key, handle.fingerprint()) {
-            let p = self
-                .chain
-                .by_name(handle.provider())
-                .ok_or(CryptoError::new(Reason::ProviderUnavailable))?;
-            let expected: String = p
-                .digest("SHA-256", pk)?
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            if expected != fp {
-                return fail(Reason::FingerprintMismatch);
-            }
-        }
-        Ok(handle)
+        crate::key_import::import_key_material(&self.chain, algorithm, material, public_key)
     }
 }
 

@@ -1,12 +1,16 @@
 """Python binding of the PQC Agility library, over its C ABI (Blueprint Section 6.4).
 
-Two handles, both usable from several threads and as context managers:
+Three handles, all usable from several threads and as context managers:
 
-* :class:`Engine` - runtime role of one service: protect and open fields, blind-index queries.
+* :class:`Engine` - runtime role of one service: protect and open fields, blind-index queries;
+  the library's adapters read keys and policies (``io = rust``).
 * :class:`Provisioning` - provisioning or policy administration role: key versions, field
   policies, profile assignment, policy evaluation, audit-chain verification.
+* :class:`Core` - the sans-I/O core (``io = native``): the application resolves keys with its own
+  drivers and SDKs (for example asynchronously) and passes them in once; the core computes with
+  no database, network, or file access.
 
-Both take a deployment configuration dictionary (``spec/interfaces/schemas/deployment-config-v1.schema.json``,
+All take a deployment configuration dictionary (``spec/interfaces/schemas/deployment-config-v1.schema.json``,
 with examples in ``spec/interfaces/examples/deployment``); database
 credentials come from the environment (``{env_prefix}_PASSWORD_FILE`` or ``{env_prefix}_PASSWORD``),
 never from the configuration. Calls block; in an asyncio program run them with
@@ -26,7 +30,7 @@ from typing import Any, Optional, Sequence
 
 from ._ffi import ffi, lib
 
-__all__ = ["Actor", "Engine", "PqcaError", "Provisioning", "version"]
+__all__ = ["Actor", "Core", "Engine", "PqcaError", "Provisioning", "version"]
 
 
 class PqcaError(Exception):
@@ -271,3 +275,125 @@ class Provisioning(_Handle):
     def verify_audit_chain(self) -> int:
         """Verifies the audit hash chain; returns the number of events."""
         return int(self.call("verify_audit_chain", {})["events"])
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode("ascii")
+
+
+class Core(_Handle):
+    """The sans-I/O core: same byte formats and rules as :class:`Engine`, keys supplied by the
+    application.
+
+    A key set is the resolved keys of one key version: ``encryption`` (``binding``, ``status``,
+    ``cipher``, and ``mode`` ``symmetric`` with ``key_b64``, or ``kem`` with ``algorithm``,
+    ``public_key_b64`` and, to read, ``private_key_b64``), ``authentication`` (``binding``,
+    ``status``, ``algorithm``, ``secret_b64`` and/or ``public_key_b64``), and optional
+    ``blind_index`` keys. Material is in the stored formats of Blueprint Section 9.2, Base64.
+    """
+
+    _open_fn = lib.pqca_core_open
+    _close_fn = lib.pqca_core_close
+    _call_fn = lib.pqca_core_call
+    _ctype = "pqca_core"
+
+    def import_field_keys(
+        self, encryption: dict, authentication: dict, blind_index: Optional[list] = None
+    ) -> str:
+        """Imports one key set; returns its ``keys_id``. Private keys given with their public
+        key are checked against it."""
+        req: dict = {"encryption": encryption, "authentication": authentication}
+        if blind_index:
+            req["blind_index"] = blind_index
+        return self.call("import_field_keys", req)["keys_id"]
+
+    def release_keys(self, keys_id: str) -> bool:
+        """Drops a key set (its material is wiped); returns whether it was held."""
+        return bool(self.call("release_keys", {"keys_id": keys_id})["released"])
+
+    def protect_field(
+        self,
+        keys_id: str,
+        table: str,
+        column: str,
+        record_pk: Sequence[str],
+        plaintext: bytes,
+        normalized_for_index: Optional[str] = None,
+        row_version: Optional[int] = None,
+    ) -> dict:
+        """Encrypts and signs a field value; returns ``binding``, ``ciphertext_b64``,
+        ``signature_b64``, ``blind_index_b64``, and ``row_version``."""
+        return self.call(
+            "protect_field",
+            {
+                "keys_id": keys_id,
+                "table": table,
+                "column": column,
+                "record_pk": list(record_pk),
+                "row_version": row_version,
+                "plaintext_b64": _b64(plaintext),
+                "normalized_for_index": normalized_for_index,
+            },
+        )
+
+    def open_field(
+        self,
+        keys_id: str,
+        table: str,
+        column: str,
+        record_pk: Sequence[str],
+        value: dict,
+        row_version: Optional[int] = None,
+    ) -> bytes:
+        """Verifies, then decrypts a value of this record and column."""
+        r = self.call(
+            "open_field",
+            {
+                "keys_id": keys_id,
+                "table": table,
+                "column": column,
+                "record_pk": list(record_pk),
+                "row_version": row_version,
+                "value": value,
+            },
+        )
+        return base64.b64decode(r["plaintext_b64"])
+
+    def blind_indexes(self, keys_id: str, table: str, column: str, normalized: str) -> list:
+        """Blind indexes of a normalized value, one per usable blind-index key."""
+        r = self.call(
+            "blind_indexes",
+            {"keys_id": keys_id, "table": table, "column": column, "normalized": normalized},
+        )
+        return [base64.b64decode(b) for b in r["blind_indexes_b64"]]
+
+    def protect_log_field(
+        self, keys_id: str, log_stream: str, field_name: str, log_event_id: str, plaintext: bytes
+    ) -> dict:
+        """Encrypts and signs a log field (Blueprint Section 9.7)."""
+        return self.call(
+            "protect_log_field",
+            {
+                "keys_id": keys_id,
+                "log_stream": log_stream,
+                "field_name": field_name,
+                "log_event_id": log_event_id,
+                "plaintext_b64": _b64(plaintext),
+            },
+        )
+
+    def open_log_field(
+        self, keys_id: str, log_stream: str, field_name: str, log_event_id: str, value: dict
+    ) -> bytes:
+        """Verifies, then decrypts a log field."""
+        r = self.call(
+            "open_log_field",
+            {
+                "keys_id": keys_id,
+                "log_stream": log_stream,
+                "field_name": field_name,
+                "log_event_id": log_event_id,
+                "value": value,
+            },
+        )
+        return base64.b64decode(r["plaintext_b64"])

@@ -7,6 +7,7 @@ the ``postgres`` CI job): provisioning and the engine end to end, each under its
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -17,7 +18,7 @@ import unittest
 from pathlib import Path
 
 import pqc_agility
-from pqc_agility import Actor, Engine, PqcaError, Provisioning
+from pqc_agility import Actor, Core, Engine, PqcaError, Provisioning
 from pqc_agility._ffi import CDEF
 
 HEADER = Path(__file__).resolve().parents[3] / "crates" / "pqc-agility-ffi" / "include" / "pqc_agility.h"
@@ -43,7 +44,7 @@ class WithoutDatabase(unittest.TestCase):
     def test_declarations_match_the_header(self):
         header = HEADER.read_text(encoding="utf-8")
         self.assertEqual(declarations(CDEF), declarations(header))
-        self.assertEqual(len(declarations(CDEF)), 8)
+        self.assertEqual(len(declarations(CDEF)), 11)
 
     def test_version(self):
         self.assertRegex(pqc_agility.version(), r"^\d+\.\d+\.\d+")
@@ -349,6 +350,52 @@ class KeysInAwsSecretsManager(unittest.TestCase):
             row = uuid7()
             stored = engine.protect_field("patients", "mrn", [row], b"MRN-0001", org_id=org)
             self.assertEqual(engine.open_field("patients", "mrn", [row], stored), b"MRN-0001")
+
+
+class SansIoCore(unittest.TestCase):
+    """The sans-I/O core: keys resolved by the application, no database."""
+
+    def test_fields_blind_indexes_log_fields_and_release(self):
+        b = {"org_id": uuid7(), "key_label": "py-core", "key_version": 1}
+        enc = {"binding": b, "status": "active", "cipher": "AES-256-CTR", "mode": "symmetric",
+               "key_b64": base64.b64encode(secrets.token_bytes(32)).decode()}
+        auth = {"binding": b, "status": "active", "algorithm": "HMAC-SHA512",
+                "secret_b64": base64.b64encode(secrets.token_bytes(64)).decode()}
+        bi = [{"binding": b, "status": "active", "algorithm": "HMAC-SHA256",
+               "key_b64": base64.b64encode(secrets.token_bytes(32)).decode()}]
+        with self.assertRaises(PqcaError) as e:
+            Core({"config_version": 1, "profile": "development", "io": "rust"})
+        self.assertIn("engine form", e.exception.message)
+        with Core({"config_version": 1, "profile": "development", "io": "native"}) as core:
+            keys = core.import_field_keys(enc, auth, bi)
+            row = [uuid7()]
+            v = core.protect_field(keys, "patients", "mrn", row, b"MRN-0001", normalized_for_index="mrn-0001")
+            self.assertEqual(core.open_field(keys, "patients", "mrn", row, v), b"MRN-0001")
+            self.assertEqual(core.blind_indexes(keys, "patients", "mrn", "mrn-0001"),
+                             [base64.b64decode(v["blind_index_b64"])])
+            with self.assertRaises(PqcaError) as e:
+                core.open_field(keys, "patients", "mrn", [uuid7()], v)
+            self.assertEqual(e.exception.reason, "mac_invalid")
+
+            log_id = uuid7()
+            lv = core.protect_log_field(keys, "api", "email", log_id, b"a@b.example")
+            self.assertEqual(core.open_log_field(keys, "api", "email", log_id, lv), b"a@b.example")
+
+            # Calls from several threads share the handle.
+            results = []
+            def work():
+                results.append(core.open_field(keys, "patients", "mrn", row, v))
+            threads = [threading.Thread(target=work) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(results, [b"MRN-0001"] * 8)
+
+            self.assertTrue(core.release_keys(keys))
+            with self.assertRaises(PqcaError) as e:
+                core.open_field(keys, "patients", "mrn", row, v)
+            self.assertEqual(e.exception.reason, "key_not_found")
 
 
 if __name__ == "__main__":

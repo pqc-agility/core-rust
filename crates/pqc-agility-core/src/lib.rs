@@ -44,6 +44,7 @@ pub mod files;
 pub mod hybrid;
 pub mod ids;
 pub mod kem_dek;
+pub mod key_import;
 pub mod limits;
 pub mod logging;
 pub mod memory;
