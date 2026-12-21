@@ -7,7 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+readme = "README.md"
+documentation = "https://docs.rs/pqc-agility-provider-aws-lc"
+keywords = ["post-quantum", "cryptography", "aws-lc", "fips", "ml-kem"]
+categories = ["cryptography"]
 
 [features]
 default = ["non-fips"]
@@ -19,7 +22,7 @@ fips = ["aws-lc-rs/fips"]
 [dependencies]
 # `unstable` exposes ML-DSA signing with a context string, required by RFC 10073 composites.
 aws-lc-rs = { version = "1.20", default-features = false, features = ["alloc", "unstable"] }
-pqc-agility-core = { path = "../pqc-agility-core" }
+pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.1" }
 zeroize = "1"
 
 [dev-dependencies]

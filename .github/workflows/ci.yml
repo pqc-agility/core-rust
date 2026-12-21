@@ -225,6 +225,21 @@ jobs:
       # The Python package (pqc-agility-python) runs its end-to-end tests against this crate with
       # ci/postgres-tls-certs.sh and ci/openbao-tls.sh from this repository.
 
+  release-readiness:
+    name: Packaging (dry-run publish of every published crate) and docs.rs build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dry-run publish in dependency order (each crate built from its own archive)
+        run: cargo publish --locked --workspace --dry-run --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl
+      - name: Documentation with warnings as errors
+        run: cargo doc --locked --no-deps --workspace --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl
+        env:
+          RUSTDOCFLAGS: -D warnings
+
   aws-kms:
     name: AWS KMS key-wrapping adapter (local-kms emulator)
     runs-on: ubuntu-latest

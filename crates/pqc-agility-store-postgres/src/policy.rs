@@ -1,5 +1,5 @@
 //! Reads the policy tables (`schema/postgresql/02_policy.sql`) into a
-//! [`PolicySnapshot`](pqc_agility_core::policy::PolicySnapshot) and resolves profile assignments.
+//! [`PolicySnapshot`] and resolves profile assignments.
 //! Read-only; prepared statements only. Identifiers, dates, and timestamps are read as text, so
 //! they reach the core in the same canonical form as from the MySQL adapter.
 //!

@@ -1,5 +1,5 @@
 //! Reads the policy tables (`schema/mysql/02_policy.sql`) into a
-//! [`PolicySnapshot`](pqc_agility_core::policy::PolicySnapshot) and resolves profile assignments.
+//! [`PolicySnapshot`] and resolves profile assignments.
 //! Read-only; prepared statements only.
 //!
 //! **Assignments:** for a subject, the assignments sharing the latest `effective_from` on or

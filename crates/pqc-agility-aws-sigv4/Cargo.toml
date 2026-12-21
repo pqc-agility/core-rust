@@ -7,7 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = false
+readme = "README.md"
+documentation = "https://docs.rs/pqc-agility-aws-sigv4"
+keywords = ["aws", "sigv4", "signing", "authentication"]
+categories = ["authentication", "api-bindings"]
 
 [dependencies]
 hmac = "0.13"
