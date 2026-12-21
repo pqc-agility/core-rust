@@ -225,9 +225,19 @@ impl PgConfig {
     }
 }
 
+/// A connection idle for longer than this is checked before it is used again: the server may have
+/// restarted, or a network device dropped it, and the client learns that only from its next request.
+const CHECK_AFTER_IDLE: Duration = Duration::from_secs(1);
+
+struct Idle {
+    client: Client,
+    /// When the connection must be retired (dynamic credentials).
+    retire_at: Option<Instant>,
+    since: Instant,
+}
+
 struct PoolState {
-    /// Idle connections with the time they must be retired (dynamic credentials).
-    idle: Vec<(Client, Option<Instant>)>,
+    idle: Vec<Idle>,
     open: usize,
 }
 
@@ -290,14 +300,26 @@ impl PgPool {
         let inner = &self.inner;
         let mut st = inner.state();
         loop {
-            while let Some((client, retire_at)) = st.idle.pop() {
-                if !client.is_closed() && !due(retire_at) {
+            while let Some(Idle {
+                mut client,
+                retire_at,
+                since,
+            }) = st.idle.pop()
+            {
+                // The check is a round trip: not while holding the lock.
+                drop(st);
+                if !client.is_closed()
+                    && !due(retire_at)
+                    && (since.elapsed() < CHECK_AFTER_IDLE || client.is_valid(inner.wait).is_ok())
+                {
                     return Ok(PgConn {
                         client: Some(client),
                         retire_at,
                         pool: inner.clone(),
                     });
                 }
+                drop(client);
+                st = inner.state();
                 st.open = st.open.saturating_sub(1);
             }
             if st.open < inner.max {
@@ -357,7 +379,11 @@ impl Drop for PgConn {
         let mut st = self.pool.state();
         match self.client.take() {
             Some(client) if !client.is_closed() && !due(self.retire_at) => {
-                st.idle.push((client, self.retire_at));
+                st.idle.push(Idle {
+                    client,
+                    retire_at: self.retire_at,
+                    since: Instant::now(),
+                });
             }
             _ => st.open = st.open.saturating_sub(1),
         }
