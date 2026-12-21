@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use postgres::types::Type;
 use postgres::{Client, NoTls};
 use pqc_agility_core::credentials::DatabaseCredentials;
 use pqc_agility_core::engine::{StoreError, StoreResult};
@@ -279,9 +280,12 @@ impl PoolInner {
         }
         .map_err(db)?;
         // Not in the startup options, which PgBouncer refuses by default. 0 would mean no limit.
-        let ms = self.wait.as_millis().clamp(1, 2_147_483_647);
+        let ms = self.wait.as_millis().clamp(1, 2_147_483_647).to_string();
         client
-            .batch_execute(&format!("SET statement_timeout = {ms}"))
+            .query_typed(
+                "SELECT set_config('statement_timeout', $1, false)",
+                &[(&ms, Type::TEXT)],
+            )
             .map_err(db)?;
         Ok((client, retire_at))
     }

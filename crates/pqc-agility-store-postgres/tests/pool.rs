@@ -4,15 +4,19 @@
 // (workspace lints in Cargo.toml).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pqc_agility_store_postgres::{PgConfig, PgConn, PgPool};
+use pqc_agility_core::engine::ReplayGuardStore;
+use pqc_agility_core::wire::Channel;
+use pqc_agility_store_postgres::dev::DevSecretStore;
+use pqc_agility_store_postgres::{PgConfig, PgConn, PgPool, PgStore};
 
 const ACTOR: &str = "0190f1a2-0000-7000-8000-000000000001";
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-fn pool(timeout: Duration) -> Option<PgPool> {
+fn config(timeout: Duration) -> Option<PgConfig> {
     let (Ok(host), Ok(port)) = (
         std::env::var("PQCA_TEST_PG_HOST"),
         std::env::var("PQCA_TEST_PG_PORT"),
@@ -25,7 +29,11 @@ fn pool(timeout: Duration) -> Option<PgPool> {
     config.ca_file = std::env::var_os("PQCA_TEST_PG_CA_FILE").map(Into::into);
     config.require_tls = config.ca_file.is_some();
     config.timeout = timeout;
-    Some(config.pool().unwrap())
+    Some(config)
+}
+
+fn pool(timeout: Duration) -> Option<PgPool> {
+    config(timeout).map(|c| c.pool().unwrap())
 }
 
 fn backend(conn: &mut PgConn) -> i32 {
@@ -79,4 +87,37 @@ fn a_statement_ends_at_the_timeout() {
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(10));
     backend(&mut conn);
+}
+
+/// Times are stored in UTC, whatever the time zone of the session.
+#[test]
+fn times_do_not_depend_on_the_session_time_zone() {
+    let Some(mut config) = config(TIMEOUT) else {
+        return;
+    };
+    config.pool_max = 1; // The store uses the connection whose time zone is changed here.
+    config.app_schema = Some("app_service_example".into());
+    let pool = config.pool().unwrap();
+    let id: String = {
+        let mut conn = pool.get().unwrap();
+        let client = conn.client().unwrap();
+        client.execute("SET TIME ZONE 'Asia/Kolkata'", &[]).unwrap();
+        let row = client.query_one("SELECT gen_random_uuid()::text", &[]);
+        row.unwrap().get(0)
+    };
+    let secrets = Arc::new(DevSecretStore::new(pool.clone(), "security_keys_dev").unwrap());
+    let store = PgStore::with_pool(pool.clone(), &config, secrets).unwrap();
+    let expires_at_ms: u64 = 1_900_000_000_000;
+    assert!(
+        store
+            .record(ACTOR, Channel::Webhook, &id, expires_at_ms)
+            .unwrap()
+    );
+    let mut conn = pool.get().unwrap();
+    let row = conn.client().unwrap().query_one(
+        "SELECT (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint \
+         FROM app_service_example.wire_replay_guard WHERE message_id = $1::text::uuid",
+        &[&id],
+    );
+    assert_eq!(row.unwrap().get::<_, i64>(0), 1_900_000_000_000);
 }

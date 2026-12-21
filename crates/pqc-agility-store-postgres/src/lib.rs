@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use postgres::Row;
-use postgres::types::{FromSql, ToSql};
+use postgres::types::{FromSql, ToSql, Type};
 use pqc_agility_core::chain::{CapabilityReport, ProviderChain};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
@@ -66,6 +66,45 @@ fn db(e: postgres::Error) -> StoreError {
 }
 
 pub(crate) type Param<'a> = &'a (dyn ToSql + Sync);
+
+/// A parameter with the PostgreSQL type of the columns it is used with. A statement whose types are
+/// known needs one round trip; otherwise the client first asks the server for them.
+trait TypedParam {
+    fn pg_type(&self) -> Type;
+    fn value(&self) -> Param<'_>;
+}
+
+macro_rules! typed_params {
+    ($($rust:ty => $pg:ident),* $(,)?) => {$(
+        impl TypedParam for $rust {
+            fn pg_type(&self) -> Type {
+                Type::$pg
+            }
+            fn value(&self) -> Param<'_> {
+                self
+            }
+        }
+    )*};
+}
+
+typed_params! {
+    Uuid => UUID,
+    Option<Uuid> => UUID,
+    &str => TEXT,
+    Option<&str> => TEXT,
+    String => TEXT,
+    Option<String> => TEXT,
+    i64 => INT8,
+    bool => BOOL,
+    // The columns are `timestamp` in UTC. As `timestamptz`, the server would convert the value to
+    // the session's time zone.
+    SystemTime => TIMESTAMP,
+    serde_json::Value => JSONB,
+}
+
+fn typed<'a>(params: &[&'a dyn TypedParam]) -> Vec<(Param<'a>, Type)> {
+    params.iter().map(|p| (p.value(), p.pg_type())).collect()
+}
 
 /// A canonical identifier as a `uuid` parameter.
 pub(crate) fn uid(s: &str) -> StoreResult<Uuid> {
@@ -343,19 +382,19 @@ impl PgStore {
         })
     }
 
-    fn query(&self, sql: &str, params: &[Param<'_>]) -> StoreResult<Vec<Row>> {
+    fn query(&self, sql: &str, params: &[&dyn TypedParam]) -> StoreResult<Vec<Row>> {
         let mut c = self.pool.get()?;
-        c.client()?.query(sql, params).map_err(db)
+        c.client()?.query_typed(sql, &typed(params)).map_err(db)
     }
 
-    fn query_opt(&self, sql: &str, params: &[Param<'_>]) -> StoreResult<Option<Row>> {
+    fn query_opt(&self, sql: &str, params: &[&dyn TypedParam]) -> StoreResult<Option<Row>> {
         let mut c = self.pool.get()?;
-        c.client()?.query_opt(sql, params).map_err(db)
+        c.client()?.query_typed_opt(sql, &typed(params)).map_err(db)
     }
 
-    fn execute(&self, sql: &str, params: &[Param<'_>]) -> StoreResult<u64> {
+    fn execute(&self, sql: &str, params: &[&dyn TypedParam]) -> StoreResult<u64> {
         let mut c = self.pool.get()?;
-        c.client()?.execute(sql, params).map_err(db)
+        c.client()?.execute_typed(sql, &typed(params)).map_err(db)
     }
 
     fn app(&self) -> StoreResult<()> {
