@@ -207,7 +207,10 @@ impl MySqlConfig {
             .ssl_opts(ssl)
             .tcp_connect_timeout(Some(self.timeout))
             .read_timeout(Some(self.timeout))
-            .write_timeout(Some(self.timeout));
+            .write_timeout(Some(self.timeout))
+            // Otherwise the driver asks the server with `SELECT @@max_allowed_packet` for every
+            // connection: a round trip, after which ProxySQL no longer shares the connection.
+            .max_allowed_packet(Some(MAX_PACKET));
         if self.credentials.is_none() {
             opts = opts
                 .user(Some(self.user.clone()))
@@ -216,6 +219,10 @@ impl MySqlConfig {
         MySqlPool::open(opts, self.credentials.clone(), self.pool_max, self.timeout).map_err(db)
     }
 }
+
+/// The largest packet the client accepts: 64 MiB, the default of MySQL 8, and well above the largest
+/// value of the library. A server with a lower limit applies its own.
+const MAX_PACKET: usize = 64 * 1024 * 1024;
 
 /// Schema names are interpolated into statements, so only `[a-z0-9_]` is accepted.
 fn ident(name: &str) -> StoreResult<&str> {
