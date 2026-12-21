@@ -153,6 +153,9 @@ fn engine_and_provisioning_through_the_c_functions() {
                 "blind_index_mode": "standalone", "normalization_rule": "nfc_trim_lower", "actor": actor}),
     )
     .unwrap();
+    let bom = call_prov(prov, "export_cbom", &json!({})).unwrap();
+    assert_eq!(bom["bomFormat"], "CycloneDX");
+    assert!(bom.to_string().contains("abi-contact v1 (encryption)"));
     let e = call_prov(prov, "add_key_version", &json!({"actor": actor})).unwrap_err();
     assert_eq!(e["reason"], "invalid_request");
     // SAFETY: `prov` is open and no call is running.

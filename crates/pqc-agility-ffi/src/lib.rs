@@ -7,7 +7,8 @@
 //! * **Engine** ([`EngineHandle`]): the blocking engine over a Rust store adapter (PostgreSQL or
 //!   MySQL/MariaDB) for one service: `protect_field`, `open_field`, `blind_index_query`.
 //! * **Provisioning** ([`ProvisioningHandle`]): `add_key_version`, `change_key_status`,
-//!   `upsert_field_policy`, `assign_profile`, `evaluate_policy`, `verify_audit_chain`.
+//!   `upsert_field_policy`, `assign_profile`, `evaluate_policy`, `verify_audit_chain`,
+//!   `export_cbom` (the live CBOM, CycloneDX 1.6).
 //!
 //! Operations are selected by name, so new ones never change the C ABI. Byte strings (plaintext)
 //! are Base64 in JSON. Database credentials are read from the environment (`{prefix}_PASSWORD_FILE`
@@ -1398,6 +1399,13 @@ impl ProvisioningHandle {
                     "inventory_observations": r.inventory_observations,
                 })
                 .to_string()
+            }
+            "export_cbom" => {
+                let options = pqc_agility_core::cbom::CbomOptions {
+                    include_tenants: bool_field(&req, "include_tenants", false)?,
+                    include_nodes: bool_field(&req, "include_nodes", false)?,
+                };
+                both!(self, p => p.export_cbom(options))?
             }
             "verify_audit_chain" => {
                 let n = both!(self, p => p.verify_audit_chain())?;

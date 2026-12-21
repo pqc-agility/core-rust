@@ -17,6 +17,7 @@
 use std::sync::{Arc, Mutex};
 
 use mysql::prelude::Queryable;
+use pqc_agility_core::cbom::CbomOptions;
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::crypto_core::{Binding, FieldContext, KeyStatus};
 use pqc_agility_core::engine::{Engine, KeyMetadataRepository, SecretKeyStore, SystemClock};
@@ -871,4 +872,83 @@ fn minimum_security_category_governs_new_keys_and_evaluation() {
     assert_eq!(e.count(enabled, &profile_id), 1);
     let none = "SELECT COUNT(*) FROM security_keys.crypto_transition_actions WHERE org_id = ? AND key_label = 'cat5-records' AND finding_type = 'below_minimum_security_category'";
     assert_eq!(e.count(none, &org), 0);
+}
+
+/// The live CBOM reflects the stored keys. With `PQCA_CBOM_OUT_DIR` set, the document is also
+/// written there, for validation against the CycloneDX schema.
+#[test]
+fn live_cbom_shows_the_current_keys_and_modules() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, who) = (uuid(), actor());
+    let label = format!("cbom-{}", &uuid()[24..]);
+    let p = e.dev();
+    let mut r = request(&org, &label);
+    r.kem_algorithm = Some("X25519MLKEM768".into());
+    p.add_key_version(&r, &who).unwrap();
+    r.kem_algorithm = None;
+    r.subject_kek = true;
+    p.add_key_version(&r, &who).unwrap();
+    let report = e.chain.check(&["AES-256-CTR", "ML-DSA-65", "HMAC-SHA512"]);
+    let service = format!("cbom-{}", &uuid()[24..]);
+    e.rt.record_inventory(&e.chain, &report, &service, "cbom-pod", "Rust")
+        .unwrap();
+
+    let json = p.export_cbom(CbomOptions::default()).unwrap();
+    if let Ok(dir) = std::env::var("PQCA_CBOM_OUT_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("live-cbom.json"), &json).unwrap();
+    }
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let find = |name: &str| {
+        doc["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is missing"))
+    };
+    let material =
+        |name: &str| find(name)["cryptoProperties"]["relatedCryptoMaterialProperties"].clone();
+    let old = material(&format!("{label} v1 (encryption)"));
+    assert_eq!(old["type"], "private-key");
+    assert_eq!(old["state"], "deactivated");
+    assert_eq!(old["algorithmRef"], "crypto/algorithm/X25519MLKEM768");
+    let new = material(&format!("{label} v2 (encryption)"));
+    assert_eq!(
+        (&new["type"], &new["state"]),
+        (&"secret-key".into(), &"active".into())
+    );
+    assert!(new["creationDate"].as_str().unwrap().ends_with('Z'));
+    for purpose in ["subject-key-wrap", "authentication", "blind-index"] {
+        assert_eq!(
+            material(&format!("{label} v2 ({purpose})"))["state"],
+            "active"
+        );
+    }
+    find(&service);
+    // No secret-store reference, tenant, or node name; tenants appear on request.
+    const REFS: &str = "SELECT secret_key_ref FROM security_keys.message_encryption_keys WHERE org_id = ? AND secret_key_ref IS NOT NULL \
+        UNION ALL SELECT subject_kek_ref FROM security_keys.message_encryption_keys WHERE org_id = ? AND subject_kek_ref IS NOT NULL \
+        UNION ALL SELECT signing_key_ref FROM security_keys.message_digital_signature_keys WHERE org_id = ? AND signing_key_ref IS NOT NULL \
+        UNION ALL SELECT bi_key_ref FROM security_keys.message_blind_index_keys WHERE org_id = ? AND bi_key_ref IS NOT NULL";
+    let refs: Vec<String> = e
+        .pol_pool
+        .get_conn()
+        .unwrap()
+        .exec(REFS, (&org, &org, &org, &org))
+        .unwrap();
+    assert!(refs.len() >= 4, "{refs:?}");
+    for hidden in refs.iter().map(String::as_str).chain(["cbom-pod", &org]) {
+        assert!(!json.contains(hidden), "{hidden}");
+    }
+    let all = CbomOptions {
+        include_tenants: true,
+        include_nodes: true,
+    };
+    // The policy administration role can export too.
+    let full = e.policy_admin().export_cbom(all).unwrap();
+    assert!(full.contains(&org) && full.contains("cbom-pod"));
 }

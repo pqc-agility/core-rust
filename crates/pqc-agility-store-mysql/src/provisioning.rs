@@ -19,6 +19,7 @@ use std::sync::Arc;
 use mysql::prelude::Queryable;
 use mysql::{Transaction, TxOpts};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
+use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::chain::ProviderObservation;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
@@ -52,6 +53,20 @@ fn dbe(e: mysql::Error) -> ProvisioningError {
 
 /// (`org_id`, `key_label`, `key_version`, cipher, KEM, has a subject KEK).
 type EncUseRow = (Option<String>, String, u32, String, Option<String>, bool);
+
+/// (purpose, `org_id`, counterparty, `key_label`, `key_version`, own algorithm, other algorithm,
+/// status, created).
+type CbomRow = (
+    String,
+    Option<String>,
+    bool,
+    String,
+    u32,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
 
 /// The provisioning service.
 pub struct MySqlProvisioning {
@@ -1871,6 +1886,86 @@ impl MySqlProvisioning {
     }
 
     // ------------------------------------------------------------------------- audit chain
+
+    // ------------------------------------------------------------------------- live CBOM
+
+    /// Exports the current state as a CycloneDX 1.6 CBOM (Blueprint Section 4.3): every key
+    /// version in every status, and the provider inventory of the last
+    /// `inventory_window_days`. Reads only; never returns key material or secret-store
+    /// references. The provisioning and policy administration roles can run it.
+    pub fn export_cbom(&self, options: CbomOptions) -> ProvisioningResult<String> {
+        let k = &self.k;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let timestamp: String = conn
+            .query_first("SELECT DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ')")
+            .map_err(dbe)?
+            .ok_or(ProvisioningError::Store("server time".into()))?;
+        // One statement, so the document shows one consistent state of the keys.
+        let rows: Vec<CbomRow> = conn
+            .exec(
+                format!(
+                    "SELECT 'encryption' AS purpose, e.org_id, e.key_owner = 'counterparty' AS partner, e.key_label, e.key_version, \
+                     COALESCE(ka.algorithm_name, ea.algorithm_name) AS own, \
+                     CASE WHEN ka.algorithm_name IS NULL THEN NULL ELSE ea.algorithm_name END AS other, \
+                     e.is_active_status, DATE_FORMAT(e.created_datetime, '%Y-%m-%dT%H:%i:%sZ') \
+                     FROM {k}.message_encryption_keys e \
+                     JOIN {k}.crypto_algorithm_registry ea ON ea.algorithm_id = e.encryption_algorithm_id \
+                     LEFT JOIN {k}.crypto_algorithm_registry ka ON ka.algorithm_id = e.kem_algorithm_id \
+                     UNION ALL SELECT 'subject-key-wrap', w.org_id, FALSE, w.key_label, w.key_version, 'AES-256-KW', NULL, \
+                     w.is_active_status, DATE_FORMAT(w.created_datetime, '%Y-%m-%dT%H:%i:%sZ') \
+                     FROM {k}.message_encryption_keys w WHERE w.subject_kek_ref IS NOT NULL \
+                     UNION ALL SELECT 'authentication', s.org_id, s.key_owner = 'counterparty', s.key_label, s.key_version, \
+                     sa.algorithm_name, NULL, s.is_active_status, DATE_FORMAT(s.created_datetime, '%Y-%m-%dT%H:%i:%sZ') \
+                     FROM {k}.message_digital_signature_keys s \
+                     JOIN {k}.crypto_algorithm_registry sa ON sa.algorithm_id = s.ds_algorithm_id \
+                     UNION ALL SELECT 'blind-index', b.org_id, FALSE, b.key_label, b.key_version, \
+                     ba.algorithm_name, NULL, b.is_active_status, DATE_FORMAT(b.created_datetime, '%Y-%m-%dT%H:%i:%sZ') \
+                     FROM {k}.message_blind_index_keys b \
+                     JOIN {k}.crypto_algorithm_registry ba ON ba.algorithm_id = b.blind_index_algorithm_id"
+                ),
+                (),
+            )
+            .map_err(dbe)?;
+        let keys = rows
+            .into_iter()
+            .map(
+                |(
+                    purpose,
+                    org_id,
+                    counterparty,
+                    key_label,
+                    key_version,
+                    own,
+                    other,
+                    status,
+                    created,
+                )| {
+                    Ok(CbomKey {
+                        purpose: CbomPurpose::parse(&purpose)
+                            .ok_or(ProvisioningError::Store("unknown key purpose".into()))?,
+                        org_id,
+                        counterparty,
+                        key_label,
+                        key_version,
+                        algorithms: std::iter::once(own).chain(other).collect(),
+                        status,
+                        created,
+                    })
+                },
+            )
+            .collect::<ProvisioningResult<Vec<_>>>()?;
+        let today = timestamp.get(..10).unwrap_or_default();
+        let providers = self.provider_uses(&mut conn, today)?;
+        Ok(to_cyclonedx(
+            &CbomInput {
+                serial_uuid: self.uuid()?,
+                timestamp,
+                keys,
+                providers,
+            },
+            options,
+        ))
+    }
 
     /// Verifies the whole audit chain from its first event: every `row_hash` is recomputed from
     /// the stored fields, each event links to the previous one, the last event matches the head,

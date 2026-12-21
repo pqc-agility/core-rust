@@ -5,7 +5,7 @@
  * new operations never change this ABI:
  *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
- *     evaluate_policy, verify_audit_chain
+ *     evaluate_policy, verify_audit_chain, export_cbom
  *   - core (sans-I/O: the host performs I/O and passes resolved keys): import_field_keys,
  *     import_wire_keys, release_keys, protect_field, open_field, blind_indexes,
  *     protect_log_field, open_log_field, protect_subject_field, verify_subject_field,

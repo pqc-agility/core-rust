@@ -251,7 +251,7 @@ pub unsafe extern "C" fn pqca_provisioning_close(handle: *mut PqcaProvisioning) 
 }
 
 /// Runs a provisioning operation (`add_key_version`, `change_key_status`, `upsert_field_policy`,
-/// `assign_profile`, `evaluate_policy`, `verify_audit_chain`).
+/// `assign_profile`, `evaluate_policy`, `verify_audit_chain`, `export_cbom`).
 ///
 /// # Safety
 /// `handle` is null or an open handle; string arguments are null or NUL-terminated; `response_json` and `error_json` are null or point to writable pointer storage.

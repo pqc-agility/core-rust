@@ -31,6 +31,7 @@
 pub mod async_ports;
 pub mod audit;
 mod cache;
+pub mod cbom;
 pub mod chain;
 pub mod composite;
 pub mod credentials;
