@@ -483,6 +483,17 @@ fn is_mac(algorithm: &str) -> bool {
     algorithm.starts_with("HMAC-") || algorithm == "KMAC256"
 }
 
+/// Refuses to protect new data with a public-key algorithm that is not post-quantum on its own
+/// (Blueprint Section 7.2): classical algorithms exist only inside hybrids and composites, and
+/// for verifying existing data. Provisioning checks this too; checking again at use means a key
+/// row changed in the metadata store cannot downgrade new values.
+fn require_post_quantum(algorithm: &str) -> CoreResult<()> {
+    match crate::policy::nist_security_category(algorithm) {
+        Some(_) => Ok(()),
+        None => fail(Reason::AlgorithmMismatch),
+    }
+}
+
 /// Payload parts, borrowed from a stored value or owned after encryption.
 struct Parts {
     kem_ciphertext: Option<Vec<u8>>,
@@ -921,6 +932,7 @@ impl CryptoCore {
                 public_key,
                 ..
             } => {
+                require_post_quantum(algorithm)?;
                 let (kem_ciphertext, dek) = match self.chain.resolve(algorithm)? {
                     Resolution::Direct(i) => {
                         let p = self.at(i)?;
@@ -1047,6 +1059,7 @@ impl CryptoCore {
         if is_mac(&key.algorithm) {
             return Ok(self.owner(secret)?.mac(&key.algorithm, secret, input)?);
         }
+        require_post_quantum(&key.algorithm)?;
         match self.chain.resolve(&key.algorithm)? {
             Resolution::Direct(_) => {
                 Ok(self

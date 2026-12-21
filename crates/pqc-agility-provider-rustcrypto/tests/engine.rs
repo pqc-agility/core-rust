@@ -25,6 +25,8 @@ use pqc_agility_core::engine::{
 };
 use pqc_agility_core::hybrid;
 use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
+use pqc_agility_core::provider::CryptoProvider;
+use pqc_agility_core::signed_inputs::{DbField, KeyBinding, Payload};
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_provider_rustcrypto::RustCryptoProvider;
 
@@ -552,4 +554,101 @@ fn compound_blind_indexes() {
     let q2 = query(&[("branch_code", "blr-01"), ("status", "active")]).unwrap();
     assert_eq!(q2.len(), 2);
     assert!(q2.contains(v.blind_index.as_ref().unwrap()));
+}
+
+/// Classical public-key algorithms exist only as hybrid components (Blueprint Section 7.2). A key
+/// record that names one on its own, for example because its row was changed in the metadata
+/// store, must not protect new values.
+#[test]
+fn classical_only_key_records_protect_nothing() {
+    for (ds, kem) in [
+        ("Ed25519", None),
+        ("Ed448", None),
+        ("ECDSA-P384", None),
+        ("ML-DSA-65", Some("X25519")),
+    ] {
+        let s = setup();
+        s.store
+            .put_policy(SERVICE, "customers", "email", email_policy());
+        s.store
+            .provision(&s.chain, &binding("customer-pii", 1), &spec(ds, kem, true))
+            .unwrap();
+        assert_eq!(
+            reason(s.engine.protect_field(&ctx("email"), b"x", Some(ORG))),
+            Reason::AlgorithmMismatch,
+            "{ds} {kem:?}"
+        );
+    }
+}
+
+/// Values signed with a classical algorithm before the migration stay readable.
+#[test]
+fn classical_signatures_still_verify() {
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    let b = binding("customer-pii", 1);
+    s.store
+        .provision(&s.chain, &b, &spec("ML-DSA-65", None, true))
+        .unwrap();
+    let mut v = s
+        .engine
+        .protect_field(&ctx("email"), b"alice@example.com", Some(ORG))
+        .unwrap();
+
+    // Re-sign the stored value with Ed25519 and register that key as version 1's.
+    let field = ctx("email");
+    let (iv, ciphertext) = v.stored_ciphertext.split_at(16);
+    let input = DbField {
+        key: KeyBinding {
+            org_id: Some(ORG),
+            key_label: "customer-pii",
+            key_version: 1,
+        },
+        table: &field.table,
+        column: &field.column,
+        record_pk: &field.record_pk,
+        row_version: None,
+        payload: Payload {
+            kem_ciphertext: None,
+            iv,
+            ciphertext,
+        },
+    }
+    .signed_input()
+    .unwrap();
+    let rc = RustCryptoProvider::new();
+    let legacy = rc.generate_key("Ed25519").unwrap();
+    v.signature = rc.sign("Ed25519", &legacy.handle, &input, &[]).unwrap();
+    s.store.put_records(
+        EncryptionKeyRecord {
+            binding: b.clone(),
+            status: KeyStatus::VerifyDecryptOnly,
+            cipher: "AES-256-CTR".into(),
+            kem_algorithm: None,
+            secret_key_ref: Some(format!("{ORG}/customer-pii/v1/enc")),
+            public_key: None,
+            subject_kek_ref: None,
+            output_encoding: Default::default(),
+        },
+        SignatureKeyRecord {
+            binding: b,
+            status: KeyStatus::VerifyDecryptOnly,
+            algorithm: "Ed25519".into(),
+            signing_key_ref: None,
+            public_key: Some(legacy.public),
+            output_encoding: Default::default(),
+        },
+        None,
+    );
+    s.clock.0.fetch_add(301_000, Ordering::SeqCst);
+    assert_eq!(
+        *s.engine.open_field(&field, &v).unwrap(),
+        b"alice@example.com"
+    );
+    v.signature[0] ^= 1;
+    assert_eq!(
+        reason(s.engine.open_field(&field, &v)),
+        Reason::SignatureInvalid
+    );
 }
