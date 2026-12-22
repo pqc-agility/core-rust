@@ -1,10 +1,10 @@
 # Shared by run.sh and soak.sh. Uses $rt, $rust, $net, $pw, $here, $work, and $db (the container).
 
-build() { # example
+build() { # example (or PACKAGE and EXAMPLES=--examples)
   echo "building..." >&2
   "$rt" run --rm -v "$here:/src:ro" -v "$work/target:/target" -v "$work/cargo:/usr/local/cargo/registry" \
     -w /src -e CARGO_TARGET_DIR=/target $rust \
-    cargo build --locked -q --release -p pqc-agility-ffi --example "$1"
+    cargo build --locked -q --release -p "${PACKAGE:-pqc-agility-ffi}" ${EXAMPLES:---example "$1"}
   # A certificate authority and a server certificate for this test only.
   "$rt" run --rm -v "$work/tls:/tls" $rust sh -ec '
     cd /tls; new="openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"

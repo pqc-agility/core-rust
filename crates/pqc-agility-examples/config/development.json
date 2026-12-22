@@ -1,0 +1,7 @@
+{
+  "config_version": 1,
+  "profile": "development",
+  "service_name": "customer-service",
+  "database": { "kind": "postgresql", "env_prefix": "PQCA_DB" },
+  "secrets": { "kind": "dev_database" }
+}

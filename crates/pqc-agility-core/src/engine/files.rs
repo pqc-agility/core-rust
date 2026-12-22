@@ -256,7 +256,7 @@ impl Engine {
             return fail(Reason::ValueMalformed);
         }
         let footer = reader.read_at(footer_at, flen).map_err(io)?;
-        let keys = block_on(self.inner.resolver.resolve(&header.binding))?;
+        let keys = block_on(self.inner.resolver.resolve_for_open(&header.binding))?;
         Ok(Located {
             keys,
             prefix,

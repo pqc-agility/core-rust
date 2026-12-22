@@ -15,6 +15,8 @@ name = "pqc_agility"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# The deployment configuration; named `pqca` here because this library is `pqc_agility`.
+pqca = { package = "pqc-agility", path = "../pqc-agility" }
 pqc-agility-core = { path = "../pqc-agility-core" }
 pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
 pqc-agility-provider-rustcrypto = { path = "../pqc-agility-provider-rustcrypto" }

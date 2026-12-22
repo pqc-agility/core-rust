@@ -244,9 +244,9 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - name: Dry-run publish in dependency order (each crate built from its own archive)
-        run: cargo publish --locked --workspace --dry-run --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl
+        run: cargo publish --locked --workspace --dry-run --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl --exclude pqc-agility-examples
       - name: Documentation with warnings as errors
-        run: cargo doc --locked --no-deps --workspace --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl
+        run: cargo doc --locked --no-deps --workspace --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl --exclude pqc-agility-examples
         env:
           RUSTDOCFLAGS: -D warnings
 

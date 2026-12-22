@@ -202,6 +202,14 @@ impl ValidationReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
 
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreError {}
+
 /// Result type of the ports.
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -522,6 +530,8 @@ pub fn normalize(rule: &str, value: &str) -> CoreResult<String> {
 struct CacheEntry {
     expires_at_ms: u64,
     keys: Arc<ResolvedFieldKeys>,
+    /// Holds the decapsulation key, or needs none (Mode A).
+    can_open: bool,
 }
 
 /// `IKeyResolver`: loads metadata and key material, imports keys into the providers the chain
@@ -607,31 +617,48 @@ impl KeyResolver {
         Ok(k)
     }
 
-    fn cached(&self, binding: &Binding, now: u64) -> Option<Arc<ResolvedFieldKeys>> {
+    fn cached(&self, binding: &Binding, now: u64, to_open: bool) -> Option<Arc<ResolvedFieldKeys>> {
         self.cache()
             .get(binding)
-            .filter(|e| now < e.expires_at_ms)
+            .filter(|e| now < e.expires_at_ms && (e.can_open || !to_open))
             .map(|e| e.keys.clone())
     }
 
-    /// Resolves the keys of one binding.
+    /// Resolves the keys of one binding for protecting values: a Mode B decapsulation key is not
+    /// loaded, so a writer that the secrets store refuses it can still protect (the writer cannot
+    /// read, Blueprint Section 9.2).
     pub async fn resolve(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        self.resolve_with(binding, false).await
+    }
+
+    /// Resolves the keys of one binding for opening values, including a Mode B decapsulation key.
+    pub async fn resolve_for_open(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
+        self.resolve_with(binding, true).await
+    }
+
+    async fn resolve_with(
+        &self,
+        binding: &Binding,
+        to_open: bool,
+    ) -> CoreResult<Arc<ResolvedFieldKeys>> {
         let now = self.clock.now_epoch_ms();
-        if let Some(keys) = self.cached(binding, now) {
+        if let Some(keys) = self.cached(binding, now, to_open) {
             return Ok(keys);
         }
-        let keys = Arc::new(self.load(binding).await?);
+        let keys = Arc::new(self.load(binding, to_open).await?);
+        let can_open = to_open || matches!(keys.encryption.mode, EncryptionMode::Symmetric(_));
         self.cache().insert(
             binding.clone(),
             CacheEntry {
                 expires_at_ms: now.saturating_add(self.ttl_ms),
                 keys: keys.clone(),
+                can_open,
             },
         );
         Ok(keys)
     }
 
-    async fn load(&self, binding: &Binding) -> CoreResult<ResolvedFieldKeys> {
+    async fn load(&self, binding: &Binding, to_open: bool) -> CoreResult<ResolvedFieldKeys> {
         let bi = self
             .metadata
             .blind_index_key(binding)
@@ -666,7 +693,7 @@ impl KeyResolver {
         encodings.value = enc.output_encoding;
         encodings.signature = sig.output_encoding;
         Ok(ResolvedFieldKeys {
-            encryption: self.encryption_from(enc).await?,
+            encryption: self.encryption_with(enc, to_open).await?,
             authentication: self.authentication_from(sig).await?,
             blind_index,
             encodings,
@@ -697,6 +724,15 @@ impl KeyResolver {
 
     /// Builds an encryption key from its metadata record (own or counterparty).
     pub async fn encryption_from(&self, rec: EncryptionKeyRecord) -> CoreResult<EncryptionKey> {
+        self.encryption_with(rec, true).await
+    }
+
+    /// Builds an encryption key; a Mode B decapsulation key only when `to_open`.
+    async fn encryption_with(
+        &self,
+        rec: EncryptionKeyRecord,
+        to_open: bool,
+    ) -> CoreResult<EncryptionKey> {
         let not_found = || CryptoError::new(Reason::KeyNotFound);
         let mode = match &rec.kem_algorithm {
             None => {
@@ -706,8 +742,8 @@ impl KeyResolver {
             Some(kem) => {
                 let public_key = rec.public_key.clone().ok_or_else(not_found)?;
                 let private_key = match rec.secret_key_ref.as_deref() {
-                    Some(r) => Some(self.import(kem, r, Some(&public_key)).await?),
-                    None => None,
+                    Some(r) if to_open => Some(self.import(kem, r, Some(&public_key)).await?),
+                    _ => None,
                 };
                 EncryptionMode::Kem {
                     algorithm: kem.clone(),
@@ -1547,7 +1583,7 @@ impl AsyncEngine {
             if value.binding.key_label != policy.key_label {
                 return fail(Reason::BindingMismatch);
             }
-            let keys = self.resolver.resolve(&value.binding).await?;
+            let keys = self.resolver.resolve_for_open(&value.binding).await?;
             self.core.open_field(&keys, ctx, value)
         }
         .await;
@@ -1942,7 +1978,7 @@ impl AsyncEngine {
         value: &ProtectedValue,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         let result = async {
-            let keys = self.resolver.resolve(&value.binding).await?;
+            let keys = self.resolver.resolve_for_open(&value.binding).await?;
             self.core.open_log_field(&keys, ctx, value)
         }
         .await;
@@ -1977,7 +2013,7 @@ impl AsyncEngine {
             if header.binding.key_label != key_label {
                 return fail(Reason::BindingMismatch);
             }
-            self.resolver.resolve(&header.binding).await
+            self.resolver.resolve_for_open(&header.binding).await
         }
         .await;
         self.note("file_keys_for_read", result)
@@ -2248,7 +2284,7 @@ impl AsyncEngine {
             if value.binding.key_label != policy.key_label {
                 return fail(Reason::BindingMismatch);
             }
-            let keys = self.resolver.resolve(&value.binding).await?;
+            let keys = self.resolver.resolve_for_open(&value.binding).await?;
             let k: SubjectCacheKey = (
                 value.binding.org_id.clone(),
                 data_subject_id.to_owned(),
@@ -2507,7 +2543,7 @@ impl Engine {
 
     /// Resolves the keys of one binding (blocking form of [`KeyResolver::resolve`]).
     pub fn resolve_keys(&self, binding: &Binding) -> CoreResult<Arc<ResolvedFieldKeys>> {
-        block_on(self.inner.resolver.resolve(binding))
+        block_on(self.inner.resolver.resolve_for_open(binding))
     }
 
     /// Seals an outbound message (Section 9.5) and returns the envelope JSON.

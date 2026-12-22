@@ -340,6 +340,81 @@ fn mode_b_write_only_deployment() {
     );
 }
 
+/// A secrets store that refuses one reference, as Vault or OpenBao refuse a writer the
+/// decapsulation key.
+struct Refusing {
+    inner: Arc<MemoryStore>,
+    refused: String,
+}
+
+impl pqc_agility_core::engine::SecretKeyStore for Refusing {
+    fn load(
+        &self,
+        reference: &str,
+    ) -> pqc_agility_core::engine::StoreResult<zeroize::Zeroizing<Vec<u8>>> {
+        if reference == self.refused {
+            return Err(pqc_agility_core::engine::StoreError(
+                "permission denied".into(),
+            ));
+        }
+        pqc_agility_core::engine::SecretKeyStore::load(&*self.inner, reference)
+    }
+}
+
+#[test]
+fn mode_b_writer_refused_the_private_key_protects_but_cannot_open() {
+    use pqc_agility_core::engine::KeyMetadataRepository;
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    let b = binding("customer-pii", 1);
+    s.store
+        .provision(
+            &s.chain,
+            &b,
+            &spec("ML-DSA-65", Some(hybrid::X25519_MLKEM768), true),
+        )
+        .unwrap();
+    let private_ref = s
+        .store
+        .encryption_key(&b)
+        .unwrap()
+        .unwrap()
+        .secret_key_ref
+        .unwrap();
+    // The writer: same metadata, but the secrets store refuses it the decapsulation key.
+    let writer = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        Arc::new(Refusing {
+            inner: s.store.clone(),
+            refused: private_ref,
+        }),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    );
+    let v = writer
+        .protect_field(&ctx("email"), b"erin@example.com", Some(ORG))
+        .unwrap();
+    assert!(writer.open_field(&ctx("email"), &v).is_err());
+    // The reader opens what the writer protected.
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &v).unwrap(),
+        b"erin@example.com"
+    );
+    // Opening after protecting loads the private key once the reader needs it (cache upgrade).
+    let w = s
+        .engine
+        .protect_field(&ctx("email"), b"frank@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(
+        *s.engine.open_field(&ctx("email"), &w).unwrap(),
+        b"frank@example.com"
+    );
+}
+
 #[test]
 fn composite_and_hybrid_key_sets() {
     let s = setup();
