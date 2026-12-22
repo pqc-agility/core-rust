@@ -5,7 +5,7 @@
 //! * every `unsafe` block holds one operation and carries a `// SAFETY:` comment;
 //! * every pointer argument is checked for null; input strings must be NUL-terminated UTF-8;
 //! * handles are created only by `*_open` (`Box::into_raw`) and released only by `*_close`;
-//! * returned strings are created only by [`out_string`] (`CString::into_raw`) and released only
+//! * returned strings are created only by `out_string` (`CString::into_raw`) and released only
 //!   by `pqca_string_free`, which wipes them first (they may hold plaintext);
 //! * no panic crosses the boundary: each call runs inside `catch_unwind`.
 //!
