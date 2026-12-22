@@ -19,7 +19,7 @@ use std::ptr;
 
 use zeroize::Zeroize;
 
-use crate::{CoreHandle, EngineHandle, FfiError, ProvisioningHandle, VERSION};
+use crate::{CoreHandle, EngineHandle, ErasureHandle, FfiError, ProvisioningHandle, VERSION};
 
 /// Success.
 pub const PQCA_OK: c_int = 0;
@@ -33,6 +33,9 @@ pub struct PqcaEngine(EngineHandle);
 
 /// Opaque provisioning handle (`pqca_provisioning` in C).
 pub struct PqcaProvisioning(ProvisioningHandle);
+
+/// Opaque erasure handle (`pqca_erasure` in C).
+pub struct PqcaErasure(ErasureHandle);
 
 /// Opaque sans-I/O core handle (`pqca_core` in C).
 pub struct PqcaCore(CoreHandle);
@@ -162,8 +165,8 @@ pub unsafe extern "C" fn pqca_engine_close(engine: *mut PqcaEngine) {
     }));
 }
 
-/// Runs an engine operation (`protect_field`, `open_field`, `blind_index_query`). The handle may
-/// be used from several threads at once. On success `*response_json` receives the response.
+/// Runs an engine operation (listed in `include/pqc_agility.h`). The handle may be used from
+/// several threads at once. On success `*response_json` receives the response.
 ///
 /// # Safety
 /// `engine` is null or an open handle; string arguments are null or NUL-terminated; `response_json` and `error_json` are null or point to writable pointer storage.
@@ -250,8 +253,8 @@ pub unsafe extern "C" fn pqca_provisioning_close(handle: *mut PqcaProvisioning) 
     }));
 }
 
-/// Runs a provisioning operation (`add_key_version`, `change_key_status`, `upsert_field_policy`,
-/// `assign_profile`, `evaluate_policy`, `verify_audit_chain`, `export_cbom`).
+/// Runs a provisioning operation (key versions, field policies, profiles, counterparties, the
+/// CBOM, the audit chain, rotation jobs; listed in `include/pqc_agility.h`).
 ///
 /// # Safety
 /// `handle` is null or an open handle; string arguments are null or NUL-terminated; `response_json` and `error_json` are null or point to writable pointer storage.
@@ -273,6 +276,95 @@ pub unsafe extern "C" fn pqca_provisioning_call(
             return invalid_argument(error_json, "operation or request_json");
         };
         // SAFETY: `handle` is non-null, came from `pqca_provisioning_open`, and is not closed
+        // while calls are running (API contract).
+        let h = unsafe { &*handle };
+        match h.0.call(op, req) {
+            Ok(resp) => {
+                out_string(response_json, &resp);
+                PQCA_OK
+            }
+            Err(e) => {
+                out_error(error_json, &e);
+                PQCA_ERROR
+            }
+        }
+    })
+}
+
+/// Opens the erasure service (erasure operator's database user) from a JSON configuration.
+///
+/// # Safety
+/// `config_json` is null or a NUL-terminated string; `out` and `error_json` are null or point to writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqca_erasure_open(
+    config_json: *const c_char,
+    out: *mut *mut PqcaErasure,
+    error_json: *mut *mut c_char,
+) -> c_int {
+    clear(error_json);
+    guarded(error_json, || {
+        if out.is_null() {
+            return invalid_argument(error_json, "out");
+        }
+        // SAFETY: `out` is non-null and points to writable storage for one handle pointer.
+        unsafe { *out = ptr::null_mut() };
+        let Some(config) = arg(config_json) else {
+            return invalid_argument(error_json, "config_json");
+        };
+        match ErasureHandle::open(config) {
+            Ok(h) => {
+                let raw = Box::into_raw(Box::new(PqcaErasure(h)));
+                // SAFETY: `out` is non-null and points to writable storage for one handle pointer.
+                unsafe { *out = raw };
+                PQCA_OK
+            }
+            Err(e) => {
+                out_error(error_json, &e);
+                PQCA_ERROR
+            }
+        }
+    })
+}
+
+/// Releases an erasure handle (null is ignored).
+///
+/// # Safety
+/// `handle` is null or a handle from `pqca_erasure_open` that has not been closed, with no call running on it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqca_erasure_close(handle: *mut PqcaErasure) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `handle` came from `pqca_erasure_open` and is closed once (API contract).
+        drop(unsafe { Box::from_raw(handle) });
+    }));
+}
+
+/// Runs an erasure operation (`set_retention`, `record_trigger`, `release_retention`,
+/// `set_legal_hold`, `release_legal_hold`, `request_erasure`, `process_due`, `cancel_request`,
+/// `reinstate`).
+///
+/// # Safety
+/// `handle` is null or an open handle; string arguments are null or NUL-terminated; `response_json` and `error_json` are null or point to writable pointer storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqca_erasure_call(
+    handle: *const PqcaErasure,
+    operation: *const c_char,
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+    error_json: *mut *mut c_char,
+) -> c_int {
+    clear(response_json);
+    clear(error_json);
+    guarded(error_json, || {
+        if handle.is_null() || response_json.is_null() {
+            return invalid_argument(error_json, "handle or response_json");
+        }
+        let (Some(op), Some(req)) = (arg(operation), arg(request_json)) else {
+            return invalid_argument(error_json, "operation or request_json");
+        };
+        // SAFETY: `handle` is non-null, came from `pqca_erasure_open`, and is not closed
         // while calls are running (API contract).
         let h = unsafe { &*handle };
         match h.0.call(op, req) {

@@ -302,6 +302,80 @@ impl MySqlErasureService {
         Ok(n)
     }
 
+    // ------------------------------------------------------------------------- legal holds
+
+    /// Places a legal hold on every key of a data subject (e.g., litigation); erasure of those
+    /// keys is deferred until the hold is released. The reason (1 to 200 characters) must not
+    /// contain personal data. Returns the number of keys held.
+    pub fn set_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<u64> {
+        check_ref(reason, "reason")?;
+        self.hold(org_id, data_subject_id, Some(reason), actor)
+    }
+
+    /// Releases a data subject's legal hold and records `hold_released`; a deferred erasure then
+    /// runs at the next [`Self::process_due`]. Returns the number of keys released.
+    pub fn release_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<u64> {
+        self.hold(org_id, data_subject_id, None, actor)
+    }
+
+    fn hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: Option<&str>,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<u64> {
+        check_actor(actor)?;
+        check_subject(org_id, data_subject_id)?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut tx = conn.start_transaction(TxOpts::default()).map_err(dbe)?;
+        let ms = time::now_ms();
+        tx.exec_drop(
+            format!(
+                "UPDATE {}.data_subject_keys SET legal_hold = ?, legal_hold_reason = ?, \
+                 last_updated_datetime = ?, last_updated_datetime_epoch = ?, last_updated_by_sm_memb_id = ? \
+                 WHERE org_id <=> ? AND data_subject_id = ?",
+                self.s
+            ),
+            (
+                reason.is_some(),
+                reason,
+                time::datetime(ms),
+                i64::try_from(ms).unwrap_or(i64::MAX),
+                &actor.actor_id,
+                org_id,
+                data_subject_id,
+            ),
+        )
+        .map_err(dbe)?;
+        // Every matched row changes (the update time), so this is the number of keys.
+        let n = tx.affected_rows();
+        if reason.is_none() && n > 0 {
+            self.event(
+                &mut tx,
+                org_id,
+                data_subject_id,
+                None,
+                "hold_released",
+                Self::reference(actor, "legal hold released"),
+                actor,
+            )?;
+        }
+        tx.commit().map_err(dbe)?;
+        Ok(n)
+    }
+
     // ------------------------------------------------------------------------- requests
 
     /// Records an erasure request (for one label, or all) and erases every label in scope whose

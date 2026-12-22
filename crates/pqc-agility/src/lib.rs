@@ -34,6 +34,9 @@ use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::provisioning::{ProvisioningConfig, ProvisioningError, ProvisioningResult};
 use serde_json::Value;
 
+pub mod erasure;
+pub mod rotation;
+
 pub use pqc_agility_core;
 pub use pqc_agility_core::cbom::CbomOptions;
 pub use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};

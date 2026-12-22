@@ -317,6 +317,80 @@ impl PgErasureService {
         Ok(n)
     }
 
+    // ------------------------------------------------------------------------- legal holds
+
+    /// Places a legal hold on every key of a data subject (e.g., litigation); erasure of those
+    /// keys is deferred until the hold is released. The reason (1 to 200 characters) must not
+    /// contain personal data. Returns the number of keys held.
+    pub fn set_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<u64> {
+        check_ref(reason, "reason")?;
+        self.hold(org_id, data_subject_id, Some(reason), actor)
+    }
+
+    /// Releases a data subject's legal hold and records `hold_released`; a deferred erasure then
+    /// runs at the next [`Self::process_due`]. Returns the number of keys released.
+    pub fn release_legal_hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<u64> {
+        self.hold(org_id, data_subject_id, None, actor)
+    }
+
+    fn hold(
+        &self,
+        org_id: Option<&str>,
+        data_subject_id: &str,
+        reason: Option<&str>,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<u64> {
+        check_actor(actor)?;
+        check_subject(org_id, data_subject_id)?;
+        let mut conn = self.pool.get()?;
+        let mut tx = conn.client()?.transaction().map_err(dbe)?;
+        let (now, epoch) = Self::now();
+        let n = tx
+            .execute(
+                &format!(
+                    "UPDATE {}.data_subject_keys SET legal_hold = $1, legal_hold_reason = $2, \
+                     last_updated_datetime = $3, last_updated_datetime_epoch = $4::bigint, \
+                     last_updated_by_sm_memb_id = $5::text::uuid \
+                     WHERE org_id IS NOT DISTINCT FROM $6::text::uuid AND data_subject_id = $7::text::uuid",
+                    self.s
+                ),
+                &[
+                    &reason.is_some(),
+                    &reason,
+                    &now,
+                    &epoch,
+                    &actor.actor_id,
+                    &org_id,
+                    &data_subject_id,
+                ],
+            )
+            .map_err(dbe)?;
+        if reason.is_none() && n > 0 {
+            self.event(
+                &mut tx,
+                org_id,
+                data_subject_id,
+                None,
+                "hold_released",
+                Self::reference(actor, "legal hold released"),
+                actor,
+            )?;
+        }
+        tx.commit().map_err(dbe)?;
+        Ok(n)
+    }
+
     // ------------------------------------------------------------------------- requests
 
     /// Records an erasure request (for one label, or all) and erases every label in scope whose

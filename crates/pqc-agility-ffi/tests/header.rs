@@ -28,7 +28,7 @@ fn header_matches_exports() {
         .map(|rest| rest.split('(').next().unwrap().to_owned())
         .collect();
     assert_eq!(declared, exported);
-    assert_eq!(exported.len(), 11);
+    assert_eq!(exported.len(), 14);
     for (name, value) in [
         ("PQCA_OK", 0),
         ("PQCA_ERROR", 1),

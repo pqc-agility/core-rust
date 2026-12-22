@@ -1,14 +1,17 @@
 //! C ABI of the PQC Agility library, for language bindings (Blueprint Section 6.4; contracts
 //! Section 1). The C declarations are in `include/pqc_agility.h`; [`abi`] implements them.
 //!
-//! This module is the safe layer behind the ABI: configuration, the two handles, and the
+//! This module is the safe layer behind the ABI: configuration, the handles, and the
 //! operations, all as JSON text in and out. The C boundary only converts pointers and strings.
 //!
 //! * **Engine** ([`EngineHandle`]): the blocking engine over a Rust store adapter (PostgreSQL or
-//!   MySQL/MariaDB) for one service: `protect_field`, `open_field`, `blind_index_query`.
-//! * **Provisioning** ([`ProvisioningHandle`]): `add_key_version`, `change_key_status`,
-//!   `upsert_field_policy`, `assign_profile`, `evaluate_policy`, `verify_audit_chain`,
-//!   `export_cbom` (the live CBOM, CycloneDX 1.6).
+//!   MySQL/MariaDB) for one service: fields, per-data-subject fields, messages
+//!   between organizations, public keys, and rotation batches.
+//! * **Provisioning** ([`ProvisioningHandle`]): key versions, field policies, profiles,
+//!   counterparties, the live CBOM (CycloneDX 1.6), the audit chain, and rotation jobs.
+//! * **Erasure** ([`ErasureHandle`]): retention rules, legal holds, and erasure requests, under
+//!   the erasure operator's database user.
+//! * **Core** ([`CoreHandle`]): the sans-I/O core.
 //!
 //! Operations are selected by name, so new ones never change the C ABI. Byte strings (plaintext)
 //! are Base64 in JSON. Database credentials are read from the environment (`{prefix}_PASSWORD_FILE`
@@ -28,8 +31,11 @@ use zeroize::Zeroizing;
 
 pub mod abi;
 pub mod core_form;
+mod erasure;
+mod rotation;
 
 pub use core_form::CoreHandle;
+pub use erasure::ErasureHandle;
 pub(crate) use pqca::CryptoSettings;
 
 /// Library version.
@@ -254,6 +260,9 @@ fn cfg<T>(r: FfiResult<T>) -> FfiResult<T> {
 /// The runtime handle: the blocking engine of one service.
 pub struct EngineHandle {
     engine: Engine,
+    /// The configuration, to bind rotation layouts (it holds no secrets).
+    config: String,
+    targets: rotation::Targets,
 }
 
 impl std::fmt::Debug for EngineHandle {
@@ -269,6 +278,8 @@ impl EngineHandle {
         use pqca::FromConfig as _;
         Ok(Self {
             engine: Engine::from_config(config_json)?,
+            config: config_json.to_owned(),
+            targets: rotation::Targets::default(),
         })
     }
 
@@ -424,7 +435,13 @@ impl EngineHandle {
                 )?;
                 json!({ "blind_indexes": values }).to_string()
             }
-            other => return Err(FfiError::request(format!("unknown operation {other}"))),
+            other => {
+                match rotation::engine_call(&self.engine, &self.config, &self.targets, other, req)?
+                {
+                    Some(out) => out,
+                    None => return Err(FfiError::request(format!("unknown operation {other}"))),
+                }
+            }
         };
         Ok(Zeroizing::new(out))
     }
@@ -643,7 +660,10 @@ impl ProvisioningHandle {
                 let n = both!(self, p => p.verify_audit_chain())?;
                 json!({ "events": n }).to_string()
             }
-            other => return Err(FfiError::request(format!("unknown operation {other}"))),
+            other => match rotation::provisioning_call(&self.inner, other, &req)? {
+                Some(out) => out,
+                None => return Err(FfiError::request(format!("unknown operation {other}"))),
+            },
         };
         Ok(Zeroizing::new(out))
     }

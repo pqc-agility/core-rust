@@ -1,11 +1,19 @@
 /*
  * PQC Agility library: C ABI (crate pqc-agility-ffi). Apache-2.0.
  *
- * Three opaque handles, each driven by named operations with JSON requests and responses, so
+ * Four opaque handles, each driven by named operations with JSON requests and responses, so
  * new operations never change this ABI:
- *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query
+ *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query,
+ *     protect_subject_field, open_subject_field, seal_wire, open_wire, public_keys,
+ *     invalidate_counterparty, clear_wire_cache; rotation batches: rotate_batch, validate_batch
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
- *     evaluate_policy, verify_audit_chain, export_cbom
+ *     evaluate_policy, verify_audit_chain, export_cbom, register_counterparty,
+ *     set_counterparty_status, import_counterparty_keys, upsert_wire_channel_policy; rotation
+ *     jobs: plan_rotation, approve_rotation, start_rotation, cancel_rotation, record_checks,
+ *     complete_validation, cut_over
+ *   - erasure (the erasure operator's database user): set_retention, record_trigger,
+ *     release_retention, set_legal_hold, release_legal_hold, request_erasure, process_due,
+ *     cancel_request, reinstate
  *   - core (sans-I/O: the host performs I/O and passes resolved keys): import_field_keys,
  *     import_wire_keys, release_keys, protect_field, open_field, blind_indexes,
  *     protect_log_field, open_log_field, protect_subject_field, verify_subject_field,
@@ -43,6 +51,7 @@ extern "C" {
 
 typedef struct pqca_engine pqca_engine;
 typedef struct pqca_provisioning pqca_provisioning;
+typedef struct pqca_erasure pqca_erasure;
 typedef struct pqca_core pqca_core;
 
 /* The library version (static; do not free). */
@@ -59,6 +68,12 @@ int pqca_provisioning_open(const char *config_json, pqca_provisioning **out, cha
 void pqca_provisioning_close(pqca_provisioning *handle);
 int pqca_provisioning_call(const pqca_provisioning *handle, const char *operation,
                            const char *request_json, char **response_json, char **error_json);
+
+/* Retention-aware erasure (erasure operator role). */
+int pqca_erasure_open(const char *config_json, pqca_erasure **out, char **error_json);
+void pqca_erasure_close(pqca_erasure *handle);
+int pqca_erasure_call(const pqca_erasure *handle, const char *operation, const char *request_json,
+                      char **response_json, char **error_json);
 
 /* Sans-I/O core: no database, network, file, or clock access. Key sets imported with
  * import_field_keys are held under an opaque keys_id until release_keys or pqca_core_close, which

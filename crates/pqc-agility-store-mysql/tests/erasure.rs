@@ -21,11 +21,11 @@ use pqc_agility_core::engine::{Engine, SubjectPorts, SystemClock};
 use pqc_agility_core::memory::KeySetSpec;
 use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::retention::{RetentionRule, add_days};
-use pqc_agility_core::subject::{DataSubjectKeyRepository, LocalKeyWrapper};
+use pqc_agility_core::subject::LocalKeyWrapper;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_mysql::dev::{DevProvisioner, DevSecretStore};
 use pqc_agility_store_mysql::erasure::MySqlErasureService;
-use pqc_agility_store_mysql::provisioning::ActorContext;
+use pqc_agility_store_mysql::provisioning::{ActorContext, ProvisioningError};
 use pqc_agility_store_mysql::{MySqlConfig, MySqlStore};
 
 const ACTOR: &str = "0190f1a2-0000-7000-8000-000000000001";
@@ -86,7 +86,7 @@ fn retention_aware_erasure() {
     };
     let (rt_pool, rt_secrets, rt) = open("pqca_rt", "rt-test-only");
     let (prov_pool, prov_secrets, _) = open("pqca_prov", "prov-test-only");
-    let (erase_pool, _, erase_store) = open("pqca_erase", "erase-test-only");
+    let (erase_pool, _, _) = open("pqca_erase", "erase-test-only");
 
     // Two personal-data categories of one customer, each under its own label with a Mode C KEK.
     let (org, service) = (uuid(), format!("bank-{}", &uuid()[24..]));
@@ -348,9 +348,15 @@ fn retention_aware_erasure() {
     let vb = engine()
         .protect_subject_field(&ctx("pan_number", &bob), b"BOB", &bob, Some(&org))
         .unwrap();
-    erase_store
-        .set_legal_hold(Some(&org), &bob, Some("Litigation hold LH-12"))
-        .unwrap();
+    assert!(matches!(
+        svc.set_legal_hold(Some(&org), &bob, " ", &actor("LH-12")),
+        Err(ProvisioningError::Invalid(_))
+    ));
+    assert_eq!(
+        svc.set_legal_hold(Some(&org), &bob, "Litigation hold LH-12", &actor("LH-12"))
+            .unwrap(),
+        1
+    );
     let d = svc
         .request_erasure(
             Some(&org),
@@ -363,7 +369,11 @@ fn retention_aware_erasure() {
         .unwrap();
     assert!(d.erased.is_empty() && d.deferred[0].legal_hold);
     assert_eq!(svc.process_due(today, 100, &actor("JOB")).unwrap().len(), 0);
-    erase_store.set_legal_hold(Some(&org), &bob, None).unwrap();
+    assert_eq!(
+        svc.release_legal_hold(Some(&org), &bob, &actor("LH-12"))
+            .unwrap(),
+        1
+    );
     assert!(
         svc.process_due(today, 100, &actor("JOB"))
             .unwrap()

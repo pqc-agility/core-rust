@@ -1556,6 +1556,7 @@ name = "pqc-agility-ffi"
 version = "0.1.0-beta.4"
 dependencies = [
  "base64 0.22.1",
+ "mysql",
  "pqc-agility",
  "pqc-agility-core",
  "pqc-agility-keywrap-awskms",
