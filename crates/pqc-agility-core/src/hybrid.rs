@@ -1,4 +1,5 @@
-//! Hybrid key encapsulation `X25519MLKEM768` (Blueprint Section 9.2; NIST IR 8547 Section 3.2.1).
+//! Post-quantum hybrid key encapsulation `X25519MLKEM768` (Blueprint Section 9.2; NIST IR 8547
+//! Section 3.2.1).
 //!
 //! Composed from any providers' `ML-KEM-768` and `X25519` components:
 //!
@@ -20,7 +21,7 @@ use crate::provider::{
     CryptoProvider, GeneratedKey, KeyHandle, ProviderError, ProviderResult, move_secret,
 };
 
-/// Registry name of the hybrid KEM.
+/// Registry name of the post-quantum hybrid KEM.
 pub const X25519_MLKEM768: &str = "X25519MLKEM768";
 /// Post-quantum component (first in the fixed order).
 pub const PQ_COMPONENT: &str = "ML-KEM-768";
@@ -33,7 +34,7 @@ const MLKEM768_PUBLIC: usize = 1184;
 const MLKEM768_CIPHERTEXT: usize = 1088;
 const X25519_LEN: usize = 32;
 
-/// Private key of the hybrid: one handle per component.
+/// Private key of the post-quantum hybrid: one handle per component.
 struct HybridPrivateKey {
     pq: KeyHandle,
     classical: KeyHandle,
@@ -50,7 +51,7 @@ fn parts(key: &KeyHandle) -> ProviderResult<&HybridPrivateKey> {
     key.material_for::<HybridPrivateKey>(CORE_PROVIDER, X25519_MLKEM768)
 }
 
-/// The hybrid shared secret `Z'`, both parts held by the post-quantum provider.
+/// The post-quantum hybrid shared secret `Z'`, both parts held by the post-quantum provider.
 #[derive(Debug)]
 pub struct HybridSecret {
     z_mlkem: KeyHandle,
@@ -64,7 +65,7 @@ impl HybridSecret {
     }
 }
 
-/// Result of a hybrid encapsulation.
+/// Result of a post-quantum hybrid encapsulation.
 #[derive(Debug)]
 pub struct HybridEncapsulation {
     /// ML-KEM-768 ciphertext || X25519 ephemeral public key (1,120 bytes).
@@ -73,7 +74,7 @@ pub struct HybridEncapsulation {
     pub shared_secret: HybridSecret,
 }
 
-/// Generates a hybrid key pair. `pq` and `classical` may be the same provider.
+/// Generates a post-quantum hybrid key pair. `pq` and `classical` may be the same provider.
 pub fn generate(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
@@ -93,7 +94,8 @@ pub fn generate(
     Ok(GeneratedKey { handle, public })
 }
 
-/// Imports a stored hybrid private key (ML-KEM-768 decapsulation key || X25519 scalar).
+/// Imports a stored post-quantum hybrid private key (ML-KEM-768 decapsulation key || X25519
+/// scalar).
 pub fn import(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
@@ -112,7 +114,7 @@ pub fn import(
     Ok(KeyHandle::new(X25519_MLKEM768, CORE_PROVIDER, key))
 }
 
-/// Exports a hybrid private key for storage in the secrets store (provisioning only).
+/// Exports a post-quantum hybrid private key for storage in the secrets store (provisioning only).
 pub fn export(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
@@ -124,7 +126,7 @@ pub fn export(
     Ok(out)
 }
 
-/// Encapsulates to a hybrid public key.
+/// Encapsulates to a post-quantum hybrid public key.
 pub fn encapsulate(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,
@@ -150,7 +152,8 @@ pub fn encapsulate(
     })
 }
 
-/// Decapsulates a hybrid ciphertext. Failure of either component fails the whole operation.
+/// Decapsulates a post-quantum hybrid ciphertext. Failure of either component fails the whole
+/// operation.
 pub fn decapsulate(
     pq: &dyn CryptoProvider,
     classical: &dyn CryptoProvider,

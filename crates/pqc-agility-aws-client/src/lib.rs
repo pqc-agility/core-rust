@@ -4,9 +4,9 @@
 //! * **Signing:** AWS Signature Version 4 ([`pqc_agility_aws_sigv4`], verified against AWS's
 //!   published examples); credentials from a [`CredentialSource`] on every request.
 //! * **Transport:** HTTPS only unless [`AwsConfig::allow_plain_http`] is set (local emulators);
-//!   TLS over aws-lc-rs with the hybrid `X25519MLKEM768` key exchange preferred; FIPS endpoints
-//!   on request; no redirects; size-limited responses; a global timeout and bounded retries
-//!   (transport failures, 5xx responses, throttling, and internal errors).
+//!   TLS over aws-lc-rs with the post-quantum hybrid `X25519MLKEM768` key exchange preferred; FIPS
+//!   endpoints on request; no redirects; size-limited responses; a global timeout and bounded
+//!   retries (transport failures, 5xx responses, throttling, and internal errors).
 //! * **Errors** carry the service's error type (for example `AccessDeniedException`), never
 //!   credentials, request bodies, or response bodies.
 //! * **Blocking I/O:** call from a thread that may block.
@@ -305,7 +305,7 @@ impl AwsJsonClient {
     }
 }
 
-/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the hybrid
+/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the post-quantum hybrid
 /// `X25519MLKEM768` first (Blueprint Sections 5 and 7.7).
 fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())

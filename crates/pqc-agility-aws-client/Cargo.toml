@@ -1,6 +1,6 @@
 [package]
 name = "pqc-agility-aws-client"
-description = "AWS JSON 1.1 client shared by the PQC Agility AWS adapters (KMS key wrapping, Secrets Manager): SigV4, bounded retries, hybrid post-quantum TLS"
+description = "AWS JSON 1.1 client shared by the PQC Agility AWS adapters (KMS key wrapping, Secrets Manager): SigV4, bounded retries, post-quantum hybrid TLS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

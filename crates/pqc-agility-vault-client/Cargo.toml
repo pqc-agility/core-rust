@@ -1,6 +1,6 @@
 [package]
 name = "pqc-agility-vault-client"
-description = "HashiCorp Vault / OpenBao HTTP client shared by the PQC Agility Transit and KV adapters (blocking I/O, hybrid post-quantum TLS)"
+description = "HashiCorp Vault / OpenBao HTTP client shared by the PQC Agility Transit and KV adapters (blocking I/O, post-quantum hybrid TLS)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

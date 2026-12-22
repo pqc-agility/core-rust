@@ -11,7 +11,7 @@ use crate::crypto_core::{
 /// Plaintext of a database field or log field, and a blind-index query value: 4 MiB.
 pub const MAX_FIELD_PLAINTEXT: usize = 4 * 1024 * 1024;
 /// A stored value (`[kem_ciphertext ||] IV || ciphertext`): the plaintext limit plus 4 KiB for the
-/// KEM ciphertext (ML-KEM-1024: 1,568 bytes; hybrid: 1,120 bytes) and the IV.
+/// KEM ciphertext (ML-KEM-1024: 1,568 bytes; post-quantum hybrid: 1,120 bytes) and the IV.
 pub const MAX_STORED_VALUE: usize = MAX_FIELD_PLAINTEXT + 4 * 1024;
 /// A signature or MAC: 64 KiB (SLH-DSA-SHA2-256f: 49,856 bytes).
 pub const MAX_SIGNATURE: usize = 64 * 1024;

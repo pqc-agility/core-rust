@@ -12,7 +12,7 @@
 //! * [`audit`]: the `AUDIT_EVENT:v1` hash chain of the key lifecycle audit log.
 //! * [`provider`]: the backend-neutral cryptographic provider port.
 //! * [`chain`]: the provider chain and the startup capability check (Sections 6.1, 6.2, 6.4).
-//! * [`hybrid`]: the `X25519MLKEM768` hybrid KEM composed from provider components.
+//! * [`hybrid`]: the `X25519MLKEM768` post-quantum hybrid KEM composed from provider components.
 //! * [`composite`]: RFC 10073 composite signatures (all three registry combinations).
 //! * [`crypto_core`]: the sans-I/O cryptographic core—database fields, blind indexes, and log fields
 //!   with encrypt-then-sign/MAC and verify-before-decrypt, and `WIRE:v1` envelopes (interface

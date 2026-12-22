@@ -14,8 +14,8 @@
 //!   `{name_prefix}*`; the provisioning principal needs `secretsmanager:CreateSecret`,
 //!   `secretsmanager:TagResource`, and `secretsmanager:DeleteSecret` there. A customer-managed KMS
 //!   key for the secrets is configured in Secrets Manager itself.
-//! * **Transport and credentials:** see [`pqc_agility_aws_client`] (SigV4, HTTPS with hybrid
-//!   post-quantum TLS, FIPS endpoints on request, bounded retries).
+//! * **Transport and credentials:** see [`pqc_agility_aws_client`] (SigV4, HTTPS with post-quantum
+//!   hybrid post-quantum TLS, FIPS endpoints on request, bounded retries).
 
 use std::sync::Arc;
 

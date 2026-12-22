@@ -1,11 +1,11 @@
 //! Provider chain and startup capability check (Blueprint Sections 6.1, 6.2, and 6.4).
 //!
 //! Providers are tried in order. For each enabled algorithm the chain selects the first provider
-//! that supports it. Hybrid and composite algorithms are composed in the core from their
-//! components, which may come from different providers. When the policy profile requires a
+//! that supports it. Post-quantum hybrid and composite algorithms are composed in the core from
+//! their components, which may come from different providers. When the policy profile requires a
 //! validated module, only validated providers are eligible—except for the classical component of a
-//! hybrid or composite scheme, which NIST IR 8547 (Section 3.2) allows outside the validated
-//! boundary as long as the post-quantum component is inside it.
+//! post-quantum hybrid or composite scheme, which NIST IR 8547 (Section 3.2) allows outside the
+//! validated boundary as long as the post-quantum component is inside it.
 
 use std::sync::Arc;
 
@@ -48,10 +48,10 @@ impl CapabilityReport {
 pub enum ServedRole {
     /// The provider implements the algorithm itself.
     Direct,
-    /// The provider serves the post-quantum component of a hybrid or composite.
+    /// The provider serves the post-quantum component of a post-quantum hybrid or composite.
     PqComponent,
-    /// The provider serves the classical component of a hybrid or composite (permitted outside a
-    /// validated module, NIST IR 8547 Section 3.2).
+    /// The provider serves the classical component of a post-quantum hybrid or composite (permitted
+    /// outside a validated module, NIST IR 8547 Section 3.2).
     ClassicalComponent,
 }
 
@@ -79,7 +79,8 @@ impl ServedRole {
 /// One enabled algorithm as a provider serves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedAlgorithm {
-    /// The enabled algorithm (`algorithm_name`; for a hybrid or composite, its own name).
+    /// The enabled algorithm (`algorithm_name`; for a post-quantum hybrid or composite, its own
+    /// name).
     pub algorithm: String,
     /// How the provider serves it.
     pub role: ServedRole,

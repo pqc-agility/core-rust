@@ -12,7 +12,7 @@
 //! * **Least privilege:** the principal needs only `kms:Encrypt` and `kms:Decrypt` on the version's
 //!   key; a key policy condition on `kms:EncryptionContext:pqca-purpose` can restrict it further.
 //! * **Transport:** the shared [`pqc_agility_aws_client`] (HTTPS only unless `allow_plain_http`
-//!   is set for local emulators; hybrid post-quantum TLS; FIPS endpoints on request; no
+//!   is set for local emulators; post-quantum hybrid TLS; FIPS endpoints on request; no
 //!   redirects; size-limited responses; a global timeout and bounded retries).
 //! * **Blocking I/O:** call from a thread that may block (an asynchronous host uses the engine's
 //!   blocking form on its blocking pool).

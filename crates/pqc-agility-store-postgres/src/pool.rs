@@ -209,8 +209,8 @@ impl PgConfig {
     }
 
     /// TLS 1.2+ with certificate and host-name verification over the aws-lc-rs provider, whose
-    /// default key-exchange groups put the hybrid X25519MLKEM768 first (used when the server
-    /// offers it, for example PostgreSQL built with OpenSSL 3.5 or later).
+    /// default key-exchange groups put the post-quantum hybrid X25519MLKEM768 first (used when the
+    /// server offers it, for example PostgreSQL built with OpenSSL 3.5 or later).
     fn tls(&self) -> StoreResult<MakeRustlsConnect> {
         let mut roots = RootCertStore::empty();
         match &self.ca_file {

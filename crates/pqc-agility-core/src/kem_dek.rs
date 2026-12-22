@@ -3,7 +3,7 @@
 //! The KEM shared secret is never used directly as an encryption key. The 32-byte data key is
 //! derived with HKDF-SHA-256 (RFC 5869; an approved two-step KDF under NIST SP 800-56C):
 //!
-//! * input keying material: the ML-KEM shared secret, or for hybrid `X25519MLKEM768`,
+//! * input keying material: the ML-KEM shared secret, or for post-quantum hybrid `X25519MLKEM768`,
 //!   `Z_MLKEM || Z_X25519` in that fixed order;
 //! * salt: empty;
 //! * info: the canonical encoding of `KEM_DEK:v1`, `org_id`, `key_label`, `key_version`,
@@ -73,7 +73,7 @@ pub fn derive_dek_with_info(
 
 /// Derives the data key through a provider. The key never leaves the provider: it is returned as
 /// a handle bound to `data_algorithm` (e.g., `AES-256-CTR`). `ikm` holds the shared-secret parts
-/// in their fixed order (one for pure ML-KEM; `Z_MLKEM`, `Z_X25519` for the hybrid).
+/// in their fixed order (one for pure ML-KEM; `Z_MLKEM`, `Z_X25519` for the post-quantum hybrid).
 pub fn derive_dek_handle(
     provider: &dyn crate::provider::CryptoProvider,
     ikm: &[&crate::provider::KeyHandle],

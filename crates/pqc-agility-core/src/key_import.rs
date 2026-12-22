@@ -7,7 +7,7 @@ use crate::crypto_core::{CoreResult, CryptoError, Reason};
 use crate::provider::KeyHandle;
 use crate::{composite, hybrid};
 
-/// Imports a secret or private key in its stored format. Hybrid (`X25519MLKEM768`) and
+/// Imports a secret or private key in its stored format. Post-quantum hybrid (`X25519MLKEM768`) and
 /// composite keys are assembled from their components' providers. When `public_key` is given,
 /// a single-algorithm private key must match it (SHA-256 fingerprint), so a substituted key in the
 /// secrets store is refused before use.

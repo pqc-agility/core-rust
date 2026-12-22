@@ -16,7 +16,7 @@
 //! * **Least privilege:** the token needs only `update` on `{mount}/encrypt/{key}` and
 //!   `{mount}/decrypt/{key}`. Key creation and rotation are provisioning tasks.
 //! * **Transport and tokens:** the shared [`pqc_agility_vault_client`] (HTTPS only unless
-//!   `allow_plain_http` is set for development servers; hybrid post-quantum TLS; redirects not
+//!   `allow_plain_http` is set for development servers; post-quantum hybrid TLS; redirects not
 //!   followed, so the token is never forwarded; size-limited responses; a global timeout and
 //!   bounded retries).
 //! * **Blocking I/O:** call from a thread that may block (in an async runtime, from a blocking

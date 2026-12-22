@@ -1,9 +1,10 @@
 //! `aws-lc-rs` backend for the PQC Agility provider chain.
 //!
 //! Supported (registry `algorithm_name`): `AES-256-CTR`, `HMAC-SHA256/384/512`, `SHA-256/384/512`,
-//! `HKDF-SHA-256`, `AES-256-KW`, `ML-KEM-768`, `ML-KEM-1024`, `X25519` (hybrid component),
-//! `ML-DSA-65`, `ML-DSA-87`, and `Ed25519`. Everything else—SLH-DSA, KMAC256, XChaCha20, Ed448,
-//! ECDSA-P384, HQC—is reported as unsupported, so the provider chain routes it to another backend.
+//! `HKDF-SHA-256`, `AES-256-KW`, `ML-KEM-768`, `ML-KEM-1024`, `X25519` (component of a post-quantum
+//! hybrid), `ML-DSA-65`, `ML-DSA-87`, and `Ed25519`. Everything else—SLH-DSA, KMAC256, XChaCha20,
+//! Ed448, ECDSA-P384, HQC—is reported as unsupported, so the provider chain routes it to another
+//! backend.
 //!
 //! Keys live in [`KeyHandle`]s whose material is private to this crate: parsed aws-lc-rs key
 //! objects for asymmetric keys and zeroized buffers for symmetric keys and secrets.

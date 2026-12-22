@@ -73,8 +73,9 @@ const CANDIDATES: &[&str] = &[
 ];
 
 /// Algorithms reported as validated when the FIPS provider is active (CMVP #5586 security policy:
-/// ML-KEM, ML-DSA, SLH-DSA, AES, HMAC, KMAC, HKDF, SHA-2 and SHA-3). Classical hybrid components
-/// are not claimed; the provider chain allows them outside the validated boundary.
+/// ML-KEM, ML-DSA, SLH-DSA, AES, HMAC, KMAC, HKDF, SHA-2 and SHA-3). Classical components of
+/// post-quantum hybrids are not claimed; the provider chain allows them outside the validated
+/// boundary.
 const VALIDATED_IN_FIPS_MODE: &[&str] = &[
     "AES-256-CTR",
     "AES-256-KW",

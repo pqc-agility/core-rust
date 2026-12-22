@@ -364,7 +364,7 @@ mod tests {
     }
 }
 
-/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the hybrid
+/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the post-quantum hybrid
 /// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
 /// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
 /// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.

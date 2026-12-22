@@ -484,9 +484,9 @@ fn is_mac(algorithm: &str) -> bool {
 }
 
 /// Refuses to protect new data with a public-key algorithm that is not post-quantum on its own
-/// (Blueprint Section 7.2): classical algorithms exist only inside hybrids and composites, and
-/// for verifying existing data. Provisioning checks this too; checking again at use means a key
-/// row changed in the metadata store cannot downgrade new values.
+/// (Blueprint Section 7.2): classical algorithms exist only inside post-quantum hybrids and
+/// composites, and for verifying existing data. Provisioning checks this too; checking again at use
+/// means a key row changed in the metadata store cannot downgrade new values.
 fn require_post_quantum(algorithm: &str) -> CoreResult<()> {
     match crate::policy::nist_security_category(algorithm) {
         Some(_) => Ok(()),

@@ -2,9 +2,9 @@
 //! the KV secrets-store adapter. Vault and OpenBao expose the same API, so one client serves both.
 //!
 //! * **Transport:** HTTPS only unless [`VaultConfig::allow_plain_http`] is set (development
-//!   servers); TLS over aws-lc-rs with the hybrid `X25519MLKEM768` key exchange preferred;
-//!   redirects are not followed, so the token is never forwarded; responses are size limited; a
-//!   global timeout and bounded retries (transport failures and 5xx responses) apply.
+//!   servers); TLS over aws-lc-rs with the post-quantum hybrid `X25519MLKEM768` key exchange
+//!   preferred; redirects are not followed, so the token is never forwarded; responses are size
+//!   limited; a global timeout and bounded retries (transport failures and 5xx responses) apply.
 //! * **Tokens:** a [`TokenSource`] supplies the token for each request: [`KubernetesAuth`] (the
 //!   pod's service-account token exchanged for a short-lived Vault token, renewed before it
 //!   expires), [`TokenFile`] (re-read on every request, so a Vault Agent or OpenBao Agent sink can
@@ -506,7 +506,7 @@ impl VaultClient {
     }
 }
 
-/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the hybrid
+/// TLS over the aws-lc-rs provider, whose default key-exchange groups put the post-quantum hybrid
 /// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
 /// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
 /// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.

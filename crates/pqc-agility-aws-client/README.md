@@ -1,6 +1,6 @@
 # pqc-agility-aws-client
 
-AWS JSON 1.1 client shared by the PQC Agility AWS adapters (KMS key wrapping, Secrets Manager): SigV4, bounded retries, hybrid post-quantum TLS.
+AWS JSON 1.1 client shared by the PQC Agility AWS adapters (KMS key wrapping, Secrets Manager): SigV4, bounded retries, post-quantum hybrid TLS.
 
 Part of **PQC Agility**, a library for post-quantum cryptographic agility of application data:
 database fields, blind indexes, log fields, files, and messages between organizations, with

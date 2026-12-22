@@ -34,11 +34,11 @@
 //! package's native backend running `auto` can delegate individual algorithms to the core
 //! (`random_bytes`, `generate_key`, `digest`, `mac`, `mac_verify`, `encrypt`, `decrypt`,
 //! `kem_encapsulate`, `kem_decapsulate`, `sign`, `verify`). Keys are passed per call in their
-//! stored formats. Served: post-quantum, hybrid, and composite KEMs and signatures at security
-//! category 3 or above (the default floor, Blueprint Section 7.7), AES-256-CTR, the registry's
-//! MACs, and SHA-2 hashes. Classical algorithms are served only inside hybrids and composites.
-//! The `X25519MLKEM768` shared secret is the ML-KEM secret followed by the X25519 secret, the
-//! order `KEM_DEK:v1` uses.
+//! stored formats. Served: post-quantum, post-quantum hybrid, and composite KEMs and signatures at
+//! security category 3 or above (the default floor, Blueprint Section 7.7), AES-256-CTR, the
+//! registry's MACs, and SHA-2 hashes. Classical algorithms are served only inside post-quantum
+//! hybrids and composites. The `X25519MLKEM768` shared secret is the ML-KEM secret followed by the
+//! X25519 secret, the order `KEM_DEK:v1` uses.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -67,7 +67,7 @@ use crate::{
     opt_str, opt_u32, parse, str_field, u32_field, wipe_json,
 };
 
-/// The provider serving an algorithm, or the two serving a hybrid or composite.
+/// The provider serving an algorithm, or the two serving a post-quantum hybrid or composite.
 enum Served<'a> {
     One(&'a dyn CryptoProvider),
     Two(&'a dyn CryptoProvider, &'a dyn CryptoProvider),
@@ -354,7 +354,8 @@ impl CoreHandle {
         })
     }
 
-    /// The single provider serving `algorithm`, or the two serving a hybrid or composite.
+    /// The single provider serving `algorithm`, or the two serving a post-quantum hybrid or
+    /// composite.
     fn resolve(&self, algorithm: &str) -> FfiResult<Served<'_>> {
         let at = |i: usize| {
             self.chain.provider(i).ok_or_else(|| FfiError {

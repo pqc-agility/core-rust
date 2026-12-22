@@ -8,8 +8,8 @@
 //! handle can use it, and a handle is bound to one algorithm, so a key loaded for encryption cannot
 //! be used as a MAC or signature key (three-way key isolation, Section 8.2). Key bytes leave a
 //! provider only through [`CryptoProvider::export_key`], which exists for provisioning (storing a
-//! new key in the secrets store), for composing hybrid schemes across providers, and for tests.
-//! Public keys are not secret and are passed as bytes.
+//! new key in the secrets store), for composing post-quantum hybrid schemes across providers, and
+//! for tests. Public keys are not secret and are passed as bytes.
 //!
 //! Errors are deliberately coarse; callers surface one uniform error (Section 9.6).
 
@@ -57,7 +57,8 @@ pub struct KeyHandle {
 }
 
 impl KeyHandle {
-    /// Creates a handle. Called by providers (and by the core for hybrid and composite keys).
+    /// Creates a handle. Called by providers (and by the core for post-quantum hybrid and composite
+    /// keys).
     pub fn new<M: Any + Send + Sync>(algorithm: &str, provider: &'static str, material: M) -> Self {
         Self {
             algorithm: algorithm.to_owned(),
@@ -256,8 +257,8 @@ pub trait CryptoProvider: Send + Sync {
     }
 
     /// HKDF extract-and-expand (e.g., `HKDF-SHA-256`). The input keying material is the
-    /// concatenation of the [`SECRET`] handles in `ikm` (a hybrid `Z'` has two parts). An empty
-    /// salt means a zero-filled salt. The output key is bound to `output_algorithm`.
+    /// concatenation of the [`SECRET`] handles in `ikm` (a post-quantum hybrid `Z'` has two parts).
+    /// An empty salt means a zero-filled salt. The output key is bound to `output_algorithm`.
     fn hkdf(
         &self,
         algorithm: &str,
@@ -285,7 +286,8 @@ pub trait CryptoProvider: Send + Sync {
         key_algorithm: &str,
     ) -> ProviderResult<KeyHandle>;
 
-    /// Encapsulates to a public key (`ML-KEM-768`, `ML-KEM-1024`, or the `X25519` hybrid component).
+    /// Encapsulates to a public key (`ML-KEM-768`, `ML-KEM-1024`, or the `X25519` component of a
+    /// post-quantum hybrid).
     fn kem_encapsulate(&self, algorithm: &str, public_key: &[u8]) -> ProviderResult<Encapsulation>;
 
     /// Decapsulates a ciphertext; the shared secret is returned as a [`SECRET`] handle.
@@ -317,7 +319,7 @@ pub trait CryptoProvider: Send + Sync {
 }
 
 /// Moves a [`SECRET`] handle into `target`, exporting it from `from` if needed.
-/// Used when the components of a hybrid scheme come from different providers.
+/// Used when the components of a post-quantum hybrid scheme come from different providers.
 pub fn move_secret(
     from: &dyn CryptoProvider,
     target: &dyn CryptoProvider,

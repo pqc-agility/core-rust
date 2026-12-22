@@ -13,7 +13,7 @@
 //!   {mount}/metadata/{path}`); an entry that is already gone counts as destroyed.
 //! * **Least privilege:** the runtime token needs `read` on `{mount}/data/{path_prefix}/*`; the
 //!   provisioning token needs `create` there and `delete` on `{mount}/metadata/{path_prefix}/*`.
-//! * **Transport and tokens:** see [`pqc_agility_vault_client`] (HTTPS with hybrid post-quantum
+//! * **Transport and tokens:** see [`pqc_agility_vault_client`] (HTTPS with post-quantum hybrid
 //!   TLS, no redirects, bounded retries, token files for Vault Agent / OpenBao Agent sinks).
 
 use std::sync::Arc;

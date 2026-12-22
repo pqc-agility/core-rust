@@ -91,7 +91,7 @@ pub enum RuleStatus {
     Approved,
     /// `acceptable`.
     Acceptable,
-    /// `approved_hybrid_only`: only as a component of a hybrid or composite.
+    /// `approved_hybrid_only`: only as a component of a post-quantum hybrid or composite.
     ApprovedHybridOnly,
     /// `legacy_use`: existing data only.
     LegacyUse,
@@ -321,7 +321,7 @@ pub struct Resolution<'a> {
 pub enum FindingType {
     /// A key version uses an algorithm whose status no longer permits it.
     AlgorithmNotPermitted,
-    /// The algorithm may only be used inside a hybrid or composite.
+    /// The algorithm may only be used inside a post-quantum hybrid or composite.
     HybridRequired,
     /// A milestone or a scheduled rule change is due.
     MilestoneDue,
@@ -808,9 +808,9 @@ impl PolicySnapshot {
     }
 
     /// Compares key versions in use with the profiles' policy on `date` and returns findings:
-    /// per key and algorithm (not permitted, hybrid required, no longer enabled, scheduled
-    /// restriction), and per profile (upcoming milestones, requirements, enabled algorithms its
-    /// publications do not permit).
+    /// per key and algorithm (not permitted, post-quantum hybrid required, no longer enabled,
+    /// scheduled restriction), and per profile (upcoming milestones, requirements, enabled
+    /// algorithms its publications do not permit).
     pub fn evaluate(
         &self,
         profiles: &[&Profile],
@@ -1018,8 +1018,8 @@ impl PolicySnapshot {
 
     /// Validated-module findings (Section 6.2) for profiles that set `require_validated_module`:
     /// * per service and provider: algorithms served directly, or as the post-quantum component of
-    ///   a hybrid or composite, outside a validated module (classical components may run outside,
-    ///   NIST IR 8547 Section 3.2);
+    ///   a post-quantum hybrid or composite, outside a validated module (classical components may
+    ///   run outside, NIST IR 8547 Section 3.2);
     /// * per key version: an algorithm that no observed validated module serves (only when there
     ///   are observations).
     pub fn evaluate_modules(

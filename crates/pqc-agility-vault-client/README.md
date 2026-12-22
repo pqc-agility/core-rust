@@ -1,6 +1,6 @@
 # pqc-agility-vault-client
 
-HashiCorp Vault / OpenBao HTTP client shared by the PQC Agility Transit and KV adapters (blocking I/O, hybrid post-quantum TLS).
+HashiCorp Vault / OpenBao HTTP client shared by the PQC Agility Transit and KV adapters (blocking I/O, post-quantum hybrid TLS).
 
 Part of **PQC Agility**, a library for post-quantum cryptographic agility of application data:
 database fields, blind indexes, log fields, files, and messages between organizations, with
