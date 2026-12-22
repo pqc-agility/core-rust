@@ -18,10 +18,10 @@ clean
 . benchmarks/databases.sh
 PACKAGE=pqc-agility-examples EXAMPLES=--examples build
 start "PostgreSQL 19.0"
-# One database user per part: policy administration, provisioning, and the application (the
+# One database user per part: policy administration, provisioning, erasure, and the application (the
 # test users of ci/postgres-test-users.sql). manual_setup reads PQCA_PG_*.
 connections=(-e PQCA_PG_HOST=$db -e PQCA_PG_CA_FILE=/tls/ca.crt)
-for role in POL:pqca_pol:pol PROV:pqca_prov:prov DB:pqca_rt:rt; do
+for role in POL:pqca_pol:pol PROV:pqca_prov:prov ERASE:pqca_erase:erase DB:pqca_rt:rt; do
   IFS=: read -r prefix user word <<<"$role"
   connections+=(-e "PQCA_${prefix}_HOST=$db" -e "PQCA_${prefix}_USER=$user" -e "PQCA_${prefix}_PASSWORD=$word-test-only"
     -e "PQCA_${prefix}_CA_FILE=/tls/ca.crt" -e "PQCA_${prefix}_APP_SCHEMA=app_service_example"
