@@ -19,6 +19,7 @@ python benchmarks/table.py   # the results as a table
 
   - `public_key_envelope_category_5`: the same with ML-KEM-1024 key encapsulation (post-quantum only) and ML-DSA-87 digital signatures, NIST security category 5 instead of 3
 
+  - `envelope_with_hmac` and `shared_key_with_ml_dsa`: one part of the public-key envelope each, X25519MLKEM768 key encapsulation with HMAC-SHA512, or a shared key with ML-DSA-65 signatures
   Search uses an HMAC-SHA512 blind index with all of them.- Not the application's own query that stores or reads the protected value.
 
 Each measurement lasts 3 seconds after a warm-up of 0.5 seconds and is repeated 3 times. The databases use their default settings, so this is not a comparison of databases.
@@ -32,6 +33,20 @@ Version `0.1.0-beta.4`, 21 December 2026: AMD Ryzen 7 250 (8 cores), Windows 11,
 22 December 2026, the same computer, the library code of the long run below: `SETS=public_key_envelope,public_key_envelope_category_5 OUT=benchmarks/results-category-5.csv benchmarks/run.sh`, and `python benchmarks/table.py results-category-5.csv` for the table.
 
 The category 3 envelope was measured again in the same run, as a check: its results were within 3% of `results.csv`. Compared with it, the category 5 envelope protected 1% slower to 5% faster, within the variation between repetitions (up to 7%). It opened 1 to 6% slower with 4 or more threads, in every case. Timed alone in the same container, the cryptography explains this: to protect, ML-KEM-1024 encapsulation and an ML-DSA-87 signature took 172 µs, against 181 µs for X25519MLKEM768 and ML-DSA-65; to open, decapsulation and verification took 94 µs against 86 µs, and each value is larger to read. Each value stores more: a 1,568-byte encapsulation and a 4,627-byte signature instead of 1,120 and 3,309 bytes (FIPS 203 and 204).
+
+## The two parts of the envelope: `results-mixed.csv`
+
+22 December 2026, the same computer and library code: `SETS=shared_key,public_key_envelope,envelope_with_hmac,shared_key_with_ml_dsa OUT=benchmarks/results-mixed.csv benchmarks/run.sh`, and `python benchmarks/table.py results-mixed.csv`. The shared key and the public-key envelope were measured again in the same run, as a check: within 3% of `results.csv`.
+
+Operations per second, compared with the shared key:
+
+| | Protect, 16 or 64 threads | Open, 16 or 64 threads | Protect, 1 or 4 threads | Open, 1 or 4 threads |
+| :--- | ---: | ---: | ---: | ---: |
+| Shared key with ML-DSA-65 | 22 to 28% fewer | 25 to 27% fewer | 15 to 18% fewer | 14 to 16% fewer |
+| X25519MLKEM768 with HMAC-SHA512 | 12 to 17% fewer | 26 to 29% fewer | 8 to 14% fewer | 16 to 20% fewer |
+| Public-key envelope | 29 to 38% fewer | 37 to 42% fewer | 21 to 27% fewer | 25 to 29% fewer |
+
+Two measurements varied by about 13% between repetitions, each because of a single outlying repetition; the tables use the middle one.
 
 ## A long run
 

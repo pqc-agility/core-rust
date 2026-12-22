@@ -133,6 +133,9 @@ fn main() {
             json!("ML-KEM-1024"),
             "ML-DSA-87",
         ),
+        // The two choices separately: key encapsulation with a MAC, a shared key with signatures.
+        ("envelope_with_hmac", json!("X25519MLKEM768"), "HMAC-SHA512"),
+        ("shared_key_with_ml_dsa", Value::Null, "ML-DSA-65"),
     ] {
         if !wanted(column) {
             continue;
@@ -164,6 +167,10 @@ fn main() {
         ("public_key_envelope", "open"),
         ("public_key_envelope_category_5", "protect"),
         ("public_key_envelope_category_5", "open"),
+        ("envelope_with_hmac", "protect"),
+        ("envelope_with_hmac", "open"),
+        ("shared_key_with_ml_dsa", "protect"),
+        ("shared_key_with_ml_dsa", "open"),
     ] {
         if !wanted(column) {
             continue;
