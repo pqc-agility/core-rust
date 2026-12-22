@@ -232,6 +232,25 @@ jobs:
         env:
           PQCA_TEST_PG_HOST: 127.0.0.1
           PQCA_TEST_PG_PORT: "15432"
+      - name: The example programs (crates/pqc-agility-examples), each as its own database user
+        # Each example exits non-zero when a result or an expected refusal is wrong. Debug builds
+        # reuse the test build above.
+        run: |
+          cargo build --locked -q -p pqc-agility-examples --examples
+          for role in POL:pqca_pol:pol PROV:pqca_prov:prov ERASE:pqca_erase:erase DB:pqca_rt:rt; do
+            IFS=: read -r prefix user word <<<"$role"
+            for setting in HOST=127.0.0.1 PORT=15432 USER=$user PASSWORD=$word-test-only \
+              CA_FILE=$PQCA_TEST_PG_CA_FILE APP_SCHEMA=app_service_example \
+              ACTOR_ID=0190f1a2-0000-7000-8000-000000000001; do
+              export "PQCA_${prefix}_${setting}"
+            done
+          done
+          export PQCA_PG_HOST=127.0.0.1 PQCA_PG_PORT=15432 PQCA_PG_CA_FILE=$PQCA_TEST_PG_CA_FILE
+          for example in crates/pqc-agility-examples/examples/*.rs; do
+            name=$(basename "$example" .rs)
+            echo "== $name"
+            "target/debug/examples/$name"
+          done
       # The Python package (pqc-agility-python) runs its end-to-end tests against this crate with
       # ci/postgres-tls-certs.sh and ci/openbao-tls.sh from this repository.
 
