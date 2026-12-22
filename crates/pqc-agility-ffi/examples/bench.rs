@@ -120,11 +120,23 @@ fn main() {
     };
     // Both are meant to resist quantum computers. Shared key: AES-256-CTR encryption and an
     // HMAC-SHA512 message authentication code. Public-key envelope: a data key for AES-256-CTR by
-    // X25519MLKEM768 key encapsulation (a post-quantum hybrid), and ML-DSA-65 digital signatures.
+    // X25519MLKEM768 key encapsulation (a post-quantum hybrid), and ML-DSA-65 digital signatures
+    // (security category 3); or ML-KEM-1024 and ML-DSA-87 (category 5).
+    // `PQCA_BENCH_SETS` (comma-separated) measures only the sets named.
+    let chosen = std::env::var("PQCA_BENCH_SETS").unwrap_or_default();
+    let wanted = |set: &str| chosen.is_empty() || chosen.split(',').any(|c| c == set);
     for (column, kem, signature) in [
         ("shared_key", Value::Null, "HMAC-SHA512"),
         ("public_key_envelope", json!("X25519MLKEM768"), "ML-DSA-65"),
+        (
+            "public_key_envelope_category_5",
+            json!("ML-KEM-1024"),
+            "ML-DSA-87",
+        ),
     ] {
+        if !wanted(column) {
+            continue;
+        }
         let mut key = json!({"org_id": org, "key_label": column, "actor": actor,
             "encryption_algorithm": "AES-256-CTR", "ds_algorithm": signature,
             "blind_index_algorithm": "HMAC-SHA512"});
@@ -150,7 +162,12 @@ fn main() {
         ("shared_key", "search"),
         ("public_key_envelope", "protect"),
         ("public_key_envelope", "open"),
+        ("public_key_envelope_category_5", "protect"),
+        ("public_key_envelope_category_5", "open"),
     ] {
+        if !wanted(column) {
+            continue;
+        }
         let (rate, us) = measure(&engine, &org, column, operation, threads, lasting);
         let at = |percent: usize| us[(us.len() - 1) * percent / 100];
         println!(

@@ -1,11 +1,14 @@
-"""Prints benchmarks/results.csv as Markdown: the median of the repetitions, and their spread."""
+"""Prints benchmarks/results.csv (or the file named) as Markdown: the median of the repetitions, and their spread."""
 import csv
 import statistics
 from collections import defaultdict
 from pathlib import Path
 
 groups = defaultdict(list)
-with open(Path(__file__).with_name("results.csv"), encoding="utf-8") as f:
+import sys
+
+name = sys.argv[1] if len(sys.argv) > 1 else "results.csv"
+with open(Path(__file__).with_name(name), encoding="utf-8") as f:
     for r in csv.DictReader(f):
         groups[r["database"], r["keys"], r["operation"], int(r["threads"])].append(r)
 
