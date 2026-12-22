@@ -118,11 +118,12 @@ fn main() {
         let answer = provisioning.call(operation, &request.to_string());
         answer.unwrap_or_else(|e| panic!("{operation}: {} {}", e.reason, e.message));
     };
-    // Both are meant to resist quantum computers: symmetric keys only, or asymmetric algorithms
-    // (hybrid key encapsulation and ML-DSA signatures) with the same cipher.
+    // Both are meant to resist quantum computers. Shared key: AES-256-CTR encryption and an
+    // HMAC-SHA512 message authentication code. Public-key envelope: a data key for AES-256-CTR by
+    // X25519MLKEM768 key encapsulation (a post-quantum hybrid), and ML-DSA-65 digital signatures.
     for (column, kem, signature) in [
-        ("symmetric", Value::Null, "HMAC-SHA512"),
-        ("asymmetric", json!("X25519MLKEM768"), "ML-DSA-65"),
+        ("shared_key", Value::Null, "HMAC-SHA512"),
+        ("public_key_envelope", json!("X25519MLKEM768"), "ML-DSA-65"),
     ] {
         let mut key = json!({"org_id": org, "key_label": column, "actor": actor,
             "encryption_algorithm": "AES-256-CTR", "ds_algorithm": signature,
@@ -144,11 +145,11 @@ fn main() {
     c["service_name"] = json!(service);
     let engine = EngineHandle::open(&c.to_string()).unwrap();
     for (column, operation) in [
-        ("symmetric", "protect"),
-        ("symmetric", "open"),
-        ("symmetric", "search"),
-        ("asymmetric", "protect"),
-        ("asymmetric", "open"),
+        ("shared_key", "protect"),
+        ("shared_key", "open"),
+        ("shared_key", "search"),
+        ("public_key_envelope", "protect"),
+        ("public_key_envelope", "open"),
     ] {
         let (rate, us) = measure(&engine, &org, column, operation, threads, lasting);
         let at = |percent: usize| us[(us.len() - 1) * percent / 100];

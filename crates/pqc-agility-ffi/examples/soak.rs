@@ -94,12 +94,12 @@ fn main() {
         let answer = provisioning.call(operation, &request.to_string());
         answer.unwrap_or_else(|e| panic!("{operation}: {} {}", e.reason, e.message));
     };
-    let columns = ["symmetric", "asymmetric"];
+    let columns = ["shared_key", "public_key_envelope"];
     for column in columns {
         let mut key = json!({"org_id": org, "key_label": column, "actor": actor,
             "encryption_algorithm": "AES-256-CTR", "ds_algorithm": "HMAC-SHA512",
             "blind_index_algorithm": "HMAC-SHA512"});
-        if column == "asymmetric" {
+        if column == "public_key_envelope" {
             key["kem_algorithm"] = json!("X25519MLKEM768");
             key["ds_algorithm"] = json!("ML-DSA-65");
         }
