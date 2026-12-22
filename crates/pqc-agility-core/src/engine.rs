@@ -840,6 +840,20 @@ pub struct SignaturePublicKey {
 /// on any executor; its futures are `Send`. Cryptographic operations run inline (most complete
 /// in well under a millisecond; hosts may move SLH-DSA signing or very large values to a
 /// blocking pool).
+///
+/// # Example
+///
+/// ```
+/// # use pqc_agility_core::engine::AsyncEngine;
+/// # use pqc_agility_core::crypto_core::FieldContext;
+/// # async fn example(engine: &AsyncEngine, email: FieldContext, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// let protected = engine.protect_field(&email, b"alice@example.com", Some(org_id)).await?;
+/// let stored = engine.to_stored(&protected).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
 pub struct AsyncEngine {
     service_name: String,
     core: CryptoCore,
@@ -2615,16 +2629,88 @@ impl Engine {
     }
 
     /// Seals an outbound message (Section 9.5) and returns the envelope JSON.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::engine::WireSendRequest;
+    /// # use pqc_agility_core::wire::Channel;
+    /// # fn example(engine: &Engine, sender_org_id: &str, counterparty_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// let envelope = engine.seal_wire(
+    ///     &WireSendRequest {
+    ///         channel: Channel::B2b,
+    ///         org_id: sender_org_id.into(),
+    ///         counterparty_id: Some(counterparty_id.into()), // the registered receiver
+    ///         internal_receiver_org_id: None,
+    ///         message_id: None, // generated
+    ///         endpoint: Some("POST /v1/payments".into()),
+    ///         session_id: None,
+    ///         stream_id: None,
+    ///         sequence: None,
+    ///     },
+    ///     br#"{"amount":"10.00","currency":"EUR"}"#,
+    /// )?;
+    /// // `envelope` is JSON: send it as the request body.
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Messages between organizations](https://pqcagility.dev/docs/guides/messages/).
     pub fn seal_wire(&self, req: &WireSendRequest, payload: &[u8]) -> CoreResult<String> {
         block_on(self.inner.seal_wire(req, payload))
     }
 
     /// Opens an inbound envelope (Section 9.5); see [`AsyncEngine::open_wire`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::engine::WireReceiveContext;
+    /// # use pqc_agility_core::wire::Channel;
+    /// # fn example(engine: &Engine, envelope: String, receiver_org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// let opened = engine.open_wire(
+    ///     &envelope,
+    ///     &WireReceiveContext {
+    ///         channel: Channel::B2b,
+    ///         org_id: receiver_org_id.into(),
+    ///         endpoint: Some("POST /v1/payments".into()), // where it arrived
+    ///     },
+    /// )?;
+    /// // Signature, endpoint, and replay checked before decryption.
+    /// println!("from {}: {} bytes", opened.sender_org_id, opened.payload.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Messages between organizations](https://pqcagility.dev/docs/guides/messages/).
     pub fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
         block_on(self.inner.open_wire(json, rx))
     }
 
     /// See [`AsyncEngine::public_keys`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::crypto_core::Binding;
+    /// # fn example(engine: &Engine, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // Read from the key metadata only: a service without any private key can publish them.
+    /// let keys = engine.public_keys(&Binding {
+    ///     org_id: Some(org_id.into()),
+    ///     key_label: "payments-in".into(),
+    ///     key_version: 1,
+    /// })?;
+    /// if let Some(encryption) = keys.encryption {
+    ///     println!("{}: {} bytes", encryption.kem_algorithm, encryption.public_key.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Messages between organizations](https://pqcagility.dev/docs/guides/messages/).
     pub fn public_keys(&self, binding: &Binding) -> CoreResult<PublicKeys> {
         block_on(self.inner.public_keys(binding))
     }
@@ -2640,6 +2726,28 @@ impl Engine {
     }
 
     /// Protects a field with the current key version of its policy's label.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::crypto_core::FieldContext;
+    /// # fn example(engine: &Engine) -> Result<(), Box<dyn std::error::Error>> {
+    /// let org_id = "0190f1a2-0000-7000-8000-00000000000a"; // the tenant
+    /// let email = FieldContext {
+    ///     table: "customers".into(),
+    ///     column: "email".into(),
+    ///     record_pk: vec!["0190f1a2-0000-7000-8000-0000000000c1".into()], // the row's primary key
+    ///     row_version: None,
+    /// };
+    /// let protected = engine.protect_field(&email, b"alice@example.com", Some(org_id))?;
+    /// // Text for the row's columns: ciphertext, signature or MAC, blind index, key label and version.
+    /// let stored = engine.to_stored(&protected)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
     pub fn protect_field(
         &self,
         ctx: &FieldContext,
@@ -2678,6 +2786,22 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::open_field`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::crypto_core::FieldContext;
+    /// # use pqc_agility_core::storage::StoredValue;
+    /// # fn example(engine: &Engine, email: FieldContext, stored: StoredValue) -> Result<(), Box<dyn std::error::Error>> {
+    /// // `stored` is read back from the row; the context names the same table, column, and row.
+    /// let plaintext = engine.open_field(&email, &engine.from_stored(&stored)?)?;
+    /// assert_eq!(&*plaintext, b"alice@example.com");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
     pub fn open_field(
         &self,
         ctx: &FieldContext,
@@ -2724,6 +2848,21 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::protect_subject_field`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::crypto_core::FieldContext;
+    /// # fn example(engine: &Engine, tax_id: FieldContext, customer_id: &str, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // Protected under the customer's own key: erasing the customer makes every copy unreadable.
+    /// let protected = engine.protect_subject_field(&tax_id, b"ABCDE1234F", customer_id, Some(org_id))?;
+    /// let plaintext = engine.open_subject_field(&tax_id, &protected, customer_id)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Erasure with retention](https://pqcagility.dev/docs/guides/erasure/).
     pub fn protect_subject_field(
         &self,
         ctx: &FieldContext,
@@ -2789,6 +2928,40 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::rotate_batch`]; blocking ports.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use std::sync::Arc;
+    /// # use pqc_agility_core::engine::RotationBatch;
+    /// # use pqc_agility_core::storage::{RotationSource, StorageBinding};
+    /// # fn example(engine: &Engine, source: Arc<dyn RotationSource>, target: Arc<dyn StorageBinding>, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // After the new version is active and the rotation job is started.
+    /// let mut after = None;
+    /// loop {
+    ///     let progress = engine.rotate_batch(
+    ///         source.clone(),
+    ///         target.clone(),
+    ///         &RotationBatch {
+    ///             table: "customers".into(),
+    ///             column: "email".into(),
+    ///             org_id: Some(org_id.into()),
+    ///             target_version: 2,
+    ///             after,
+    ///             limit: 500,
+    ///         },
+    ///     )?;
+    ///     if progress.done {
+    ///         break;
+    ///     }
+    ///     after = progress.next_after;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Key rotation](https://pqcagility.dev/docs/guides/rotation/).
     pub fn rotate_batch(
         &self,
         source: Arc<dyn RotationSource>,
@@ -2835,6 +3008,21 @@ impl Engine {
     }
 
     /// See [`AsyncEngine::blind_index_query_values`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # fn example(engine: &Engine, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // One value per usable key version; the field policy's normalization applies
+    /// // (with `nfc_trim_lower`, " Alice@Example.com" finds "alice@example.com").
+    /// let search = engine.blind_index_query_values("customers", "email", " Alice@Example.com", Some(org_id))?;
+    /// // SELECT ... FROM customers WHERE org_id = $1 AND email_bi = ANY($2)
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
     pub fn blind_index_query_values(
         &self,
         table: &str,

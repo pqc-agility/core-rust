@@ -165,6 +165,27 @@ impl Engine {
     /// Encrypts and signs a stream into a `FILE:v1` object under the current version of
     /// `key_label`. `chunk_size` defaults to [`DEFAULT_CHUNK_SIZE`] (a multiple of 16, at most
     /// 64 MiB).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use std::fs::File;
+    /// # use std::io::{BufReader, BufWriter};
+    /// # fn example(engine: &Engine, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// let protection = engine.protect_file(
+    ///     BufReader::new(File::open("contract.pdf")?),
+    ///     BufWriter::new(File::create("contract.pdf.pqca")?),
+    ///     "documents", // key label
+    ///     Some(org_id),
+    ///     None, // 1 MiB chunks
+    /// )?;
+    /// println!("{} chunks, file {}", protection.chunk_count, protection.file_id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Files](https://pqcagility.dev/docs/guides/files/).
     pub fn protect_file<R: Read, W: Write>(
         &self,
         mut input: R,
@@ -282,6 +303,27 @@ impl Engine {
     }
 
     /// Verifies and decrypts a `FILE:v1` object protected under `key_label`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility_core::engine::Engine;
+    /// # use pqc_agility_core::engine::{FileVerification, SeekableReader};
+    /// # use std::fs::File;
+    /// # use std::io::BufReader;
+    /// # fn example(engine: &Engine) -> Result<(), Box<dyn std::error::Error>> {
+    /// let reader = SeekableReader::new(BufReader::new(File::open("contract.pdf.pqca")?));
+    /// // Every chunk verifies before any plaintext is written.
+    /// let mut document = Vec::new();
+    /// engine.open_file(&reader, &mut document, "documents", FileVerification::WholeFile)?;
+    /// // Or read 100 bytes from offset 1,500,000: only the chunks that hold them are read.
+    /// let mut part = Vec::new();
+    /// engine.open_file_range(&reader, 1_500_000, 100, &mut part, "documents")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Files](https://pqcagility.dev/docs/guides/files/).
     pub fn open_file<R: RangeReader + ?Sized, W: Write>(
         &self,
         reader: &R,

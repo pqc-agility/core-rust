@@ -13,6 +13,34 @@
 //! the algorithms inside AWS-LC FIPS 3.0's validated scope as currently confirmed (AES, HMAC, SHA-2,
 //! HKDF, AES Key Wrap, ML-KEM). ML-DSA is not reported as validated, and the FIPS module rejects
 //! non-empty ML-DSA context strings, so RFC 10073 composites are unavailable in FIPS mode.
+//!
+//! # Example
+//!
+//! ML-DSA-65 signatures and ML-KEM-768 key encapsulation, without a database. Private keys and
+//! shared secrets stay inside the provider as handles.
+//!
+//! ```
+//! use pqc_agility_core::provider::CryptoProvider;
+//! use pqc_agility_provider_aws_lc::AwsLcProvider;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let provider = AwsLcProvider::new()?;
+//!
+//! let signing_key = provider.generate_key("ML-DSA-65")?;
+//! let message = b"Pay 10.00 EUR to account 12345";
+//! let signature = provider.sign("ML-DSA-65", &signing_key.handle, message, b"")?;
+//! assert!(provider.verify("ML-DSA-65", &signing_key.public, message, &signature, b"")?);
+//!
+//! let receiver = provider.generate_key("ML-KEM-768")?;
+//! let sent = provider.kem_encapsulate("ML-KEM-768", &receiver.public)?;
+//! let received = provider.kem_decapsulate("ML-KEM-768", &receiver.handle, &sent.ciphertext)?;
+//! // `sent.shared_secret` and `received` hold the same 32-byte secret.
+//! # assert_eq!(*provider.export_key(&sent.shared_secret)?, *provider.export_key(&received)?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The complete program: [Algorithms without a database](https://pqcagility.dev/docs/guides/core/).
 
 use aws_lc_rs::agreement::{self, UnparsedPublicKey as AgreementPublicKey, X25519};
 use aws_lc_rs::cipher::{

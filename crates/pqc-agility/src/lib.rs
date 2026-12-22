@@ -983,6 +983,31 @@ impl Provisioning {
     }
 
     /// Adds a key version in lock-step for a label; see the store adapters.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::{ActorContext, AssignmentSubject, CbomOptions, FieldPolicySpec, KeyVersionRequest, Provisioning, ValidationReport};
+    /// # fn example(provisioning: &Provisioning, actor: &ActorContext, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // Version 1, or the next version (the previous one moves to verify-and-decrypt only).
+    /// let binding = provisioning.add_key_version(
+    ///     &KeyVersionRequest {
+    ///         org_id: Some(org_id.into()),
+    ///         key_label: "customer-pii".into(),
+    ///         encryption_algorithm: "AES-256-CTR".into(),
+    ///         kem_algorithm: None, // Some("X25519MLKEM768") for the public-key envelope
+    ///         ds_algorithm: "HMAC-SHA512".into(),
+    ///         blind_index_algorithm: Some("HMAC-SHA512".into()),
+    ///         subject_kek: false, // true for per-data-subject keys
+    ///     },
+    ///     actor,
+    /// )?;
+    /// println!("{} version {}", binding.key_label, binding.key_version);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
     pub fn add_key_version(
         &self,
         req: &KeyVersionRequest,
@@ -1063,6 +1088,32 @@ impl Provisioning {
     }
 
     /// Inserts or updates how a column is protected.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::{ActorContext, AssignmentSubject, CbomOptions, FieldPolicySpec, KeyVersionRequest, Provisioning, ValidationReport};
+    /// # fn example(provisioning: &Provisioning, actor: &ActorContext, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// provisioning.upsert_field_policy(
+    ///     &FieldPolicySpec {
+    ///         service_name: "customer-service".into(),
+    ///         table_name: "customers".into(),
+    ///         column_name: "email".into(),
+    ///         classification: "sensitive_searchable".into(),
+    ///         key_label: "customer-pii".into(),
+    ///         data_subject_scope: false,
+    ///         blind_index_mode: "standalone".into(),
+    ///         normalization_rule: Some("nfc_trim_lower".into()),
+    ///         compound_columns: vec![],
+    ///         active: true,
+    ///     },
+    ///     actor,
+    /// )?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
     pub fn upsert_field_policy(
         &self,
         policy: &FieldPolicySpec,
@@ -1075,6 +1126,19 @@ impl Provisioning {
     }
 
     /// Assigns a policy profile; returns the assignment identifier.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::{ActorContext, AssignmentSubject, CbomOptions, FieldPolicySpec, KeyVersionRequest, Provisioning, ValidationReport};
+    /// # fn example(provisioning: &Provisioning, actor: &ActorContext, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // Policy administration: which algorithms the tenant may use, from a date.
+    /// provisioning.assign_profile(&AssignmentSubject::Tenant(org_id.into()), "NIST_FIPS", "2026-01-01", actor)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Fields and search](https://pqcagility.dev/docs/guides/fields/).
     pub fn assign_profile(
         &self,
         subject: &AssignmentSubject,
@@ -1101,6 +1165,20 @@ impl Provisioning {
     }
 
     /// The live CBOM (CycloneDX 1.6 JSON).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::{ActorContext, AssignmentSubject, CbomOptions, FieldPolicySpec, KeyVersionRequest, Provisioning, ValidationReport};
+    /// # fn example(provisioning: &Provisioning, actor: &ActorContext, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // CycloneDX 1.6 JSON from the key metadata; tenant identifiers left out by default.
+    /// let cbom = provisioning.export_cbom(CbomOptions::default())?;
+    /// std::fs::write("live-cbom.json", cbom)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Live CBOM](https://pqcagility.dev/docs/guides/cbom/).
     pub fn export_cbom(&self, options: CbomOptions) -> ProvisioningResult<String> {
         match self {
             Self::Postgres(p) => p.export_cbom(options),
@@ -1109,6 +1187,29 @@ impl Provisioning {
     }
 
     /// Plans a rotation job from one key version to the next; returns the job identifier. A second person approves it.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::{ActorContext, AssignmentSubject, CbomOptions, FieldPolicySpec, KeyVersionRequest, Provisioning, ValidationReport};
+    /// # fn example(provisioning: &Provisioning, actor: &ActorContext, approver: &ActorContext, org_id: &str, report: ValidationReport, count: u64) -> Result<(), Box<dyn std::error::Error>> {
+    /// // Version 2 exists (`add_key_version`). The planner and the approver are different people.
+    /// let job = provisioning.plan_rotation(
+    ///     Some(org_id), "customer-pii", 1, 2,
+    ///     "postgresql://replica", "postgresql://target", actor,
+    /// )?;
+    /// provisioning.approve_rotation(&job, approver)?;
+    /// provisioning.start_rotation(&job, actor)?;
+    /// // ... Engine::rotate_batch, then Engine::validate_batch into `report` ...
+    /// provisioning.record_checks(&job, "customers", &report.checks(count, count), actor)?;
+    /// if provisioning.complete_validation(&job, actor)? {
+    ///     provisioning.cut_over(&job, "validated rotation", actor)?; // version 1 is disabled
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The complete program: [Key rotation](https://pqcagility.dev/docs/guides/rotation/).
     #[allow(clippy::too_many_arguments)] // the same signature as the store crates
     pub fn plan_rotation(
         &self,
@@ -1206,6 +1307,18 @@ impl Provisioning {
     }
 
     /// Verifies the hash chain of the key lifecycle audit log; returns the number of events.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::{ActorContext, AssignmentSubject, CbomOptions, FieldPolicySpec, KeyVersionRequest, Provisioning, ValidationReport};
+    /// # fn example(provisioning: &Provisioning, actor: &ActorContext, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// // Recomputes the hash chain of the key lifecycle audit log; fails if an event was altered or removed.
+    /// let events = provisioning.verify_audit_chain()?;
+    /// println!("{events} audit events, chain intact");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn verify_audit_chain(&self) -> ProvisioningResult<u64> {
         match self {
             Self::Postgres(p) => p.verify_audit_chain(),
