@@ -385,23 +385,18 @@ impl EngineHandle {
                     key_label: str_field(req, "key_label")?.to_owned(),
                     key_version: u32_field(req, "key_version")?,
                 };
-                let keys = self.engine.resolve_keys(&b)?;
-                let encryption = match &keys.encryption.mode {
-                    pqc_agility_core::crypto_core::EncryptionMode::Kem {
-                        algorithm,
-                        public_key,
-                        ..
-                    } => json!({
-                        "cipher": keys.encryption.cipher,
-                        "kem_algorithm": algorithm,
-                        "public_key_b64": B64.encode(public_key),
-                    }),
-                    pqc_agility_core::crypto_core::EncryptionMode::Symmetric(_) => Value::Null,
-                };
-                let signature = keys.authentication.public_key.as_ref().map(|pk| {
+                let keys = self.engine.public_keys(&b)?;
+                let encryption = keys.encryption.map_or(Value::Null, |e| {
                     json!({
-                        "algorithm": keys.authentication.algorithm,
-                        "public_key_b64": B64.encode(pk),
+                        "cipher": e.cipher,
+                        "kem_algorithm": e.kem_algorithm,
+                        "public_key_b64": B64.encode(e.public_key),
+                    })
+                });
+                let signature = keys.signature.map(|s| {
+                    json!({
+                        "algorithm": s.algorithm,
+                        "public_key_b64": B64.encode(s.public_key),
                     })
                 });
                 json!({

@@ -805,6 +805,37 @@ impl KeyResolver {
 
 // ----------------------------------------------------------------------------- engine
 
+/// The public keys of one key version, for a counterparty to import (wire envelopes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicKeys {
+    /// Key binding.
+    pub binding: Binding,
+    /// The key pair's public key (Mode B); `None` for a shared key.
+    pub encryption: Option<EncryptionPublicKey>,
+    /// The signature public key; `None` for a MAC.
+    pub signature: Option<SignaturePublicKey>,
+}
+
+/// The public key of a key pair, with the cipher used under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptionPublicKey {
+    /// `encryption_algorithm` (e.g., `AES-256-CTR`).
+    pub cipher: String,
+    /// `kem_algorithm` (e.g., `X25519MLKEM768`).
+    pub kem_algorithm: String,
+    /// The public key.
+    pub public_key: Vec<u8>,
+}
+
+/// A signature public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignaturePublicKey {
+    /// `ds_algorithm` (e.g., `ML-DSA-65`).
+    pub algorithm: String,
+    /// The public key.
+    pub public_key: Vec<u8>,
+}
+
 /// `ICryptoAgilityEngine`, asynchronous form: the engine logic, over asynchronous ports. Runs
 /// on any executor; its futures are `Send`. Cryptographic operations run inline (most complete
 /// in well under a millisecond; hosts may move SLH-DSA signing or very large values to a
@@ -1307,6 +1338,43 @@ impl AsyncEngine {
         }
         .await;
         self.note("open_wire", result)
+    }
+
+    /// This deployment's public keys for one key version, read from the key metadata only: no
+    /// secret is loaded, so a service without access to any private key can publish them.
+    pub async fn public_keys(&self, binding: &Binding) -> CoreResult<PublicKeys> {
+        let result = async {
+            let not_found = || CryptoError::new(Reason::KeyNotFound);
+            let metadata = &self.resolver.metadata;
+            let enc = metadata
+                .encryption_key(binding)
+                .await
+                .map_err(store)?
+                .ok_or_else(not_found)?;
+            let sig = metadata
+                .signature_key(binding)
+                .await
+                .map_err(store)?
+                .ok_or_else(not_found)?;
+            let encryption = match enc.kem_algorithm {
+                Some(kem_algorithm) => Some(EncryptionPublicKey {
+                    cipher: enc.cipher,
+                    kem_algorithm,
+                    public_key: enc.public_key.ok_or_else(not_found)?,
+                }),
+                None => None,
+            };
+            Ok(PublicKeys {
+                binding: binding.clone(),
+                encryption,
+                signature: sig.public_key.map(|public_key| SignaturePublicKey {
+                    algorithm: sig.algorithm,
+                    public_key,
+                }),
+            })
+        }
+        .await;
+        self.note("public_keys", result)
     }
 
     /// Drops a counterparty's cached record, keys, and policies (after suspension, key
@@ -2554,6 +2622,11 @@ impl Engine {
     /// Opens an inbound envelope (Section 9.5); see [`AsyncEngine::open_wire`].
     pub fn open_wire(&self, json: &str, rx: &WireReceiveContext) -> CoreResult<WireOpened> {
         block_on(self.inner.open_wire(json, rx))
+    }
+
+    /// See [`AsyncEngine::public_keys`].
+    pub fn public_keys(&self, binding: &Binding) -> CoreResult<PublicKeys> {
+        block_on(self.inner.public_keys(binding))
     }
 
     /// See [`AsyncEngine::invalidate_counterparty`].

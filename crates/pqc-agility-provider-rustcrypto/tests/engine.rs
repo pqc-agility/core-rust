@@ -415,6 +415,72 @@ fn mode_b_writer_refused_the_private_key_protects_but_cannot_open() {
     );
 }
 
+/// A secrets store that refuses everything.
+struct NoSecrets;
+
+impl pqc_agility_core::engine::SecretKeyStore for NoSecrets {
+    fn load(&self, _: &str) -> pqc_agility_core::engine::StoreResult<zeroize::Zeroizing<Vec<u8>>> {
+        Err(pqc_agility_core::engine::StoreError(
+            "permission denied".into(),
+        ))
+    }
+}
+
+#[test]
+fn public_keys_need_no_secret() {
+    let s = setup();
+    let b = binding("customer-pii", 1);
+    s.store
+        .provision(
+            &s.chain,
+            &b,
+            &spec("ML-DSA-65", Some(hybrid::X25519_MLKEM768), true),
+        )
+        .unwrap();
+    let publisher = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        Arc::new(NoSecrets),
+        s.store.clone(),
+        s.clock.clone(),
+        300,
+    );
+    let keys = publisher.public_keys(&b).unwrap();
+    let full = s.engine.resolve_keys(&b).unwrap();
+    let pqc_agility_core::crypto_core::EncryptionMode::Kem { public_key, .. } =
+        &full.encryption.mode
+    else {
+        panic!("a key pair was provisioned");
+    };
+    let enc = keys.encryption.unwrap();
+    assert_eq!(
+        (
+            enc.cipher.as_str(),
+            enc.kem_algorithm.as_str(),
+            &enc.public_key
+        ),
+        ("AES-256-CTR", hybrid::X25519_MLKEM768, public_key)
+    );
+    let sig = keys.signature.unwrap();
+    assert_eq!(sig.algorithm, "ML-DSA-65");
+    assert_eq!(
+        Some(&sig.public_key),
+        full.authentication.public_key.as_ref()
+    );
+    // A shared key (Mode A) with a MAC has no public keys.
+    let shared = binding("customer-mac", 1);
+    s.store
+        .provision(&s.chain, &shared, &spec("HMAC-SHA512", None, true))
+        .unwrap();
+    let none = publisher.public_keys(&shared).unwrap();
+    assert_eq!((none.encryption, none.signature), (None, None));
+    assert_eq!(
+        reason(publisher.public_keys(&binding("missing", 1))),
+        Reason::KeyNotFound
+    );
+}
+
 #[test]
 fn composite_and_hybrid_key_sets() {
     let s = setup();

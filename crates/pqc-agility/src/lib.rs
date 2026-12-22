@@ -37,7 +37,10 @@ use serde_json::Value;
 pub use pqc_agility_core;
 pub use pqc_agility_core::cbom::CbomOptions;
 pub use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};
-pub use pqc_agility_core::engine::Engine;
+pub use pqc_agility_core::engine::{
+    EncryptionPublicKey, Engine, PublicKeys, RotationBatch, RotationProgress, SignaturePublicKey,
+    ValidationCheck, ValidationReport,
+};
 pub use pqc_agility_core::provisioning::{
     ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport, FieldPolicySpec,
     KeyVersionRequest, WirePolicySpec,
@@ -1102,6 +1105,103 @@ impl Provisioning {
         match self {
             Self::Postgres(p) => p.export_cbom(options),
             Self::MySql(p) => p.export_cbom(options),
+        }
+    }
+
+    /// Plans a rotation job from one key version to the next; returns the job identifier. A second person approves it.
+    #[allow(clippy::too_many_arguments)] // the same signature as the store crates
+    pub fn plan_rotation(
+        &self,
+        org_id: Option<&str>,
+        key_label: &str,
+        from_version: u32,
+        to_version: u32,
+        source_replica_ref: &str,
+        target_database_ref: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<String> {
+        match self {
+            Self::Postgres(p) => p.plan_rotation(
+                org_id,
+                key_label,
+                from_version,
+                to_version,
+                source_replica_ref,
+                target_database_ref,
+                actor,
+            ),
+            Self::MySql(p) => p.plan_rotation(
+                org_id,
+                key_label,
+                from_version,
+                to_version,
+                source_replica_ref,
+                target_database_ref,
+                actor,
+            ),
+        }
+    }
+
+    /// Approves a rotation job; the approver must not be the person who planned it.
+    pub fn approve_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
+        match self {
+            Self::Postgres(p) => p.approve_rotation(job_id, actor),
+            Self::MySql(p) => p.approve_rotation(job_id, actor),
+        }
+    }
+
+    /// Starts an approved rotation job.
+    pub fn start_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
+        match self {
+            Self::Postgres(p) => p.start_rotation(job_id, actor),
+            Self::MySql(p) => p.start_rotation(job_id, actor),
+        }
+    }
+
+    /// Cancels a rotation job before cutover.
+    pub fn cancel_rotation(&self, job_id: &str, actor: &ActorContext) -> ProvisioningResult<()> {
+        match self {
+            Self::Postgres(p) => p.cancel_rotation(job_id, actor),
+            Self::MySql(p) => p.cancel_rotation(job_id, actor),
+        }
+    }
+
+    /// Records the validation checks of one table (see [`ValidationReport::checks`]).
+    pub fn record_checks(
+        &self,
+        job_id: &str,
+        table_name: &str,
+        checks: &[ValidationCheck],
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        match self {
+            Self::Postgres(p) => p.record_checks(job_id, table_name, checks, actor),
+            Self::MySql(p) => p.record_checks(job_id, table_name, checks, actor),
+        }
+    }
+
+    /// Completes validation; `true` when every recorded check passed.
+    pub fn complete_validation(
+        &self,
+        job_id: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<bool> {
+        match self {
+            Self::Postgres(p) => p.complete_validation(job_id, actor),
+            Self::MySql(p) => p.complete_validation(job_id, actor),
+        }
+    }
+
+    /// Cuts over to the new key version; the old version is disabled.
+    pub fn cut_over(
+        &self,
+        job_id: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        match self {
+            Self::Postgres(p) => p.cut_over(job_id, reason, actor),
+            Self::MySql(p) => p.cut_over(job_id, reason, actor),
         }
     }
 

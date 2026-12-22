@@ -13,12 +13,11 @@
 
 use std::error::Error;
 
-use pqc_agility::pqc_agility_core::crypto_core::EncryptionMode;
 use pqc_agility::pqc_agility_core::engine::{WireReceiveContext, WireSendRequest};
 use pqc_agility::pqc_agility_core::wire::Channel;
 use pqc_agility::{
-    ActorContext, AssignmentSubject, Binding, CounterpartyKeyImport, Engine, FromConfig,
-    KeyVersionRequest, Provisioning, WirePolicySpec,
+    ActorContext, AssignmentSubject, CounterpartyKeyImport, Engine, FromConfig, KeyVersionRequest,
+    Provisioning, WirePolicySpec,
 };
 use uuid::Uuid;
 
@@ -62,7 +61,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // ---- Each organization publishes its public keys (sent to the other out of band).
     let engine = Engine::from_config(&config.to_string())?;
-    let (sender_signature, receiver_encryption) = public_keys(&engine, &signing, &receiving)?;
+    // Read from the key metadata: publishing needs no access to any private key.
+    let sender_keys = engine.public_keys(&signing)?;
+    let receiver_keys = engine.public_keys(&receiving)?;
+    let sender_signature = sender_keys
+        .signature
+        .ok_or("payments-out has no signature key")?;
+    let receiver_encryption = receiver_keys
+        .encryption
+        .ok_or("payments-in has no key pair")?;
 
     // ---- Each registers the other, imports its public keys, and sets the channel policy.
     let to_receiver =
@@ -72,7 +79,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             counterparty_id: to_receiver.clone(),
             key_label: "payments-in".into(),
             key_version: receiving.key_version,
-            encryption: Some(receiver_encryption),
+            encryption: Some((
+                receiver_encryption.cipher,
+                receiver_encryption.kem_algorithm,
+                receiver_encryption.public_key,
+            )),
             signature: None,
         },
         &actor,
@@ -85,7 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             key_label: "payments-out".into(),
             key_version: signing.key_version,
             encryption: None,
-            signature: Some(sender_signature),
+            signature: Some((sender_signature.algorithm, sender_signature.public_key)),
         },
         &actor,
     )?;
@@ -153,41 +164,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(_) => return Err("a message opened at another endpoint".into()),
     }
     Ok(())
-}
-
-/// The sender's signature public key and the receiver's encryption public key, as a counterparty
-/// imports them.
-#[allow(clippy::type_complexity)]
-fn public_keys(
-    engine: &Engine,
-    signing: &Binding,
-    receiving: &Binding,
-) -> Result<((String, Vec<u8>), (String, String, Vec<u8>)), Box<dyn Error>> {
-    let sign = engine.resolve_keys(signing)?;
-    let signature = (
-        sign.authentication.algorithm.clone(),
-        sign.authentication
-            .public_key
-            .clone()
-            .ok_or("no signature public key")?,
-    );
-    let receive = engine.resolve_keys(receiving)?;
-    let EncryptionMode::Kem {
-        algorithm,
-        public_key,
-        ..
-    } = &receive.encryption.mode
-    else {
-        return Err("payments-in has no key pair".into());
-    };
-    Ok((
-        signature,
-        (
-            receive.encryption.cipher.clone(),
-            algorithm.clone(),
-            public_key.clone(),
-        ),
-    ))
 }
 
 /// The configuration file: `PQCA_CONFIG`, or the development example in this crate.
