@@ -14,7 +14,14 @@ use pqc_agility::abi::{
     pqca_provisioning_close, pqca_string_free,
 };
 
-const OPS: [&str; 6] = ["operations", "release_keys", "random_bytes", "digest", "open_field", "x"];
+const OPS: [&str; 6] = [
+    "operations",
+    "release_keys",
+    "random_bytes",
+    "digest",
+    "open_field",
+    "x",
+];
 const CONFIG: &str = r#"{"config_version": 1, "profile": "development"}"#;
 
 type Call = unsafe extern "C" fn(
@@ -57,12 +64,19 @@ fuzz_target!(|data: &[u8]| {
                     2 => u64::from_le_bytes([pick as u8, 1, 2, 3, 4, 5, 6, next().unwrap_or(0)]),
                     _ => 0,
                 };
-                let calls: [Call; 4] =
-                    [pqca_core_call, pqca_engine_call, pqca_provisioning_call, pqca_erasure_call];
+                let calls: [Call; 4] = [
+                    pqca_core_call,
+                    pqca_engine_call,
+                    pqca_provisioning_call,
+                    pqca_erasure_call,
+                ];
                 let call = calls[usize::from(next().unwrap_or(0)) % 4];
                 let op = CString::new(OPS[pick % OPS.len()]).unwrap();
                 let len = usize::from(next().unwrap_or(0) % 64);
-                let req: Vec<u8> = (0..len).filter_map(|_| next()).filter(|b| *b != 0).collect();
+                let req: Vec<u8> = (0..len)
+                    .filter_map(|_| next())
+                    .filter(|b| *b != 0)
+                    .collect();
                 let req = CString::new(req).unwrap();
                 let mut resp: *mut c_char = ptr::null_mut();
                 let mut err: *mut c_char = ptr::null_mut();
