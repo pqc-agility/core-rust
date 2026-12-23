@@ -36,9 +36,11 @@ jobs:
       matrix:
         target: [wire_envelope, file_open, field_open, text_decoding, policy_pack, key_import, c_abi]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # Sanitizers need a nightly compiler; a dated one keeps runs reproducible.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
         with:
           toolchain: nightly-2026-12-01
       - run: cargo install cargo-fuzz@0.13.2 --locked
@@ -58,7 +60,7 @@ jobs:
           esac
           cargo fuzz run ${{ matrix.target }} -- -max_total_time=$seconds -rss_limit_mb=4096 -max_len=1048576
       - if: failure()
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

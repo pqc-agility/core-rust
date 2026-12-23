@@ -21,11 +21,13 @@ jobs:
     name: Format and Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -40,30 +42,39 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked
 
   msrv:
     name: Minimum supported Rust version (1.89)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: "1.89"
       - run: cargo test --locked
 
   fips:
     name: aws-lc-rs FIPS module build (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       # The FIPS module build needs CMake and Go, both preinstalled on GitHub's Ubuntu runners.
       - run: cargo test --locked -p pqc-agility-provider-aws-lc --no-default-features --features fips
 
@@ -71,10 +82,11 @@ jobs:
     name: OpenSSL backend (default, FIPS provider, Valgrind)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /opt/openssl-fips
           key: openssl-fips-3.5.9-${{ runner.os }}-${{ hashFiles('ci/build-openssl-fips.sh') }}
@@ -82,8 +94,9 @@ jobs:
         run: |
           sudo mkdir -p /opt/openssl-fips && sudo chown "$USER" /opt/openssl-fips
           bash ci/build-openssl-fips.sh /opt/openssl-fips
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Format and Clippy (OpenSSL backend)
         env:
@@ -100,8 +113,9 @@ jobs:
     name: Vault / OpenBao adapters (Transit key wrapping, KV secrets store)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start disposable dev servers
         run: |
@@ -113,7 +127,9 @@ jobs:
           for p in 18200 18201; do
             for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$p/v1/sys/health" >/dev/null && break; sleep 2; done
           done
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-keywrap-transit -p pqc-agility-vault-client -p pqc-agility-secrets-vault -- --nocapture
         env:
           PQCA_TEST_TRANSIT_ADDRS: http://127.0.0.1:18200,http://127.0.0.1:18201
@@ -122,20 +138,24 @@ jobs:
     name: Vault / OpenBao Kubernetes authentication (kind cluster)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: kind cluster and OpenBao with Kubernetes auth
         run: bash ci/kind-openbao.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-secrets-vault --test kubernetes -- --nocapture
 
   mysql:
     name: MySQL store adapter (MySQL 8.4, least-privilege roles)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start MySQL 8.4 and load the spec schema and test users
         run: |
@@ -160,7 +180,9 @@ jobs:
           api database/roles/pqca-runtime "$(python3 -c 'import json; print(json.dumps({"db_name": "pqca", "default_ttl": "30s", "max_ttl": "30s", "creation_statements": ["CREATE USER '"'"'{{name}}'"'"'@'"'"'%'"'"' IDENTIFIED BY '"'"'{{password}}'"'"'", "GRANT '"'"'pqca_runtime'"'"' TO '"'"'{{name}}'"'"'@'"'"'%'"'"'", "SET DEFAULT ROLE '"'"'pqca_runtime'"'"' TO '"'"'{{name}}'"'"'@'"'"'%'"'"'"]}))')"
           echo "PQCA_TEST_VAULT_DB_ADDR=http://127.0.0.1:18230" >> "$GITHUB_ENV"
           echo "PQCA_TEST_VAULT_DB_TOKEN=$TOKEN" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-store-mysql -- --nocapture
         env:
           PQCA_TEST_MYSQL_HOST: 127.0.0.1
@@ -170,8 +192,9 @@ jobs:
     name: MySQL store adapter on MariaDB 12.3 LTS
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start MariaDB 12.3 and load the generated MariaDB schema and test users
         run: |
@@ -184,7 +207,9 @@ jobs:
           for f in spec/schema/mariadb/0*.sql spec/policy-packs/core/2026.12.4/pack.mysql.sql /tmp/mariadb-test-users.sql; do
             docker exec -i pqca-mariadb mariadb -h127.0.0.1 -uroot -p"$PW" < "$f"
           done
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-store-mysql -- --nocapture
         env:
           PQCA_TEST_MYSQL_HOST: 127.0.0.1
@@ -194,8 +219,9 @@ jobs:
     name: PostgreSQL store adapter (PostgreSQL 19, least-privilege roles)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start PostgreSQL 19 and load the generated schema, policy pack, and test users
         run: |
@@ -212,7 +238,9 @@ jobs:
             docker exec -i pqca-postgres env PGPASSWORD="$PW" psql -q -v ON_ERROR_STOP=1 -h127.0.0.1 -U postgres -d pqca < "$f"
           done
           docker exec pqca-postgres env PGPASSWORD="$PW" PGSSLMODE=require psql -h127.0.0.1 -U postgres -d pqca -Atc             "SELECT 'TLS ' || version FROM pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: mkdir -p /tmp/cbom && cargo test --locked -p pqc-agility-store-postgres -- --nocapture
         env:
           PQCA_TEST_PG_HOST: 127.0.0.1
@@ -258,10 +286,13 @@ jobs:
     name: Packaging (dry-run publish of every published crate) and docs.rs build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - name: Dry-run publish in dependency order (each crate built from its own archive)
         run: cargo publish --locked --workspace --dry-run --exclude pqc-agility-ffi --exclude pqc-agility-provider-openssl --exclude pqc-agility-examples
       - name: Documentation with warnings as errors
@@ -273,14 +304,17 @@ jobs:
     name: AWS KMS key-wrapping adapter (local-kms emulator)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start the local AWS KMS emulator
         run: |
           docker run -d --name local-kms -p 18080:8080 -e PORT=8080 nsmithuk/local-kms:3.11.7
           for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/ && break; sleep 1; done
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-keywrap-awskms -- --nocapture
         env:
           PQCA_TEST_AWS_KMS_ENDPOINT: http://127.0.0.1:18080
@@ -289,14 +323,17 @@ jobs:
     name: AWS Secrets Manager secrets store (moto emulator)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start the AWS Secrets Manager emulator
         run: |
           docker run -d --name moto -p 15000:5000 motoserver/moto:5.2.6
           for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:15000/ && break; sleep 1; done
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-aws-client -p pqc-agility-secrets-aws -- --nocapture
         env:
           PQCA_TEST_AWS_SM_ENDPOINT: http://127.0.0.1:15000
@@ -305,8 +342,9 @@ jobs:
     name: S3 object reader (SeaweedFS, SigV4 verified)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           submodules: true
       - name: Start SeaweedFS with an S3 identity
         run: |
@@ -314,7 +352,9 @@ jobs:
             chrislusf/seaweedfs:4.56 server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=64
           # Ready when anonymous requests are refused (403).
           for i in $(seq 1 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18333/)" = "403" ] && break; sleep 2; done
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
       - run: cargo test --locked -p pqc-agility-objectstore-s3 -p pqc-agility-aws-sigv4 -- --nocapture
         env:
           PQCA_TEST_S3_ENDPOINT: http://127.0.0.1:18333
