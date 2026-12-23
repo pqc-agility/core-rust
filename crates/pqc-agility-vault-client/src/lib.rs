@@ -116,6 +116,11 @@ pub struct VaultConfig {
     pub ca_file: Option<PathBuf>,
     /// Permit `http://` (development servers only).
     pub allow_plain_http: bool,
+    /// Lowest TLS version (`{prefix}_TLS_MIN_VERSION`, `1.2` or `1.3`). `None` (not set): TLS 1.2
+    /// or 1.3; the production profile of `pqc-agility` then requires TLS 1.3, the only version
+    /// with the post-quantum hybrid key exchange. `Some(true)`: TLS 1.3 only. `Some(false)`: TLS 1.2
+    /// allowed explicitly, for a server without TLS 1.3.
+    pub tls13_only: Option<bool>,
 }
 
 impl VaultConfig {
@@ -128,6 +133,7 @@ impl VaultConfig {
             retries: 2,
             ca_file: None,
             allow_plain_http: false,
+            tls13_only: None,
         }
     }
 
@@ -146,6 +152,12 @@ impl VaultConfig {
         }
         c.ca_file = var("CA_FILE").map(PathBuf::from);
         c.allow_plain_http = var("ALLOW_PLAIN_HTTP").is_some_and(|v| v == "true");
+        c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
+            None => None,
+            Some("1.3") => Some(true),
+            Some("1.2") => Some(false),
+            Some(_) => return Err(VaultError::Config("TLS_MIN_VERSION must be 1.2 or 1.3")),
+        };
         Ok(c)
     }
 }
@@ -365,8 +377,8 @@ impl VaultClient {
                 "timeout must be positive and retries at most 10",
             ));
         }
-        let mut tls =
-            ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(tls_provider());
+        let mut tls = ureq::tls::TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(tls_provider(config.tls13_only == Some(true)));
         if let Some(path) = &config.ca_file {
             let pem = std::fs::read(path).map_err(|_| VaultError::Config("CA_FILE unreadable"))?;
             let certs: Vec<_> = ureq::tls::parse_pem(&pem)
@@ -510,8 +522,16 @@ impl VaultClient {
 /// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
 /// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
 /// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.
-fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+/// The aws-lc-rs provider; with `tls13_only`, only its TLS 1.3 cipher suites (the client has no
+/// version setting, and without TLS 1.2 suites a TLS 1.2 handshake cannot succeed).
+fn tls_provider(tls13_only: bool) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if tls13_only {
+        provider
+            .cipher_suites
+            .retain(|s| s.version() == &rustls::version::TLS13);
+    }
+    Arc::new(provider)
 }
 
 #[cfg(test)]
@@ -680,7 +700,29 @@ mod tests {
 
     #[test]
     fn hybrid_post_quantum_key_exchange_is_preferred() {
-        let groups: Vec<_> = tls_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let groups: Vec<_> = tls_provider(false)
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
         assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[test]
+    fn tls13_only_keeps_only_tls13_suites() {
+        let all = tls_provider(false);
+        let only = tls_provider(true);
+        assert!(
+            all.cipher_suites
+                .iter()
+                .any(|s| s.version() == &rustls::version::TLS12)
+        );
+        assert!(!only.cipher_suites.is_empty());
+        assert!(
+            only.cipher_suites
+                .iter()
+                .all(|s| s.version() == &rustls::version::TLS13)
+        );
+        assert_eq!(only.kx_groups.len(), all.kx_groups.len());
     }
 }

@@ -43,6 +43,11 @@ pub struct PgConfig {
     pub require_tls: bool,
     /// PEM file with the CA certificates to trust (default: the Mozilla root set).
     pub ca_file: Option<PathBuf>,
+    /// Lowest TLS version (`{prefix}_TLS_MIN_VERSION`, `1.2` or `1.3`). `None` (not set): TLS 1.2
+    /// or 1.3; the production profile of `pqc-agility` then requires TLS 1.3, the only version
+    /// with the post-quantum hybrid key exchange. `Some(true)`: TLS 1.3 only. `Some(false)`: TLS 1.2
+    /// allowed explicitly, for a server without TLS 1.3.
+    pub tls13_only: Option<bool>,
     /// Largest pool size.
     pub pool_max: usize,
     /// Longest time to connect, to wait for a free connection, and for one statement to run. A
@@ -62,6 +67,7 @@ impl std::fmt::Debug for PgConfig {
             .field("database", &self.database)
             .field("user", &self.user)
             .field("require_tls", &self.require_tls)
+            .field("tls13_only", &self.tls13_only)
             .finish_non_exhaustive()
     }
 }
@@ -86,6 +92,7 @@ impl PgConfig {
             app_schema: None,
             actor_id: actor_id.into(),
             require_tls: true,
+            tls13_only: None,
             ca_file: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
@@ -137,6 +144,12 @@ impl PgConfig {
         }
         c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
         c.ca_file = var("CA_FILE").map(PathBuf::from);
+        c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
+            None => None,
+            Some("1.3") => Some(true),
+            Some("1.2") => Some(false),
+            Some(_) => return Err(StoreError("TLS_MIN_VERSION must be 1.2 or 1.3".into())),
+        };
         if let Some(n) = var("POOL_MAX") {
             c.pool_max = n.parse().map_err(|_| StoreError("POOL_MAX".into()))?;
         }
@@ -208,7 +221,7 @@ impl PgConfig {
         })
     }
 
-    /// TLS 1.2+ with certificate and host-name verification over the aws-lc-rs provider, whose
+    /// TLS 1.2+ (TLS 1.3 only with `tls13_only`) with certificate and host-name verification over the aws-lc-rs provider, whose
     /// default key-exchange groups put the post-quantum hybrid X25519MLKEM768 first (used when the
     /// server offers it, for example PostgreSQL built with OpenSSL 3.5 or later).
     fn tls(&self) -> StoreResult<MakeRustlsConnect> {
@@ -226,10 +239,14 @@ impl PgConfig {
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
+        ));
+        let config = if self.tls13_only == Some(true) {
+            builder.with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            builder.with_safe_default_protocol_versions()
+        }
         .map_err(|_| StoreError("TLS configuration".into()))?
         .with_root_certificates(roots)
         .with_no_client_auth();

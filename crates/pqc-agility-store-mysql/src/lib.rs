@@ -75,6 +75,11 @@ pub struct MySqlConfig {
     pub require_tls: bool,
     /// PEM file with the CA certificates to trust.
     pub ca_file: Option<PathBuf>,
+    /// Lowest TLS version (`{prefix}_TLS_MIN_VERSION`, `1.2` or `1.3`). `None` (not set): TLS 1.2
+    /// or 1.3; the production profile of `pqc-agility` then requires TLS 1.3, the only version
+    /// with the post-quantum hybrid key exchange. `Some(true)`: TLS 1.3 only. `Some(false)`: TLS 1.2
+    /// allowed explicitly, for a server without TLS 1.3.
+    pub tls13_only: Option<bool>,
     /// Largest pool size.
     pub pool_max: usize,
     /// Connect, read, and write timeout.
@@ -91,6 +96,7 @@ impl std::fmt::Debug for MySqlConfig {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("require_tls", &self.require_tls)
+            .field("tls13_only", &self.tls13_only)
             .field("dynamic_credentials", &self.credentials.is_some())
             .finish_non_exhaustive()
     }
@@ -114,6 +120,7 @@ impl MySqlConfig {
             app_schema: None,
             actor_id: actor_id.into(),
             require_tls: true,
+            tls13_only: None,
             ca_file: None,
             pool_max: 10,
             timeout: Duration::from_secs(5),
@@ -161,6 +168,12 @@ impl MySqlConfig {
         }
         c.require_tls = var("REQUIRE_TLS").is_none_or(|v| v != "false");
         c.ca_file = var("CA_FILE").map(PathBuf::from);
+        c.tls13_only = match var("TLS_MIN_VERSION").as_deref() {
+            None => None,
+            Some("1.3") => Some(true),
+            Some("1.2") => Some(false),
+            Some(_) => return Err(StoreError("TLS_MIN_VERSION must be 1.2 or 1.3".into())),
+        };
         if let Some(n) = var("POOL_MAX") {
             c.pool_max = n.parse().map_err(|_| StoreError("POOL_MAX".into()))?;
         }
@@ -195,6 +208,16 @@ impl MySqlConfig {
             let mut ssl = SslOpts::default();
             if let Some(ca) = &self.ca_file {
                 ssl = ssl.with_root_cert_path(Some(ca.clone()));
+            }
+            if self.tls13_only == Some(true) {
+                // The driver has no version setting; with only TLS 1.3 cipher suites a TLS 1.2
+                // handshake cannot succeed.
+                let tls13: Vec<_> = rustls::crypto::aws_lc_rs::default_provider()
+                    .cipher_suites
+                    .into_iter()
+                    .filter(|s| s.version() == &rustls::version::TLS13)
+                    .collect();
+                ssl = ssl.with_cipher_suites(&tls13);
             }
             Some(ssl)
         } else {

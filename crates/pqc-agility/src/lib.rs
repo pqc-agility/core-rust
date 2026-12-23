@@ -637,8 +637,9 @@ impl Deployment {
                 let vault = |e: pqc_agility_secrets_vault::VaultError| {
                     Error::config(format!("key_wrapping ({prefix}): {e}"))
                 };
-                let server =
+                let mut server =
                     pqc_agility_secrets_vault::VaultConfig::from_env(prefix).map_err(vault)?;
+                self.production_tls13(&mut server.tls13_only);
                 if !self.development && server.allow_plain_http {
                     return Err(Error::config(
                         "key_wrapping: plain HTTP is refused in the production profile",
@@ -686,8 +687,9 @@ impl Deployment {
                 let vault = |e: pqc_agility_secrets_vault::VaultError| {
                     Error::config(format!("database.credentials ({prefix}): {e}"))
                 };
-                let server =
+                let mut server =
                     pqc_agility_secrets_vault::VaultConfig::from_env(prefix).map_err(vault)?;
+                self.production_tls13(&mut server.tls13_only);
                 if !self.development && server.allow_plain_http {
                     return Err(Error::config(
                         "database.credentials: plain HTTP is refused in the production profile",
@@ -711,8 +713,18 @@ impl Deployment {
         let credentials = self.dynamic_credentials()?;
         let mut cfg = pqc_agility_store_postgres::PgConfig::from_env(&self.database_prefix)?;
         self.check_database_tls(cfg.require_tls)?;
+        self.production_tls13(&mut cfg.tls13_only);
         cfg.credentials = credentials;
         Ok(cfg)
+    }
+
+    /// In the production profile, a database or Vault connection without `TLS_MIN_VERSION` uses
+    /// TLS 1.3 only: TLS 1.2 has no post-quantum key exchange, so traffic recorded today could be
+    /// decrypted later. `TLS_MIN_VERSION=1.2` is the explicit opt-out for a server without TLS 1.3.
+    fn production_tls13(&self, tls13_only: &mut Option<bool>) {
+        if !self.development && tls13_only.is_none() {
+            *tls13_only = Some(true);
+        }
     }
 
     /// The production profile always connects to the database over verified TLS.
@@ -731,6 +743,7 @@ impl Deployment {
         let credentials = self.dynamic_credentials()?;
         let mut cfg = pqc_agility_store_mysql::MySqlConfig::from_env(&self.database_prefix)?;
         self.check_database_tls(cfg.require_tls)?;
+        self.production_tls13(&mut cfg.tls13_only);
         cfg.credentials = credentials;
         Ok(cfg)
     }
@@ -755,6 +768,7 @@ impl Deployment {
                 if let Some(p) = path_prefix {
                     c.path_prefix.clone_from(p);
                 }
+                self.production_tls13(&mut c.server.tls13_only);
                 if !self.development && c.server.allow_plain_http {
                     return Err(Error::config(
                         "secrets: plain HTTP is refused in the production profile",
@@ -1338,5 +1352,35 @@ impl Provisioning {
 impl FromConfig for Provisioning {
     fn from_config(config_json: &str) -> Result<Self> {
         Provisioning::from_config(config_json)
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn deployment(profile: &str, prefix: &str) -> Deployment {
+        Deployment::parse(&format!(
+            r#"{{"config_version": 1, "profile": "{profile}", "service_name": "t",
+                "database": {{"kind": "postgresql", "env_prefix": "{prefix}"}},
+                "secrets": {{"kind": "vault_kv", "env_prefix": "{prefix}_V"}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn production_uses_tls13_unless_tls12_is_named() {
+        for (profile, setting, expected) in [
+            ("production", None, Some(true)),
+            ("production", Some(false), Some(false)),
+            ("production", Some(true), Some(true)),
+            ("development", None, None),
+            ("development", Some(false), Some(false)),
+        ] {
+            let mut tls13_only = setting;
+            deployment(profile, "PQCA_T3").production_tls13(&mut tls13_only);
+            assert_eq!(tls13_only, expected, "{profile} {setting:?}");
+        }
     }
 }
