@@ -197,6 +197,19 @@ fn value_to_json(v: &ProtectedValue) -> Value {
 
 fn value_from_json(req: &Value) -> FfiResult<ProtectedValue> {
     let v = object(req, "value")?;
+    crate::only_value_keys(
+        v,
+        &[
+            "binding",
+            "ciphertext_b64",
+            "signature_b64",
+            "blind_index_b64",
+            "row_version",
+        ],
+    )?;
+    if let Some(b) = v.get("binding") {
+        crate::only_value_keys(b, &["org_id", "key_label", "key_version"])?;
+    }
     let blind_index = opt_b64(v, "blind_index_b64")?.map(|b| b.to_vec());
     Ok(ProtectedValue {
         binding: binding(v)?,
@@ -1292,6 +1305,23 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.reason, "mac_invalid");
+        // A key the library does not write, in the value or its binding, is refused.
+        for (outer, inner) in [(true, false), (false, true)] {
+            let mut extra = v.clone();
+            if outer {
+                extra["note"] = json!("x");
+            }
+            if inner {
+                extra["binding"]["note"] = json!("x");
+            }
+            let e = call(
+                &core,
+                "open_field",
+                &with(field(&id), json!({"value": extra})),
+            )
+            .unwrap_err();
+            assert_eq!(e.reason, "value_malformed");
+        }
         let mut other_row = field(&id);
         other_row["record_pk"] = json!(["0190f1a2-0000-7000-8000-000000000002"]);
         assert!(

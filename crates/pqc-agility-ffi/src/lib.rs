@@ -360,7 +360,33 @@ fn stored_to_json(s: &StoredValue) -> Value {
     })
 }
 
+/// Refuses a stored value (or its binding) with a key the library does not write: the stored form
+/// is exactly what protect returned, so anything else is a changed value. The key is not echoed.
+fn only_value_keys(v: &Value, allowed: &[&str]) -> FfiResult<()> {
+    if let Value::Object(m) = v
+        && m.keys().any(|k| !allowed.contains(&k.as_str()))
+    {
+        return Err(FfiError::new(
+            "value_malformed",
+            "the stored value has a key the library does not write",
+        ));
+    }
+    Ok(())
+}
+
 fn stored_from_json(v: &Value) -> FfiResult<StoredValue> {
+    only_value_keys(
+        v,
+        &[
+            "org_id",
+            "key_label",
+            "key_version",
+            "ciphertext",
+            "signature",
+            "blind_index",
+            "row_version",
+        ],
+    )?;
     Ok(StoredValue {
         binding: Binding {
             org_id: opt_str(v, "org_id")?.map(str::to_owned),
@@ -1028,6 +1054,12 @@ mod tests {
             row_version: Some(1),
         };
         assert_eq!(stored_from_json(&stored_to_json(&s)).unwrap(), s);
+        let mut extra = stored_to_json(&s);
+        extra["note"] = json!("x");
+        assert_eq!(
+            stored_from_json(&extra).unwrap_err().reason,
+            "value_malformed"
+        );
         assert!(opt_u32(&json!({"x": -1}), "x").is_err());
     }
 }
