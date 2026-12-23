@@ -36,6 +36,7 @@ mod rotation;
 
 pub use core_form::CoreHandle;
 pub use erasure::ErasureHandle;
+pub use operations::operations_of;
 pub(crate) use pqca::CryptoSettings;
 
 /// Library version.
@@ -121,6 +122,133 @@ impl From<pqca::Error> for FfiError {
 pub type FfiResult<T> = Result<T, FfiError>;
 
 // ----------------------------------------------------------------------------- JSON helpers
+
+/// The operations of each handle: the only names its `call` accepts, besides `operations`, which
+/// returns `{"abi": "MAJOR.MINOR", "operations": [...]}`. A name the code handles but this list
+/// lacks is refused, so the list cannot fall behind the code; a test calls every listed name.
+pub mod operations {
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    use crate::{FfiError, FfiResult, abi};
+
+    /// The engine handle.
+    pub const ENGINE: &[&str] = &[
+        "protect_field",
+        "open_field",
+        "blind_index_query",
+        "protect_subject_field",
+        "open_subject_field",
+        "seal_wire",
+        "open_wire",
+        "public_keys",
+        "invalidate_counterparty",
+        "clear_wire_cache",
+        "rotate_batch",
+        "validate_batch",
+    ];
+    /// The provisioning handle.
+    pub const PROVISIONING: &[&str] = &[
+        "add_key_version",
+        "change_key_status",
+        "upsert_field_policy",
+        "assign_profile",
+        "evaluate_policy",
+        "verify_audit_chain",
+        "export_cbom",
+        "register_counterparty",
+        "set_counterparty_status",
+        "import_counterparty_keys",
+        "upsert_wire_channel_policy",
+        "plan_rotation",
+        "approve_rotation",
+        "start_rotation",
+        "cancel_rotation",
+        "record_checks",
+        "complete_validation",
+        "cut_over",
+    ];
+    /// The erasure handle.
+    pub const ERASURE: &[&str] = &[
+        "set_retention",
+        "record_trigger",
+        "release_retention",
+        "set_legal_hold",
+        "release_legal_hold",
+        "request_erasure",
+        "process_due",
+        "cancel_request",
+        "reinstate",
+    ];
+    /// The core handle.
+    pub const CORE: &[&str] = &[
+        "import_field_keys",
+        "import_wire_keys",
+        "release_keys",
+        "protect_field",
+        "open_field",
+        "blind_indexes",
+        "protect_log_field",
+        "open_log_field",
+        "protect_subject_field",
+        "verify_subject_field",
+        "decrypt_subject_field",
+        "parse_wire",
+        "seal_wire",
+        "open_wire",
+        "file_prefix_length",
+        "file_footer_length",
+        "seal_file_start",
+        "seal_file_chunk",
+        "seal_file_finish",
+        "open_file_start",
+        "open_file_chunk",
+        "file_chunk_location",
+        "file_chunks_for_range",
+        "verify_file_start",
+        "verify_file_chunk",
+        "verify_file_finish",
+        "file_close",
+        "random_bytes",
+        "generate_key",
+        "digest",
+        "mac",
+        "mac_verify",
+        "encrypt",
+        "decrypt",
+        "kem_encapsulate",
+        "kem_decapsulate",
+        "sign",
+        "verify",
+    ];
+
+    /// The operations of a handle kind (`engine`, `provisioning`, `erasure`, `core`).
+    #[must_use]
+    pub fn operations_of(kind: &str) -> Option<&'static [&'static str]> {
+        match kind {
+            "engine" => Some(ENGINE),
+            "provisioning" => Some(PROVISIONING),
+            "erasure" => Some(ERASURE),
+            "core" => Some(CORE),
+            _ => None,
+        }
+    }
+
+    /// Answers `operations`, refuses a name not in `list`, and lets a listed name through.
+    pub(crate) fn gate(list: &[&str], operation: &str) -> FfiResult<Option<Zeroizing<String>>> {
+        if operation == "operations" {
+            let abi = format!("{}.{}", abi::PQCA_ABI_MAJOR, abi::PQCA_ABI_MINOR);
+            return Ok(Some(Zeroizing::new(
+                json!({ "abi": abi, "operations": list }).to_string(),
+            )));
+        }
+        if list.contains(&operation) {
+            Ok(None)
+        } else {
+            Err(FfiError::request(format!("unknown operation {operation}")))
+        }
+    }
+}
 
 fn parse(json: &str) -> FfiResult<Value> {
     if json.len() > pqc_agility_core::limits::MAX_WIRE_ENVELOPE {
@@ -286,6 +414,9 @@ impl EngineHandle {
     /// Runs an operation; returns the response JSON. Responses holding plaintext are wrapped in
     /// [`Zeroizing`] so they are wiped when dropped.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
+        if let Some(out) = operations::gate(operations::ENGINE, operation)? {
+            return Ok(out);
+        }
         let mut req = parse(request_json)?;
         let result = self.dispatch(operation, &req);
         wipe_json(&mut req);
@@ -505,6 +636,9 @@ impl ProvisioningHandle {
 
     /// Runs an operation; returns the response JSON.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
+        if let Some(out) = operations::gate(operations::PROVISIONING, operation)? {
+            return Ok(out);
+        }
         let req = parse(request_json)?;
         let out = match operation {
             "add_key_version" => {

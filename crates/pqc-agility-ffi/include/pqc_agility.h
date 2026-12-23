@@ -2,7 +2,8 @@
  * PQC Agility library: C ABI (crate pqc-agility-ffi). Apache-2.0.
  *
  * Four opaque handles, each driven by named operations with JSON requests and responses, so
- * new operations never change this ABI:
+ * new operations never change this ABI. Every handle also answers "operations" with
+ * {"abi": "MAJOR.MINOR", "operations": [...]}, its list below; any other name is refused.
  *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query,
  *     protect_subject_field, open_subject_field, seal_wire, open_wire, public_keys,
  *     invalidate_counterparty, clear_wire_cache; rotation batches: rotate_batch, validate_batch
@@ -18,11 +19,11 @@
  *     import_wire_keys, release_keys, protect_field, open_field, blind_indexes,
  *     protect_log_field, open_log_field, protect_subject_field, verify_subject_field,
  *     decrypt_subject_field, parse_wire, seal_wire, open_wire; files: file_prefix_length,
- *     file_footer_length, seal_file_start/_chunk/_finish, open_file_start, open_file_chunk,
- *     file_chunk_location, file_chunks_for_range, verify_file_start/_chunk/_finish, file_close;
- *     and the provider form (single primitives for native backends running auto):
- *     random_bytes, generate_key, digest, mac, mac_verify, encrypt, decrypt, kem_encapsulate,
- *     kem_decapsulate, sign, verify
+ *     file_footer_length, seal_file_start, seal_file_chunk, seal_file_finish, open_file_start,
+ *     open_file_chunk, file_chunk_location, file_chunks_for_range, verify_file_start,
+ *     verify_file_chunk, verify_file_finish, file_close; and the provider form (single
+ *     primitives for native backends running auto): random_bytes, generate_key, digest, mac,
+ *     mac_verify, encrypt, decrypt, kem_encapsulate, kem_decapsulate, sign, verify
  *
  * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
  * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).

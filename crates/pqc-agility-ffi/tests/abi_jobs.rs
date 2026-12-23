@@ -547,6 +547,30 @@ fn jobs(db: Db, host: &str, port: &str) {
         .unwrap_err()["reason"],
         "invalid_request"
     );
+
+    // Each handle reports its operations, and handles every one it reports: an empty request
+    // gets some answer other than "unknown operation" (usually a missing field).
+    type Caller<'a> = &'a dyn Fn(&str, &Value) -> Result<Value, Value>;
+    let kinds: [(&str, Caller<'_>); 3] = [
+        ("engine", &|op, r| h.engine(op, r)),
+        ("provisioning", &|op, r| h.prov(op, r)),
+        ("erasure", &|op, r| h.erasure(op, r)),
+    ];
+    for (kind, call) in kinds {
+        let listed = pqc_agility::operations_of(kind).unwrap();
+        let r = call("operations", &json!({})).unwrap();
+        assert_eq!(r["abi"], "1.1", "{r}");
+        assert_eq!(r["operations"], json!(listed), "{kind}");
+        for op in listed {
+            if let Err(e) = call(op, &json!({})) {
+                assert_ne!(
+                    e["message"],
+                    format!("unknown operation {op}"),
+                    "{kind} lists {op} but does not handle it"
+                );
+            }
+        }
+    }
 }
 
 fn b64(s: &str) -> String {

@@ -943,6 +943,9 @@ impl CoreHandle {
     /// Runs an operation; returns the response JSON (wiped on drop: it may hold plaintext). The
     /// parsed request, which may hold key material or plaintext, is wiped afterwards.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
+        if let Some(out) = crate::operations::gate(crate::operations::CORE, operation)? {
+            return Ok(out);
+        }
         let mut req = parse(request_json)?;
         let result = self.dispatch(operation, &req);
         wipe_json(&mut req);
@@ -1194,6 +1197,24 @@ mod tests {
         assert!(
             CoreHandle::open(r#"{"config_version": 1, "profile": "development", "oops": 1}"#)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn reports_and_handles_its_operations() {
+        let core = CoreHandle::open(CONFIG).unwrap();
+        let r = call(&core, "operations", &json!({})).unwrap();
+        assert_eq!(r["abi"], "1.1");
+        assert_eq!(r["operations"], json!(crate::operations::CORE));
+        for op in crate::operations::CORE {
+            if let Err(e) = call(&core, op, &json!({})) {
+                assert_ne!(e.message, format!("unknown operation {op}"), "{op}");
+            }
+        }
+        let e = call(&core, "not_an_operation", &json!({})).unwrap_err();
+        assert_eq!(
+            (e.reason.as_str(), e.message.as_str()),
+            ("invalid_request", "unknown operation not_an_operation")
         );
     }
 

@@ -7,8 +7,11 @@
 
 use std::collections::BTreeSet;
 
+/// The file with `\n` line ends, whatever the checkout uses.
 fn read(rel: &str) -> String {
-    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).unwrap()
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 /// Removes `/* */` comments and preprocessor lines, and collapses whitespace.
@@ -101,6 +104,45 @@ fn header_matches_exports_and_the_reviewed_list() {
         assert!(
             abi.contains(&format!("pub const {name}: c_int = {value};")),
             "{name} in src/abi.rs"
+        );
+    }
+}
+
+/// The header comment names each handle's operations exactly as the library lists them.
+#[test]
+fn header_names_each_handles_operations() {
+    let header = read("include/pqc_agility.h");
+    let comment = header.split("*/").next().unwrap();
+    for kind in ["engine", "provisioning", "erasure", "core"] {
+        let listed: BTreeSet<&str> = pqc_agility::operations_of(kind)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        // From " *   - {kind}" to the next handle or the end of the list (an empty " *" line).
+        let start = comment.find(&format!(" *   - {kind}")).unwrap();
+        let section = comment
+            .get(start..)
+            .unwrap()
+            .split("\n *   - ")
+            .next()
+            .unwrap()
+            .split("\n *\n")
+            .next()
+            .unwrap();
+        let words: BTreeSet<&str> = section
+            .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let missing: Vec<_> = listed.difference(&words).collect();
+        assert!(missing.is_empty(), "{kind}: the header lacks {missing:?}");
+        let unknown: Vec<_> = words
+            .iter()
+            .filter(|w| w.contains('_') && !listed.contains(*w))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "{kind}: the header names {unknown:?}, not listed"
         );
     }
 }

@@ -67,6 +67,9 @@ impl ErasureHandle {
     /// `set_legal_hold`, `release_legal_hold`, `request_erasure`, `process_due`,
     /// `cancel_request`, `reinstate`. Returns the response JSON.
     pub fn call(&self, operation: &str, request_json: &str) -> FfiResult<Zeroizing<String>> {
+        if let Some(out) = crate::operations::gate(crate::operations::ERASURE, operation)? {
+            return Ok(out);
+        }
         let req = parse(request_json)?;
         let org = opt_str(&req, "org_id")?;
         let subject = || str_field(&req, "data_subject_id");
