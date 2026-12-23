@@ -516,8 +516,12 @@ impl PolicySnapshot {
         if json.len() > crate::limits::MAX_POLICY_PACK {
             return Err(malformed("pack exceeds the size limit"));
         }
-        let pack: serde_json::Value =
-            serde_json::from_str(json).map_err(|_| malformed("pack is not JSON"))?;
+        let pack: serde_json::Value = crate::json::from_str_strict(json).map_err(|e| match e {
+            crate::json::StrictJsonError::DuplicateKey => {
+                malformed("pack has a name twice in one object")
+            }
+            crate::json::StrictJsonError::Syntax => malformed("pack is not JSON"),
+        })?;
         let arr = |k: &str| {
             pack.get(k)
                 .and_then(|v| v.as_array())

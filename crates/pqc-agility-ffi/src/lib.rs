@@ -269,7 +269,12 @@ fn parse(json: &str) -> FfiResult<Value> {
     if json.len() > pqc_agility_core::limits::MAX_WIRE_ENVELOPE {
         return Err(FfiError::request("request too large"));
     }
-    serde_json::from_str(json).map_err(|_| FfiError::request("request is not JSON"))
+    pqc_agility_core::json::from_str_strict(json).map_err(|e| match e {
+        pqc_agility_core::json::StrictJsonError::DuplicateKey => {
+            FfiError::request("a name appears twice in one object of the request")
+        }
+        pqc_agility_core::json::StrictJsonError::Syntax => FfiError::request("request is not JSON"),
+    })
 }
 
 /// Wipes every string in a parsed request (requests may carry key material or plaintext).

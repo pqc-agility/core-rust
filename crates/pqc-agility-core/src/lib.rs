@@ -44,6 +44,7 @@ pub mod file_format;
 pub mod files;
 pub mod hybrid;
 pub mod ids;
+pub mod json;
 pub mod kem_dek;
 pub mod key_import;
 pub mod limits;

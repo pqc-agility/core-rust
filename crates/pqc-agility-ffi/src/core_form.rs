@@ -1711,6 +1711,36 @@ mod tests {
             reason(open(&recv_keys, &tampered.to_string(), json!({}))),
             "signature_invalid"
         );
+        // A field given twice is refused, whichever copy is genuine: another reader of the same
+        // text could act on the other value.
+        let parsed: Value = serde_json::from_str(&env).unwrap();
+        for field_name in ["receiver_org_id", "message_id", "ciphertext"] {
+            let genuine = parsed[field_name].to_string();
+            let original = format!("\"{field_name}\":{genuine}");
+            assert!(env.contains(&original), "{field_name}");
+            for (first, second) in [
+                ("\"forged\"", genuine.as_str()),
+                (genuine.as_str(), "\"forged\""),
+            ] {
+                // `first` added at the start, `second` in the original place.
+                let rest = env.strip_prefix('{').unwrap().replacen(
+                    &original,
+                    &format!("\"{field_name}\":{second}"),
+                    1,
+                );
+                let doubled = format!("{{\"{field_name}\":{first},{rest}");
+                assert_eq!(
+                    reason(open(&recv_keys, &doubled, json!({}))),
+                    "envelope_malformed",
+                    "{field_name}"
+                );
+            }
+        }
+        // A request with a name twice is refused before anything else.
+        let e = core
+            .call("parse_wire", r#"{"envelope": "{}", "envelope": "{}"}"#)
+            .unwrap_err();
+        assert_eq!(e.reason, "invalid_request");
         // The sender's key set cannot open (no decapsulation key); field operations refuse wire keys.
         assert!(open(&send_keys, &env, json!({})).is_err());
         assert!(

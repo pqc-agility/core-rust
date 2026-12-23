@@ -115,7 +115,12 @@ fn parse(json: &str) -> Result<Value> {
     if json.len() > pqc_agility_core::limits::MAX_WIRE_ENVELOPE {
         return Err(Error::request("request too large"));
     }
-    serde_json::from_str(json).map_err(|_| Error::request("request is not JSON"))
+    pqc_agility_core::json::from_str_strict(json).map_err(|e| match e {
+        pqc_agility_core::json::StrictJsonError::DuplicateKey => {
+            Error::request("a name appears twice in one object of the request")
+        }
+        pqc_agility_core::json::StrictJsonError::Syntax => Error::request("request is not JSON"),
+    })
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {

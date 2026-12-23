@@ -15,6 +15,7 @@ categories = ["cryptography"]
 [dependencies]
 base64 = "0.22"
 hkdf = "0.12"
+serde = "1"
 serde_json = "1"
 sha2 = "0.10"
 unicode-normalization = "0.1"

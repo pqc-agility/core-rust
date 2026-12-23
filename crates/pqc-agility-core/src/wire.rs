@@ -236,7 +236,13 @@ impl WireEnvelope {
         if json.len() > crate::limits::MAX_WIRE_ENVELOPE {
             return Err(EnvelopeError::Invalid("envelope size"));
         }
-        let value: Value = serde_json::from_str(json).map_err(|_| EnvelopeError::NotJson)?;
+        // Strict: a field given twice would let another reader of the same text see other values.
+        let value: Value = crate::json::from_str_strict(json).map_err(|e| match e {
+            crate::json::StrictJsonError::DuplicateKey => {
+                EnvelopeError::Invalid("a field appears twice")
+            }
+            crate::json::StrictJsonError::Syntax => EnvelopeError::NotJson,
+        })?;
         let obj = value.as_object().ok_or(EnvelopeError::NotJson)?;
         if let Some(unknown) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {
             return Err(EnvelopeError::UnknownField(unknown.clone()));
