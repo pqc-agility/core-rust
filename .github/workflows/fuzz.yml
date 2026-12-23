@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [wire_envelope, file_open, field_open, text_decoding, policy_pack, key_import]
+        target: [wire_envelope, file_open, field_open, text_decoding, policy_pack, key_import, c_abi]
     steps:
       - uses: actions/checkout@v5
       # Sanitizers need a nightly compiler; a dated one keeps runs reproducible.

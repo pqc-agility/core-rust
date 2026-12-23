@@ -66,7 +66,7 @@ fn uuid(n: u64) -> String {
     pqc_agility_core::ids::uuid_v7(ms, &rand)
 }
 
-fn call_prov(h: *const PqcaProvisioning, op: &str, req: &Value) -> Result<Value, Value> {
+fn call_prov(h: PqcaProvisioning, op: &str, req: &Value) -> Result<Value, Value> {
     let (op, req) = (c(op), c(&req.to_string()));
     let mut resp: *mut c_char = ptr::null_mut();
     let mut err: *mut c_char = ptr::null_mut();
@@ -80,7 +80,7 @@ fn call_prov(h: *const PqcaProvisioning, op: &str, req: &Value) -> Result<Value,
     }
 }
 
-fn call_engine(h: *const PqcaEngine, op: &str, req: &Value) -> Result<Value, Value> {
+fn call_engine(h: PqcaEngine, op: &str, req: &Value) -> Result<Value, Value> {
     let (op, req) = (c(op), c(&req.to_string()));
     let mut resp: *mut c_char = ptr::null_mut();
     let mut err: *mut c_char = ptr::null_mut();
@@ -123,7 +123,7 @@ fn engine_and_provisioning_through_the_c_functions() {
     let mut cfg = base("PQCA_ABI_PROV");
     cfg["provisioning"] = json!({"enforce_policy": false});
     let cfg = c(&cfg.to_string());
-    let mut prov: *mut PqcaProvisioning = ptr::null_mut();
+    let mut prov: PqcaProvisioning = 0;
     let mut err: *mut c_char = ptr::null_mut();
     // SAFETY: NUL-terminated config; valid output pointers.
     let rc = unsafe { pqca_provisioning_open(cfg.as_ptr(), &mut prov, &mut err) };
@@ -158,14 +158,13 @@ fn engine_and_provisioning_through_the_c_functions() {
     assert!(bom.to_string().contains("abi-contact v1 (encryption)"));
     let e = call_prov(prov, "add_key_version", &json!({"actor": actor})).unwrap_err();
     assert_eq!(e["reason"], "invalid_request");
-    // SAFETY: `prov` is open and no call is running.
-    unsafe { pqca_provisioning_close(prov) };
+    pqca_provisioning_close(prov);
 
     // Engine: protect, search, open; an error path returns JSON and no response.
     let mut cfg = base("PQCA_ABI_RT");
     cfg["service_name"] = json!(service);
     let cfg = c(&cfg.to_string());
-    let mut engine: *mut PqcaEngine = ptr::null_mut();
+    let mut engine: PqcaEngine = 0;
     let mut err: *mut c_char = ptr::null_mut();
     // SAFETY: NUL-terminated config; valid output pointers.
     let rc = unsafe { pqca_engine_open(cfg.as_ptr(), &mut engine, &mut err) };
@@ -200,6 +199,5 @@ fn engine_and_provisioning_through_the_c_functions() {
     wrong["value"] = stored;
     let e = call_engine(engine, "open_field", &wrong).unwrap_err();
     assert!(e["reason"].as_str().unwrap() != "internal", "{e}");
-    // SAFETY: `engine` is open and no call is running.
-    unsafe { pqca_engine_close(engine) };
+    pqca_engine_close(engine);
 }

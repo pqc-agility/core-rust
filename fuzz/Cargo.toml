@@ -13,6 +13,8 @@ libfuzzer-sys = "=0.4.13"
 pqc-agility-core = { path = "../crates/pqc-agility-core" }
 pqc-agility-provider-aws-lc = { path = "../crates/pqc-agility-provider-aws-lc" }
 pqc-agility-provider-rustcrypto = { path = "../crates/pqc-agility-provider-rustcrypto" }
+# The C ABI (library name pqc_agility), for the c_abi target.
+pqc-agility-ffi = { path = "../crates/pqc-agility-ffi" }
 
 # Not part of the main workspace (it needs a nightly toolchain); see .github/workflows/fuzz.yml.
 [workspace]
@@ -56,6 +58,13 @@ bench = false
 [[bin]]
 name = "key_import"
 path = "fuzz_targets/key_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "c_abi"
+path = "fuzz_targets/c_abi.rs"
 test = false
 doc = false
 bench = false

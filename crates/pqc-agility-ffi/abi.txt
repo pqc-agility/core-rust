@@ -6,19 +6,20 @@
 # Removing or changing one: raise PQCA_ABI_MAJOR (and reset MINOR), and say so in the release notes.
 # Operations named in JSON (e.g. rotate_batch) are not part of this list.
 
-abi 1.1
+abi 2.0
 
 const char *pqca_version(void)
-int pqca_core_call(const pqca_core *core, const char *operation, const char *request_json, char **response_json, char **error_json)
-int pqca_core_open(const char *config_json, pqca_core **out, char **error_json)
-int pqca_engine_call(const pqca_engine *engine, const char *operation, const char *request_json, char **response_json, char **error_json)
-int pqca_engine_open(const char *config_json, pqca_engine **out, char **error_json)
-int pqca_erasure_call(const pqca_erasure *handle, const char *operation, const char *request_json, char **response_json, char **error_json)
-int pqca_erasure_open(const char *config_json, pqca_erasure **out, char **error_json)
-int pqca_provisioning_call(const pqca_provisioning *handle, const char *operation, const char *request_json, char **response_json, char **error_json)
-int pqca_provisioning_open(const char *config_json, pqca_provisioning **out, char **error_json)
-void pqca_core_close(pqca_core *core)
-void pqca_engine_close(pqca_engine *engine)
-void pqca_erasure_close(pqca_erasure *handle)
-void pqca_provisioning_close(pqca_provisioning *handle)
+int pqca_abi_major(void)
+int pqca_core_call(pqca_core core, const char *operation, const char *request_json, char **response_json, char **error_json)
+int pqca_core_open(const char *config_json, pqca_core *out, char **error_json)
+int pqca_engine_call(pqca_engine engine, const char *operation, const char *request_json, char **response_json, char **error_json)
+int pqca_engine_open(const char *config_json, pqca_engine *out, char **error_json)
+int pqca_erasure_call(pqca_erasure handle, const char *operation, const char *request_json, char **response_json, char **error_json)
+int pqca_erasure_open(const char *config_json, pqca_erasure *out, char **error_json)
+int pqca_provisioning_call(pqca_provisioning handle, const char *operation, const char *request_json, char **response_json, char **error_json)
+int pqca_provisioning_open(const char *config_json, pqca_provisioning *out, char **error_json)
+void pqca_core_close(pqca_core core)
+void pqca_engine_close(pqca_engine engine)
+void pqca_erasure_close(pqca_erasure handle)
+void pqca_provisioning_close(pqca_provisioning handle)
 void pqca_string_free(char *s)

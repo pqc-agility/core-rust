@@ -1204,7 +1204,12 @@ mod tests {
     fn reports_and_handles_its_operations() {
         let core = CoreHandle::open(CONFIG).unwrap();
         let r = call(&core, "operations", &json!({})).unwrap();
-        assert_eq!(r["abi"], "1.1");
+        let abi = format!(
+            "{}.{}",
+            crate::abi::PQCA_ABI_MAJOR,
+            crate::abi::PQCA_ABI_MINOR
+        );
+        assert_eq!(r["abi"], abi.as_str());
         assert_eq!(r["operations"], json!(crate::operations::CORE));
         for op in crate::operations::CORE {
             if let Err(e) = call(&core, op, &json!({})) {

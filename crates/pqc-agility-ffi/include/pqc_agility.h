@@ -1,7 +1,7 @@
 /*
  * PQC Agility library: C ABI (crate pqc-agility-ffi). Apache-2.0.
  *
- * Four opaque handles, each driven by named operations with JSON requests and responses, so
+ * Four kinds of handle, each driven by named operations with JSON requests and responses, so
  * new operations never change this ABI. Every handle also answers "operations" with
  * {"abi": "MAJOR.MINOR", "operations": [...]}, its list below; any other name is refused.
  *   - engine (the Rust adapters perform I/O): protect_field, open_field, blind_index_query,
@@ -28,12 +28,24 @@
  * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
  * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).
  *
+ * Handles are numbers, not pointers; 0 is never a handle and numbers are never reused. A closed
+ * or unknown handle is refused with reason "closed", another kind's handle with
+ * "invalid_handle", and a handle opened before fork() and used in the child with "forked";
+ * closing it in the child releases nothing the parent uses (a core handle's keys are wiped from
+ * the child's memory). Closing an unknown or closed handle does nothing.
+ *
  * Strings: inputs are NUL-terminated UTF-8. Every string returned through an output pointer must
- * be released with pqca_string_free, which wipes it first (responses may hold plaintext).
+ * be released once with pqca_string_free, which wipes it first (responses may hold plaintext);
+ * a pointer it did not return is ignored, and so is a second free until the address is reused.
  * Output pointers are set to NULL when nothing is returned.
  *
- * Threads: a handle may be used from several threads at once; close it only when no call is
- * running on it. Database credentials come from the environment ({env_prefix}_PASSWORD_FILE or
+ * Threads: a handle may be used from several threads at once, and closed while calls run on it:
+ * it is released when the last of them ends.
+ *
+ * The caller's remaining duties: string arguments point to NUL-terminated text, and output
+ * arguments to writable storage, for the length of the call; each returned string is freed once.
+ *
+ * Database credentials come from the environment ({env_prefix}_PASSWORD_FILE or
  * {env_prefix}_PASSWORD), never from the configuration string.
  *
  * This file is the source of truth for the exported functions; a test in the crate checks that it
@@ -42,54 +54,59 @@
 #ifndef PQC_AGILITY_H
 #define PQC_AGILITY_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* ABI version: MINOR rises when a function is added; MAJOR when one is removed or changed. The
  * operations named in JSON are not covered by these numbers. */
-#define PQCA_ABI_MAJOR 1
-#define PQCA_ABI_MINOR 1
+#define PQCA_ABI_MAJOR 2
+#define PQCA_ABI_MINOR 0
 
 #define PQCA_OK 0
 #define PQCA_ERROR 1
 #define PQCA_INVALID_ARGUMENT 2
 
-typedef struct pqca_engine pqca_engine;
-typedef struct pqca_provisioning pqca_provisioning;
-typedef struct pqca_erasure pqca_erasure;
-typedef struct pqca_core pqca_core;
+typedef uint64_t pqca_engine;
+typedef uint64_t pqca_provisioning;
+typedef uint64_t pqca_erasure;
+typedef uint64_t pqca_core;
 
 /* The library version (static; do not free). */
 const char *pqca_version(void);
 
+/* The library's PQCA_ABI_MAJOR: a binding built for another major version must not use it. */
+int pqca_abi_major(void);
+
 /* Engine (runtime role of one service). */
-int pqca_engine_open(const char *config_json, pqca_engine **out, char **error_json);
-void pqca_engine_close(pqca_engine *engine);
-int pqca_engine_call(const pqca_engine *engine, const char *operation, const char *request_json,
+int pqca_engine_open(const char *config_json, pqca_engine *out, char **error_json);
+void pqca_engine_close(pqca_engine engine);
+int pqca_engine_call(pqca_engine engine, const char *operation, const char *request_json,
                      char **response_json, char **error_json);
 
 /* Provisioning (provisioning or policy administration role). */
-int pqca_provisioning_open(const char *config_json, pqca_provisioning **out, char **error_json);
-void pqca_provisioning_close(pqca_provisioning *handle);
-int pqca_provisioning_call(const pqca_provisioning *handle, const char *operation,
+int pqca_provisioning_open(const char *config_json, pqca_provisioning *out, char **error_json);
+void pqca_provisioning_close(pqca_provisioning handle);
+int pqca_provisioning_call(pqca_provisioning handle, const char *operation,
                            const char *request_json, char **response_json, char **error_json);
 
 /* Retention-aware erasure (erasure operator role). */
-int pqca_erasure_open(const char *config_json, pqca_erasure **out, char **error_json);
-void pqca_erasure_close(pqca_erasure *handle);
-int pqca_erasure_call(const pqca_erasure *handle, const char *operation, const char *request_json,
+int pqca_erasure_open(const char *config_json, pqca_erasure *out, char **error_json);
+void pqca_erasure_close(pqca_erasure handle);
+int pqca_erasure_call(pqca_erasure handle, const char *operation, const char *request_json,
                       char **response_json, char **error_json);
 
 /* Sans-I/O core: no database, network, file, or clock access. Key sets imported with
  * import_field_keys are held under an opaque keys_id until release_keys or pqca_core_close, which
  * wipe them. */
-int pqca_core_open(const char *config_json, pqca_core **out, char **error_json);
-void pqca_core_close(pqca_core *core);
-int pqca_core_call(const pqca_core *core, const char *operation, const char *request_json,
+int pqca_core_open(const char *config_json, pqca_core *out, char **error_json);
+void pqca_core_close(pqca_core core);
+int pqca_core_call(pqca_core core, const char *operation, const char *request_json,
                    char **response_json, char **error_json);
 
-/* Wipes and frees a string returned by this library (NULL is ignored). */
+/* Wipes and frees a string returned by this library, once (NULL and foreign pointers are ignored). */
 void pqca_string_free(char *s);
 
 #ifdef __cplusplus

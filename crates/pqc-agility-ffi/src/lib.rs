@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 pub mod abi;
 pub mod core_form;
 mod erasure;
+pub mod registry;
 mod rotation;
 
 pub use core_form::CoreHandle;

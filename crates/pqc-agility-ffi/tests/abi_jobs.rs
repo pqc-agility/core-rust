@@ -69,18 +69,19 @@ fn uuid(n: u64) -> String {
     pqc_agility_core::ids::uuid_v7(ms, &rand)
 }
 
-type Open<H> = unsafe extern "C" fn(*const c_char, *mut *mut H, *mut *mut c_char) -> c_int;
-type Call<H> = unsafe extern "C" fn(
-    *const H,
+/// Every handle is a number (`u64`).
+type Open = unsafe extern "C" fn(*const c_char, *mut u64, *mut *mut c_char) -> c_int;
+type Call = unsafe extern "C" fn(
+    u64,
     *const c_char,
     *const c_char,
     *mut *mut c_char,
     *mut *mut c_char,
 ) -> c_int;
 
-fn open<H>(f: Open<H>, config: &Value) -> *mut H {
+fn open(f: Open, config: &Value) -> u64 {
     let cfg = c(&config.to_string());
-    let mut h: *mut H = ptr::null_mut();
+    let mut h: u64 = 0;
     let mut err: *mut c_char = ptr::null_mut();
     // SAFETY: NUL-terminated config; valid output pointers.
     let rc = unsafe { f(cfg.as_ptr(), &mut h, &mut err) };
@@ -97,7 +98,7 @@ fn open<H>(f: Open<H>, config: &Value) -> *mut H {
     h
 }
 
-fn call<H>(f: Call<H>, h: *const H, op: &str, req: &Value) -> Result<Value, Value> {
+fn call(f: Call, h: u64, op: &str, req: &Value) -> Result<Value, Value> {
     let (op, req) = (c(op), c(&req.to_string()));
     let mut resp: *mut c_char = ptr::null_mut();
     let mut err: *mut c_char = ptr::null_mut();
@@ -113,9 +114,9 @@ fn call<H>(f: Call<H>, h: *const H, op: &str, req: &Value) -> Result<Value, Valu
 }
 
 struct Handles {
-    prov: *mut PqcaProvisioning,
-    engine: *mut PqcaEngine,
-    erasure: *mut PqcaErasure,
+    prov: PqcaProvisioning,
+    engine: PqcaEngine,
+    erasure: PqcaErasure,
 }
 
 impl Handles {
@@ -132,14 +133,9 @@ impl Handles {
 
 impl Drop for Handles {
     fn drop(&mut self) {
-        // SAFETY: each handle is open and no call is running.
-        unsafe {
-            pqca_provisioning_close(self.prov);
-        }
-        // SAFETY: as above.
-        unsafe { pqca_engine_close(self.engine) };
-        // SAFETY: as above.
-        unsafe { pqca_erasure_close(self.erasure) };
+        pqca_provisioning_close(self.prov);
+        pqca_engine_close(self.engine);
+        pqca_erasure_close(self.erasure);
     }
 }
 
@@ -261,9 +257,9 @@ fn jobs(db: Db, host: &str, port: &str) {
         .unwrap()
         .remove("provisioning");
     let h = Handles {
-        prov: open(pqca_provisioning_open as Open<_>, &config(&p_prov)),
-        engine: open(pqca_engine_open as Open<_>, &engine_config),
-        erasure: open(pqca_erasure_open as Open<_>, &erasure_config),
+        prov: open(pqca_provisioning_open as Open, &config(&p_prov)),
+        engine: open(pqca_engine_open as Open, &engine_config),
+        erasure: open(pqca_erasure_open as Open, &erasure_config),
     };
     let person = |n: u64, reference: &str| json!({"actor_id": uuid(n), "correlation_id": uuid(n + 100), "request_ref": reference});
     let (planner, approver) = (person(10, "CHG-1"), person(11, "CHG-1"));
@@ -559,7 +555,12 @@ fn jobs(db: Db, host: &str, port: &str) {
     for (kind, call) in kinds {
         let listed = pqc_agility::operations_of(kind).unwrap();
         let r = call("operations", &json!({})).unwrap();
-        assert_eq!(r["abi"], "1.1", "{r}");
+        let abi = format!(
+            "{}.{}",
+            pqc_agility::abi::PQCA_ABI_MAJOR,
+            pqc_agility::abi::PQCA_ABI_MINOR
+        );
+        assert_eq!(r["abi"], abi.as_str(), "{r}");
         assert_eq!(r["operations"], json!(listed), "{kind}");
         for op in listed {
             if let Err(e) = call(op, &json!({})) {
