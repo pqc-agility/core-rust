@@ -1,0 +1,7 @@
+# Analyse the library code only. Tests, examples, benchmarks and fuzz targets use fixed test keys
+# and print test values on purpose; they are not shipped.
+paths-ignore:
+  - "crates/*/tests/**"
+  - "crates/*/benches/**"
+  - "crates/pqc-agility-examples/**"
+  - "fuzz/**"
