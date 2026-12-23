@@ -131,7 +131,7 @@ pub mod operations {
     use serde_json::json;
     use zeroize::Zeroizing;
 
-    use crate::{FfiError, FfiResult, abi};
+    use crate::{FfiResult, abi, unknown_operation};
 
     /// The engine handle.
     pub const ENGINE: &[&str] = &[
@@ -246,9 +246,23 @@ pub mod operations {
         if list.contains(&operation) {
             Ok(None)
         } else {
-            Err(FfiError::request(format!("unknown operation {operation}")))
+            Err(unknown_operation(operation))
         }
     }
+}
+
+/// Error message for an operation name that is not served. Text the caller passed is echoed only
+/// when it looks like an operation name (lowercase letters and `_`, at most 40 characters), so a
+/// key or other secret put in the wrong field never reaches an error message or a log.
+fn unknown_operation(name: &str) -> FfiError {
+    let shown = !name.is_empty()
+        && name.len() <= 40
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    FfiError::request(if shown {
+        format!("unknown operation {name}")
+    } else {
+        "unknown operation (name not shown)".to_owned()
+    })
 }
 
 fn parse(json: &str) -> FfiResult<Value> {
@@ -571,7 +585,7 @@ impl EngineHandle {
                 match rotation::engine_call(&self.engine, &self.config, &self.targets, other, req)?
                 {
                     Some(out) => out,
-                    None => return Err(FfiError::request(format!("unknown operation {other}"))),
+                    None => return Err(unknown_operation(other)),
                 }
             }
         };
@@ -797,7 +811,7 @@ impl ProvisioningHandle {
             }
             other => match rotation::provisioning_call(&self.inner, other, &req)? {
                 Some(out) => out,
-                None => return Err(FfiError::request(format!("unknown operation {other}"))),
+                None => return Err(unknown_operation(other)),
             },
         };
         Ok(Zeroizing::new(out))

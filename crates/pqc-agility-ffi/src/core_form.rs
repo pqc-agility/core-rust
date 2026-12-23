@@ -92,7 +92,12 @@ fn provider_allows(algorithm: &str, ty: &str) -> FfiResult<()> {
         })
     };
     match registry_algorithm_type(algorithm) {
-        None => refused("not in the algorithm registry"),
+        // A name outside the registry is not echoed: it may be a secret put in the wrong field.
+        None => Err(FfiError {
+            reason: "algorithm_not_served".into(),
+            message: "the algorithm is not in the algorithm registry".into(),
+            correlation_id: None,
+        }),
         Some(t) if t != ty => refused(&format!("is a {t}, not a {ty}")),
         Some("mac" | "hash") => Ok(()),
         Some(_) => match nist_security_category(algorithm) {
@@ -1114,7 +1119,7 @@ impl CoreHandle {
                 }
                 return self
                     .provider_op(other, req)?
-                    .ok_or_else(|| FfiError::request(format!("unknown operation {other}")));
+                    .ok_or_else(|| crate::unknown_operation(other));
             }
         };
         Ok(Zeroizing::new(out))
@@ -1221,6 +1226,24 @@ mod tests {
             (e.reason.as_str(), e.message.as_str()),
             ("invalid_request", "unknown operation not_an_operation")
         );
+        // Text that does not look like an operation name is not echoed.
+        for op in [
+            "PQCA-CANARY-1",
+            "00112233445566778899aabbccddeeff",
+            "a".repeat(41).as_str(),
+            "",
+        ] {
+            let e = call(&core, op, &json!({})).unwrap_err();
+            assert_eq!(e.message, "unknown operation (name not shown)", "{op}");
+        }
+        let e = call(
+            &core,
+            "digest",
+            &json!({"algorithm": "SECRET-CANARY", "data_b64": ""}),
+        )
+        .unwrap_err();
+        assert_eq!(e.reason, "algorithm_not_served");
+        assert!(!e.message.contains("SECRET-CANARY"), "{}", e.message);
     }
 
     #[test]

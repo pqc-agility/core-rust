@@ -157,7 +157,7 @@ impl ErasureHandle {
                 )?;
                 json!({ "reinstated": n }).to_string()
             }
-            other => return Err(FfiError::request(format!("unknown operation {other}"))),
+            other => return Err(crate::unknown_operation(other)),
         };
         Ok(Zeroizing::new(out))
     }
