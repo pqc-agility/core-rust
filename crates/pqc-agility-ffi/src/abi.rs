@@ -21,6 +21,11 @@ use zeroize::Zeroize;
 
 use crate::{CoreHandle, EngineHandle, ErasureHandle, FfiError, ProvisioningHandle, VERSION};
 
+/// ABI major version (`PQCA_ABI_MAJOR`): rises when a function is removed or changed.
+pub const PQCA_ABI_MAJOR: c_int = 1;
+/// ABI minor version (`PQCA_ABI_MINOR`): rises when a function is added.
+pub const PQCA_ABI_MINOR: c_int = 1;
+
 /// Success.
 pub const PQCA_OK: c_int = 0;
 /// The operation failed; `*error_json` describes why.

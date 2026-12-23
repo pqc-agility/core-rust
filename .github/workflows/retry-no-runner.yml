@@ -1,0 +1,37 @@
+name: retry-no-runner
+
+# GitHub sometimes finds no macOS arm64 runner for 15 minutes and cancels the job ("not acquired by
+# Runner"). This reruns such a run's failed jobs once, and only when that was the reason. It checks
+# out no code and reads nothing from the run but its job ids and their annotations.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Rerun the failed jobs if a job got no runner
+        run: |
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?filter=latest" --paginate \
+            --jq '.jobs[] | select(.conclusion == "cancelled" or .conclusion == "failure") | .id')
+          for job in $jobs; do
+            if gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '.[].message' \
+                | grep -q 'not acquired by Runner'; then
+              echo "job $job got no runner: rerunning the run's failed jobs"
+              gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"
+              exit 0
+            fi
+          done
+          echo "no job failed for lack of a runner: nothing to rerun"

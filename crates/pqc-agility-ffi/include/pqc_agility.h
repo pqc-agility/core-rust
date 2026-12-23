@@ -36,7 +36,7 @@
  * {env_prefix}_PASSWORD), never from the configuration string.
  *
  * This file is the source of truth for the exported functions; a test in the crate checks that it
- * declares exactly the functions src/abi.rs exports.
+ * declares exactly the functions src/abi.rs exports, as reviewed in the crate's abi.txt.
  */
 #ifndef PQC_AGILITY_H
 #define PQC_AGILITY_H
@@ -44,6 +44,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ABI version: MINOR rises when a function is added; MAJOR when one is removed or changed. The
+ * operations named in JSON are not covered by these numbers. */
+#define PQCA_ABI_MAJOR 1
+#define PQCA_ABI_MINOR 1
 
 #define PQCA_OK 0
 #define PQCA_ERROR 1
