@@ -501,6 +501,29 @@ pub struct WireReceiveContext {
     pub endpoint: Option<String>,
 }
 
+/// Checks of caller input that a store would otherwise reject as a database error (reported as
+/// `store_unavailable`): table and column names a database can hold, canonical organization ids,
+/// and cursor values without NUL characters.
+fn name_input_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= crate::limits::MAX_NAME && !name.contains('\0')
+}
+
+fn batch_input_ok(batch: &RotationBatch) -> bool {
+    batch.limit != 0
+        && batch.limit <= MAX_ROTATION_BATCH
+        && batch
+            .org_id
+            .as_deref()
+            .is_none_or(crate::ids::is_canonical_uuid)
+        && batch.after.as_ref().is_none_or(|pk| {
+            pk.len() <= crate::limits::MAX_RECORD_PK_PARTS
+                && pk
+                    .iter()
+                    .all(|v| v.len() <= crate::limits::MAX_RECORD_PK_PART)
+                && pk.iter().all(|v| !v.contains('\0'))
+        })
+}
+
 fn store(_: StoreError) -> CryptoError {
     CryptoError::new(Reason::StoreUnavailable)
 }
@@ -1419,6 +1442,10 @@ impl AsyncEngine {
     }
 
     async fn policy(&self, table: &str, column: &str) -> CoreResult<FieldPolicy> {
+        // A name no database can hold is the caller's error, not an outage of the store.
+        if !name_input_ok(table) || !name_input_ok(column) {
+            return fail(Reason::InvalidInput);
+        }
         let p = self
             .policies
             .find(&self.service_name, table, column)
@@ -1738,7 +1765,7 @@ impl AsyncEngine {
         batch: &RotationBatch,
     ) -> CoreResult<RotationProgress> {
         let result = async {
-            if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
+            if !batch_input_ok(batch) {
                 return fail(Reason::InvalidInput);
             }
             let policy = self.policy(&batch.table, &batch.column).await?;
@@ -1840,7 +1867,7 @@ impl AsyncEngine {
         batch: &RotationBatch,
     ) -> CoreResult<ValidationReport> {
         let result = async {
-            if batch.limit == 0 || batch.limit > MAX_ROTATION_BATCH {
+            if !batch_input_ok(batch) {
                 return fail(Reason::InvalidInput);
             }
             let policy = self.policy(&batch.table, &batch.column).await?;
@@ -3058,5 +3085,51 @@ impl Engine {
         limit: u32,
     ) -> CoreResult<u64> {
         block_on(self.inner.rewrap_subject_keys(org_id, key_label, limit))
+    }
+}
+
+#[cfg(test)]
+mod input_checks {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn batch(org_id: Option<&str>, after: Option<Vec<&str>>) -> RotationBatch {
+        RotationBatch {
+            table: "patients".into(),
+            column: "mrn".into(),
+            org_id: org_id.map(str::to_owned),
+            target_version: 2,
+            after: after.map(|a| a.into_iter().map(str::to_owned).collect()),
+            limit: 10,
+        }
+    }
+
+    #[test]
+    fn caller_input_a_store_would_reject_is_refused_first() {
+        let org = "0190f1a2-0000-7000-8000-00000000000a";
+        assert!(batch_input_ok(&batch(None, None)));
+        assert!(batch_input_ok(&batch(
+            Some(org),
+            Some(vec!["0190f1a2-0000-7000-8000-000000000002", "o'k"])
+        )));
+        for bad in [
+            "x'",
+            "0190F1A2-0000-7000-8000-00000000000A",
+            "0190f1a2-0000-7000-8000-00000000000a'",
+            "",
+        ] {
+            assert!(!batch_input_ok(&batch(Some(bad), None)), "{bad}");
+        }
+        assert!(!batch_input_ok(&batch(None, Some(vec!["a\0b"]))));
+        assert!(!batch_input_ok(&batch(None, Some(vec!["x"; 17]))));
+        let long = "x".repeat(256);
+        assert!(!batch_input_ok(&batch(None, Some(vec![long.as_str()]))));
+        let mut zero = batch(None, None);
+        zero.limit = 0;
+        assert!(!batch_input_ok(&zero));
+        assert!(name_input_ok("patients"));
+        for bad in ["", "pa\0tients", &"t".repeat(129)] {
+            assert!(!name_input_ok(bad));
+        }
     }
 }
