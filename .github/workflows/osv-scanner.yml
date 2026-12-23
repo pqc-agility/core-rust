@@ -1,0 +1,38 @@
+name: osv-scanner
+
+# Known vulnerabilities in the lock files (OSV database). Weekly and by hand only; results go to
+# code scanning, visible to maintainers only, and findings do not fail the job.
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    name: OSV-Scanner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # The release binary, checked against its published SHA-256.
+      - name: Install OSV-Scanner 2.7.1
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+      # Exit status 1 means findings (reported through code scanning); anything else is an error.
+      - name: Scan the lock files
+        run: |
+          status=0
+          "$RUNNER_TEMP/osv-scanner" scan source --config osv-scanner.toml -L Cargo.lock -L fuzz/Cargo.lock --format sarif --output results.sarif || status=$?
+          [ "$status" -le 1 ]
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: results.sarif
+          category: osv-scanner

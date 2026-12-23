@@ -1,0 +1,4 @@
+# OSV-Scanner exceptions, mirroring the reviewed ones in deny.toml.
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0134"
+reason = "rustls-pemfile is unmaintained, no vulnerability; only via mysql 28 PEM loading (see deny.toml)"
