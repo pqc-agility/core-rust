@@ -1,5 +1,6 @@
 /*
  * PQC Agility library: C ABI (crate pqc-agility-ffi). Apache-2.0.
+ * Design notes (handles, strings, fork, and what was learned from UniFFI): the crate's DESIGN.md.
  *
  * Four kinds of handle, each driven by named operations with JSON requests and responses, so
  * new operations never change this ABI. Every handle also answers "operations" with

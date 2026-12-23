@@ -22,7 +22,8 @@ start() { # database name; sets `settings`, the connection settings of the clien
       port=5432 client="psql -qAt -v ON_ERROR_STOP=1 -h127.0.0.1 -Upostgres -dpqca"
       "$rt" run -d --name $db --network $net -v "$work/tls:/tls:ro" -e POSTGRES_PASSWORD=$pw \
         -e POSTGRES_DB=pqca --entrypoint sh postgres:19.0 -c "$own postgres /certs; exec docker-entrypoint.sh \
-        postgres -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key" >/dev/null
+        postgres -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key \
+        -c ssl_groups=X25519MLKEM768:X25519:prime256v1" >/dev/null
       schema=postgresql pack=pack.postgresql.sql users=ci/postgres-test-users.sql ;;
     MySQL*)
       port=3306 client="mysql -h127.0.0.1 -uroot -p$pw"
