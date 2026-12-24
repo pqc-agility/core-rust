@@ -33,8 +33,8 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
     FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
-    SignatureKeyRecord, StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
-    WireDirection,
+    SignatureKeyRecord, StoreError, StoreErrorKind, StoreResult, WireChannelPolicy,
+    WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::subject::{DataSubjectKeyRepository, WrappedSubjectKey};
@@ -138,12 +138,14 @@ impl MySqlConfig {
                 .ok()
                 .filter(|v| !v.is_empty())
         };
-        let need = |name: &'static str| var(name).ok_or(StoreError(format!("{name} is required")));
+        let need = |name: &'static str| {
+            var(name).ok_or(StoreError::invalid_input(format!("{name} is required")))
+        };
         let password = match var("PASSWORD_FILE") {
             Some(path) => {
                 let raw = Zeroizing::new(
                     std::fs::read_to_string(path)
-                        .map_err(|_| StoreError("PASSWORD_FILE unreadable".into()))?,
+                        .map_err(|_| StoreError::invalid_input("PASSWORD_FILE unreadable"))?,
                 );
                 raw.trim_end_matches(['\r', '\n']).to_owned()
             }
@@ -157,7 +159,7 @@ impl MySqlConfig {
             need("ACTOR_ID")?,
         );
         if let Some(p) = var("PORT") {
-            c.port = p.parse().map_err(|_| StoreError("PORT".into()))?;
+            c.port = p.parse().map_err(|_| StoreError::invalid_input("PORT"))?;
         }
         c.app_schema = var("APP_SCHEMA");
         if let Some(s) = var("KEYS_SCHEMA") {
@@ -172,14 +174,22 @@ impl MySqlConfig {
             None => None,
             Some("1.3") => Some(true),
             Some("1.2") => Some(false),
-            Some(_) => return Err(StoreError("TLS_MIN_VERSION must be 1.2 or 1.3".into())),
+            Some(_) => {
+                return Err(StoreError::invalid_input(
+                    "TLS_MIN_VERSION must be 1.2 or 1.3",
+                ));
+            }
         };
         if let Some(n) = var("POOL_MAX") {
-            c.pool_max = n.parse().map_err(|_| StoreError("POOL_MAX".into()))?;
+            c.pool_max = n
+                .parse()
+                .map_err(|_| StoreError::invalid_input("POOL_MAX"))?;
         }
         if let Some(ms) = var("TIMEOUT_MS") {
-            c.timeout =
-                Duration::from_millis(ms.parse().map_err(|_| StoreError("TIMEOUT_MS".into()))?);
+            c.timeout = Duration::from_millis(
+                ms.parse()
+                    .map_err(|_| StoreError::invalid_input("TIMEOUT_MS"))?,
+            );
         }
         Ok(c)
     }
@@ -187,8 +197,8 @@ impl MySqlConfig {
     /// Opens a connection pool with these settings.
     pub fn pool(&self) -> StoreResult<MySqlPool> {
         if self.credentials.is_none() && (self.user.is_empty() || self.password.is_empty()) {
-            return Err(StoreError(
-                "USER and PASSWORD (or dynamic credentials) are required".into(),
+            return Err(StoreError::invalid_input(
+                "USER and PASSWORD (or dynamic credentials) are required",
             ));
         }
         for schema in [
@@ -202,7 +212,9 @@ impl MySqlConfig {
             ident(schema)?;
         }
         if !pqc_agility_core::ids::is_canonical_uuid(&self.actor_id) {
-            return Err(StoreError("ACTOR_ID must be a lowercase UUID".into()));
+            return Err(StoreError::invalid_input(
+                "ACTOR_ID must be a lowercase UUID",
+            ));
         }
         let ssl = if self.require_tls {
             let mut ssl = SslOpts::default();
@@ -256,16 +268,44 @@ fn ident(name: &str) -> StoreResult<&str> {
     {
         Ok(name)
     } else {
-        Err(StoreError("invalid schema name".into()))
+        Err(StoreError::invalid_input("invalid schema name"))
     }
 }
 
-/// Maps a driver error to a store error carrying only the MySQL error code.
+/// Maps a driver error to a store error carrying only the MySQL error code. The kind comes from
+/// the error number where MySQL and MariaDB report the generic SQLSTATE `HY000` or a class that
+/// does not say (`23000` covers both duplicates and missing values), otherwise from the SQLSTATE
+/// (interface contracts, "Store error kinds").
 fn db(e: mysql::Error) -> StoreError {
     match e {
-        mysql::Error::MySqlError(e) => StoreError(format!("mysql error {}", e.code)),
-        _ => StoreError("mysql unavailable".into()),
+        mysql::Error::MySqlError(e) => {
+            let kind = mysql_kind(e.code)
+                .or_else(|| StoreErrorKind::from_sqlstate(&e.state))
+                .unwrap_or(StoreErrorKind::Unavailable);
+            StoreError::new(kind, format!("mysql error {}", e.code))
+        }
+        _ => StoreError::unavailable("mysql unavailable"),
     }
+}
+
+/// The kind for a MySQL or MariaDB error number, for the numbers whose SQLSTATE does not say.
+fn mysql_kind(code: u16) -> Option<StoreErrorKind> {
+    Some(match code {
+        // Not null, unknown column or table, out of range, incorrect or too long value, foreign
+        // key, invalid JSON, check constraint (MySQL 3819, MariaDB 4025).
+        1048 | 1054 | 1146 | 1264 | 1265 | 1292 | 1366 | 1406 | 1411 | 1452 | 3140 | 3819
+        | 4025 => StoreErrorKind::InvalidInput,
+        // Duplicate key, deadlock, record changed since it was read (MariaDB).
+        DUPLICATE_KEY | DEADLOCK | 1020 => StoreErrorKind::Conflict,
+        // Lock wait timeout, too many connections, per-user limits, statement time limit.
+        1205 | 1040 | 1203 | 1226 | 3024 => StoreErrorKind::Busy,
+        // Access denied (database, login, table, column, routine, privilege), host blocked,
+        // account locked.
+        1044 | 1045 | 1129 | 1142 | 1143 | 1227 | 1370 | 1698 | 3118 => StoreErrorKind::Refused,
+        // Server shutdown, connection killed, query interrupted, client connection errors.
+        1053 | 1317 | 1927 | 2002 | 2003 | 2006 | 2013 => StoreErrorKind::Unavailable,
+        _ => return None,
+    })
 }
 
 const DUPLICATE_KEY: u16 = 1062;
@@ -288,7 +328,7 @@ fn status(s: &str) -> StoreResult<KeyStatus> {
         "compromised_revoked" => KeyStatus::CompromisedRevoked,
         "disabled" => KeyStatus::Disabled,
         "destroyed" => KeyStatus::Destroyed,
-        _ => return Err(StoreError("unknown key status".into())),
+        _ => return Err(StoreError::data("unknown key status")),
     })
 }
 
@@ -496,7 +536,7 @@ impl std::fmt::Debug for MySqlStore {
 
 fn text_encoding(s: &str) -> StoreResult<pqc_agility_core::storage::TextEncoding> {
     pqc_agility_core::storage::TextEncoding::parse(s)
-        .ok_or(StoreError(format!("unknown output encoding {s}")))
+        .ok_or(StoreError::data(format!("unknown output encoding {s}")))
 }
 
 type EncRow = (
@@ -555,13 +595,15 @@ impl MySqlStore {
         language_runtime: &str,
     ) -> StoreResult<u64> {
         if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
-            return Err(StoreError("inventory context".into()));
+            return Err(StoreError::invalid_input("inventory context"));
         }
         let mut c = self.conn()?;
         let mut written: u64 = 0;
         for o in chain.observe(report) {
             let ms = time::now_ms();
-            let id = chain.new_uuid_v7(ms).ok_or(StoreError("random".into()))?;
+            let id = chain
+                .new_uuid_v7(ms)
+                .ok_or(StoreError::unavailable("random"))?;
             let backend = match o.backend {
                 Backend::Native => "native",
                 Backend::Core => "core",
@@ -615,8 +657,8 @@ impl MySqlStore {
         if self.has_app_schema {
             Ok(())
         } else {
-            Err(StoreError(
-                "the application schema for wire replay state is not configured".into(),
+            Err(StoreError::invalid_input(
+                "the application schema for wire replay state is not configured",
             ))
         }
     }
@@ -637,8 +679,8 @@ impl MySqlStore {
             .collect();
         match fingerprint {
             Some(expected) if expected == actual => Ok(Some(key)),
-            _ => Err(StoreError(
-                "public key does not match its registered fingerprint".into(),
+            _ => Err(StoreError::data(
+                "public key does not match its registered fingerprint",
             )),
         }
     }
@@ -753,7 +795,7 @@ fn subject_key(r: DskRow) -> StoreResult<WrappedSubjectKey> {
         wrap_algorithm,
         wrapped_key: B64
             .decode(wrapped.as_bytes())
-            .map_err(|_| StoreError("wrapped_key is not Base64".into()))?,
+            .map_err(|_| StoreError::data("wrapped_key is not Base64"))?,
         legal_hold,
         legal_hold_reason,
         erasure_deferred: st == "erasure_deferred",
@@ -849,11 +891,11 @@ impl FieldPolicyRepository for MySqlStore {
             "none" => BlindIndexMode::None,
             "standalone" => BlindIndexMode::Standalone,
             "compound" => BlindIndexMode::Compound,
-            _ => return Err(StoreError("unknown blind_index_mode".into())),
+            _ => return Err(StoreError::data("unknown blind_index_mode")),
         };
         let compound_columns = match compound {
             Some(json) => serde_json::from_str::<Vec<String>>(&json)
-                .map_err(|_| StoreError("compound_bi_columns_json".into()))?,
+                .map_err(|_| StoreError::data("compound_bi_columns_json"))?,
             None => Vec::new(),
         };
         Ok(Some(FieldPolicy {
@@ -947,7 +989,7 @@ impl WireChannelPolicyRepository for MySqlStore {
                     "inbound" => WireDirection::Inbound,
                     "outbound" => WireDirection::Outbound,
                     "both" => WireDirection::Both,
-                    _ => return Err(StoreError("unknown direction".into())),
+                    _ => return Err(StoreError::invalid_input("unknown direction")),
                 };
                 Ok(WireChannelPolicy {
                     direction,
@@ -1234,6 +1276,25 @@ impl DataSubjectKeyRepository for MySqlStore {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+
+    #[test]
+    fn mysql_error_numbers_decide_before_the_sqlstate() {
+        use pqc_agility_core::engine::StoreErrorKind as K;
+        let kind = |code: u16, state: &str| {
+            super::mysql_kind(code)
+                .or_else(|| K::from_sqlstate(state))
+                .unwrap_or(K::Unavailable)
+        };
+        assert_eq!(kind(1062, "23000"), K::Conflict); // duplicate key
+        assert_eq!(kind(1048, "23000"), K::InvalidInput); // column cannot be null
+        assert_eq!(kind(1213, "40001"), K::Conflict); // deadlock
+        assert_eq!(kind(1205, "HY000"), K::Busy); // lock wait timeout
+        assert_eq!(kind(1142, "42000"), K::Refused); // command denied
+        assert_eq!(kind(1045, "28000"), K::Refused); // access denied at login
+        assert_eq!(kind(1406, "22001"), K::InvalidInput); // data too long
+        assert_eq!(kind(2013, "HY000"), K::Unavailable); // connection lost
+        assert_eq!(kind(9999, "HY000"), K::Unavailable); // unknown: as before
+    }
 
     /// S13: no text-protocol statements anywhere in this crate's library code.
     #[test]

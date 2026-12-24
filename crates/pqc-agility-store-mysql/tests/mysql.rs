@@ -555,18 +555,19 @@ fn mode_c_with_role_separation() {
         (1, 40, "AES-256-KW")
     );
 
-    // The runtime role may not re-wrap, place holds, or erase (UPDATE/DELETE not granted).
+    // The runtime role may not re-wrap, place holds, or erase (UPDATE/DELETE not granted): a
+    // missing grant, reported as such and not as an outage.
     assert_eq!(
         app.set_legal_hold(Some(&org), &alice, "AML retention")
             .unwrap_err()
             .reason(),
-        Reason::StoreUnavailable
+        Reason::StoreRefused
     );
     assert_eq!(
         app.erase_data_subject(Some(&org), &alice)
             .unwrap_err()
             .reason(),
-        Reason::StoreUnavailable
+        Reason::StoreRefused
     );
 
     // Rotation: the provisioning role re-wraps under version 2's KEK.

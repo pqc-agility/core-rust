@@ -21,6 +21,7 @@ use std::time::SystemTime;
 
 use postgres::{Row, Transaction};
 use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::engine::StoreError;
 pub use pqc_agility_core::erasure::{Deferral, ErasedLabel, ErasureDecision};
 use pqc_agility_core::erasure::{
     check_optional_label, check_ref, check_subject, deferral_outcome, retention_rule_columns,
@@ -87,7 +88,7 @@ impl PgErasureService {
         let ms = u64::try_from(Self::now().1).unwrap_or(0);
         self.chain
             .new_uuid_v7(ms)
-            .ok_or(ProvisioningError::Store("random".into()))
+            .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -576,8 +577,9 @@ impl PgErasureService {
         for r in &rows {
             let days = col::<Option<i64>>(r, 4)?
                 .map(|d| {
-                    u32::try_from(d)
-                        .map_err(|_| ProvisioningError::Store("retain_days_after_trigger".into()))
+                    u32::try_from(d).map_err(|_| {
+                        ProvisioningError::Store(StoreError::data("retain_days_after_trigger"))
+                    })
                 })
                 .transpose()?;
             let rule = match (opt_text(r, 2)?, opt_text(r, 3)?, days) {

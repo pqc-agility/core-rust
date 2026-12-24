@@ -625,7 +625,7 @@ fn counterparties_and_tampered_audit_chain() {
         .unwrap();
     c.exec_drop("UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'active' WHERE audit_event_id = ?", (&id,)).unwrap();
     assert!(
-        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.contains("altered"))
+        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.message().contains("altered"))
     );
     c.exec_drop("UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'offboarded' WHERE audit_event_id = ?", (&id,)).unwrap();
     assert_eq!(p.verify_audit_chain().unwrap(), before);
@@ -638,7 +638,7 @@ fn counterparties_and_tampered_audit_chain() {
     )
     .unwrap();
     assert!(
-        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.contains("altered"))
+        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.message().contains("altered"))
     );
     c.exec_drop(
         "UPDATE security_keys.key_lifecycle_audit_log SET details_json = JSON_SET(details_json, '$.reason', 'contract ended') WHERE audit_event_id = ?",

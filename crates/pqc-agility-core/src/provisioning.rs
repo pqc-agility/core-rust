@@ -25,7 +25,7 @@ pub enum ProvisioningError {
     /// The assigned policy profiles do not permit the request (or none is assigned).
     Policy(String),
     /// Database or secret-store failure.
-    Store(String),
+    Store(StoreError),
 }
 
 impl std::fmt::Display for ProvisioningError {
@@ -46,7 +46,7 @@ impl std::error::Error for ProvisioningError {}
 
 impl From<StoreError> for ProvisioningError {
     fn from(e: StoreError) -> Self {
-        Self::Store(e.0)
+        Self::Store(e)
     }
 }
 
@@ -452,17 +452,19 @@ pub fn hex(b: &[u8]) -> String {
 pub fn unhex32(s: &str) -> ProvisioningResult<[u8; 32]> {
     let mut out = [0u8; 32];
     if s.len() != 64 || !s.is_ascii() {
-        return Err(ProvisioningError::Store("malformed row hash".into()));
+        return Err(ProvisioningError::Store(StoreError::data(
+            "malformed row hash",
+        )));
     }
     for (i, slot) in out.iter_mut().enumerate() {
         let at = i
             .checked_mul(2)
-            .ok_or(ProvisioningError::Store("hash".into()))?;
+            .ok_or(ProvisioningError::Store(StoreError::data("hash")))?;
         let byte = s
             .get(at..at.saturating_add(2))
-            .ok_or(ProvisioningError::Store("hash".into()))?;
+            .ok_or(ProvisioningError::Store(StoreError::data("hash")))?;
         *slot = u8::from_str_radix(byte, 16)
-            .map_err(|_| ProvisioningError::Store("malformed row hash".into()))?;
+            .map_err(|_| ProvisioningError::Store(StoreError::data("malformed row hash")))?;
     }
     Ok(out)
 }

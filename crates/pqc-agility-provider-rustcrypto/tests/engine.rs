@@ -353,8 +353,8 @@ impl pqc_agility_core::engine::SecretKeyStore for Refusing {
         reference: &str,
     ) -> pqc_agility_core::engine::StoreResult<zeroize::Zeroizing<Vec<u8>>> {
         if reference == self.refused {
-            return Err(pqc_agility_core::engine::StoreError(
-                "permission denied".into(),
+            return Err(pqc_agility_core::engine::StoreError::refused(
+                "permission denied",
             ));
         }
         pqc_agility_core::engine::SecretKeyStore::load(&*self.inner, reference)
@@ -420,8 +420,8 @@ struct NoSecrets;
 
 impl pqc_agility_core::engine::SecretKeyStore for NoSecrets {
     fn load(&self, _: &str) -> pqc_agility_core::engine::StoreResult<zeroize::Zeroizing<Vec<u8>>> {
-        Err(pqc_agility_core::engine::StoreError(
-            "permission denied".into(),
+        Err(pqc_agility_core::engine::StoreError::refused(
+            "permission denied",
         ))
     }
 }
@@ -550,7 +550,8 @@ fn mismatched_key_material_is_rejected() {
         reason(s.engine.resolve_keys(&binding("customer-pii", 2))),
         Reason::FingerprintMismatch
     );
-    // A missing secret is a store failure, reported uniformly.
+    // A missing secret is stored data the library cannot use (an integrity alert, not an outage);
+    // callers still see only the public code.
     s.store.remove_secret(&format!("{ORG}/customer-pii/v1/ds"));
     s.engine.resolver().clear();
     let e = s
@@ -559,7 +560,7 @@ fn mismatched_key_material_is_rejected() {
         .unwrap_err();
     assert_eq!(
         (e.reason(), e.to_string().as_str()),
-        (Reason::StoreUnavailable, "CRYPTO_OPERATION_FAILED")
+        (Reason::StoreDataInvalid, "CRYPTO_OPERATION_FAILED")
     );
 }
 

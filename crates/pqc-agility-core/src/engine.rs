@@ -198,13 +198,141 @@ impl ValidationReport {
 
 // ----------------------------------------------------------------------------- ports
 
+/// What the caller of a failed store operation should do (interface contracts, "Store error
+/// kinds"). Every adapter (SQL or NoSQL database, secrets store, KMS) maps its own errors to one
+/// of these; an error it does not recognise is [`StoreErrorKind::Unavailable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StoreErrorKind {
+    /// The request cannot succeed as sent (a value the store rejects, an unknown table or
+    /// column, a bad setting): fix it; never retry. Reason `invalid_input`.
+    InvalidInput,
+    /// Another writer got there first (unique violation, serialization failure, deadlock,
+    /// optimistic-lock miss): retry the operation now. Reason `store_conflict`.
+    Conflict,
+    /// The store is overloaded or rate-limiting (throttling, lock wait timeout, pool exhausted):
+    /// retry with backoff. Reason `store_busy`.
+    Busy,
+    /// The store cannot be reached or failed (connection lost, server down, timeout): retry
+    /// later and alert. Reason `store_unavailable`.
+    Unavailable,
+    /// The credentials lack a permission or grant: a configuration fault; alert, do not retry.
+    /// Reason `store_refused`.
+    Refused,
+    /// Stored data the library cannot read (a malformed row, missing key material): an
+    /// integrity alert. Reason `store_data_invalid`.
+    Data,
+}
+
+impl StoreErrorKind {
+    /// The reason code recorded for this kind.
+    pub fn reason(self) -> Reason {
+        match self {
+            Self::InvalidInput => Reason::InvalidInput,
+            Self::Conflict => Reason::StoreConflict,
+            Self::Busy => Reason::StoreBusy,
+            Self::Unavailable => Reason::StoreUnavailable,
+            Self::Refused => Reason::StoreRefused,
+            Self::Data => Reason::StoreDataInvalid,
+        }
+    }
+
+    /// The kind for a standard SQLSTATE (ISO/IEC 9075), by class and a few exact codes; `None`
+    /// for codes that do not say (for example MySQL's generic `HY000`), where the adapter decides
+    /// by its vendor error number.
+    pub fn from_sqlstate(state: &str) -> Option<Self> {
+        let class = state.get(..2)?;
+        Some(match state {
+            "23505" | "40001" | "40P01" => Self::Conflict,
+            "23502" | "23514" => Self::InvalidInput,
+            "42501" | "28000" | "28P01" => Self::Refused,
+            "55P03" | "57014" => Self::Busy,
+            _ => match class {
+                "22" | "23" | "42" => Self::InvalidInput,
+                "28" => Self::Refused,
+                "40" => Self::Conflict,
+                "08" | "57" | "58" => Self::Unavailable,
+                "53" => Self::Busy,
+                _ => return None,
+            },
+        })
+    }
+
+    /// The kind for an HTTP status from a store's API (secrets stores, KMS, cloud databases):
+    /// 400 and 422 the request, 401 and 403 the credentials, 409 and 412 a concurrent change,
+    /// 429 rate limiting, anything else the store.
+    pub fn from_http_status(status: u16) -> Self {
+        match status {
+            400 | 413 | 414 | 422 => Self::InvalidInput,
+            401 | 403 => Self::Refused,
+            409 | 412 => Self::Conflict,
+            429 => Self::Busy,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// Failure of an adapter (database, secrets store). Mapped to the uniform error by the engine.
+/// The message names what failed, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreError(pub String);
+pub struct StoreError {
+    kind: StoreErrorKind,
+    message: String,
+}
+
+impl StoreError {
+    /// An error of `kind`.
+    pub fn new(kind: StoreErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// [`StoreErrorKind::InvalidInput`].
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::InvalidInput, message)
+    }
+
+    /// [`StoreErrorKind::Conflict`].
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::Conflict, message)
+    }
+
+    /// [`StoreErrorKind::Busy`].
+    pub fn busy(message: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::Busy, message)
+    }
+
+    /// [`StoreErrorKind::Unavailable`].
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::Unavailable, message)
+    }
+
+    /// [`StoreErrorKind::Refused`].
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::Refused, message)
+    }
+
+    /// [`StoreErrorKind::Data`].
+    pub fn data(message: impl Into<String>) -> Self {
+        Self::new(StoreErrorKind::Data, message)
+    }
+
+    /// What the caller should do.
+    pub fn kind(&self) -> StoreErrorKind {
+        self.kind
+    }
+
+    /// What failed (never a value).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -524,8 +652,8 @@ fn batch_input_ok(batch: &RotationBatch) -> bool {
         })
 }
 
-fn store(_: StoreError) -> CryptoError {
-    CryptoError::new(Reason::StoreUnavailable)
+fn store(e: StoreError) -> CryptoError {
+    CryptoError::new(e.kind().reason())
 }
 
 // ----------------------------------------------------------------------------- normalization
@@ -3130,6 +3258,57 @@ mod input_checks {
         assert!(name_input_ok("patients"));
         for bad in ["", "pa\0tients", &"t".repeat(129)] {
             assert!(!name_input_ok(bad));
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_error_kinds {
+    use super::*;
+
+    #[test]
+    fn sqlstate_classes_and_codes() {
+        let k = StoreErrorKind::from_sqlstate;
+        assert_eq!(k("22P02"), Some(StoreErrorKind::InvalidInput)); // invalid text (a quote in a uuid)
+        assert_eq!(k("22001"), Some(StoreErrorKind::InvalidInput)); // value too long
+        assert_eq!(k("23503"), Some(StoreErrorKind::InvalidInput)); // foreign key
+        assert_eq!(k("42P01"), Some(StoreErrorKind::InvalidInput)); // unknown table
+        assert_eq!(k("23505"), Some(StoreErrorKind::Conflict));
+        assert_eq!(k("40001"), Some(StoreErrorKind::Conflict));
+        assert_eq!(k("40P01"), Some(StoreErrorKind::Conflict));
+        assert_eq!(k("42501"), Some(StoreErrorKind::Refused));
+        assert_eq!(k("28P01"), Some(StoreErrorKind::Refused));
+        assert_eq!(k("55P03"), Some(StoreErrorKind::Busy));
+        assert_eq!(k("53300"), Some(StoreErrorKind::Busy));
+        assert_eq!(k("08006"), Some(StoreErrorKind::Unavailable));
+        assert_eq!(k("57P01"), Some(StoreErrorKind::Unavailable));
+        assert_eq!(k("HY000"), None);
+        assert_eq!(k("X"), None);
+    }
+
+    #[test]
+    fn http_statuses() {
+        let k = StoreErrorKind::from_http_status;
+        assert_eq!(k(400), StoreErrorKind::InvalidInput);
+        assert_eq!(k(403), StoreErrorKind::Refused);
+        assert_eq!(k(409), StoreErrorKind::Conflict);
+        assert_eq!(k(429), StoreErrorKind::Busy);
+        assert_eq!(k(503), StoreErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn each_kind_has_its_reason() {
+        let pairs = [
+            (StoreError::invalid_input("x"), "invalid_input"),
+            (StoreError::conflict("x"), "store_conflict"),
+            (StoreError::busy("x"), "store_busy"),
+            (StoreError::unavailable("x"), "store_unavailable"),
+            (StoreError::refused("x"), "store_refused"),
+            (StoreError::data("x"), "store_data_invalid"),
+        ];
+        for (e, code) in pairs {
+            assert_eq!(store(e.clone()).reason().as_str(), code, "{e:?}");
+            assert_eq!(e.to_string(), "x");
         }
     }
 }

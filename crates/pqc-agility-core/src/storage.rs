@@ -305,8 +305,8 @@ impl InlineTable {
     pub fn validate(&self, ident: &dyn Fn(&str) -> StoreResult<()>) -> StoreResult<()> {
         ident(&self.table)?;
         if self.pk_columns.is_empty() || self.fields.is_empty() {
-            return Err(StoreError(
-                "inline table needs key columns and fields".into(),
+            return Err(StoreError::invalid_input(
+                "inline table needs key columns and fields",
             ));
         }
         for c in self
@@ -327,14 +327,14 @@ impl InlineTable {
         self.fields
             .iter()
             .find(|f| f.column == column)
-            .ok_or(StoreError("column not bound".into()))
+            .ok_or(StoreError::invalid_input("column not bound"))
     }
 
     /// `record_pk` must have one non-empty part per key column.
     pub fn check_record_pk(&self, record_pk: &[String]) -> StoreResult<()> {
         if record_pk.len() != self.pk_columns.len() || record_pk.iter().any(String::is_empty) {
-            return Err(StoreError(
-                "record_pk does not match the key columns".into(),
+            return Err(StoreError::invalid_input(
+                "record_pk does not match the key columns",
             ));
         }
         Ok(())
@@ -369,7 +369,7 @@ pub fn check_lookup(blind_indexes: &[String]) -> StoreResult<()> {
         || blind_indexes.len() > MAX_BLIND_INDEX_LOOKUP
         || blind_indexes.iter().any(String::is_empty)
     {
-        return Err(StoreError("blind-index lookup list".into()));
+        return Err(StoreError::invalid_input("blind-index lookup list"));
     }
     Ok(())
 }
@@ -401,7 +401,7 @@ impl MemoryStorageBinding {
     }
 
     fn key(table: &str, column: &str, record_pk: &[String]) -> StoreResult<FieldKey> {
-        let pk = record_pk_string(record_pk).ok_or(StoreError("record_pk".into()))?;
+        let pk = record_pk_string(record_pk).ok_or(StoreError::invalid_input("record_pk"))?;
         Ok((table.to_owned(), column.to_owned(), pk))
     }
 }
@@ -491,7 +491,7 @@ impl RotationSource for MemoryStorageBinding {
         limit: u32,
     ) -> StoreResult<Vec<RotationRow>> {
         let after = match after {
-            Some(a) => Some(record_pk_string(a).ok_or(StoreError("record_pk".into()))?),
+            Some(a) => Some(record_pk_string(a).ok_or(StoreError::invalid_input("record_pk"))?),
             None => None,
         };
         let mut rows: Vec<(String, RotationRow)> = self

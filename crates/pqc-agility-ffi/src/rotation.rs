@@ -198,6 +198,10 @@ const REASONS: &[Reason] = &[
     Reason::ReplayDetected,
     Reason::KeyNotFound,
     Reason::StoreUnavailable,
+    Reason::StoreConflict,
+    Reason::StoreBusy,
+    Reason::StoreRefused,
+    Reason::StoreDataInvalid,
     Reason::FingerprintMismatch,
     Reason::PolicyNotFound,
     Reason::PolicyNotSupported,
@@ -528,6 +532,10 @@ mod tests {
             | Reason::ReplayDetected
             | Reason::KeyNotFound
             | Reason::StoreUnavailable
+            | Reason::StoreConflict
+            | Reason::StoreBusy
+            | Reason::StoreRefused
+            | Reason::StoreDataInvalid
             | Reason::FingerprintMismatch
             | Reason::PolicyNotFound
             | Reason::PolicyNotSupported

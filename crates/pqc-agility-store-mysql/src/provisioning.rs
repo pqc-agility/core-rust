@@ -23,7 +23,7 @@ use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cy
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::chain::ProviderObservation;
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
-use pqc_agility_core::engine::{SecretKeyWriter, ValidationCheck};
+use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{Finding, KeyVersionUse, ProviderUse, minus_months};
@@ -48,7 +48,7 @@ pub use pqc_agility_core::provisioning::{
 type Event<'a> = AuditEntry<'a>;
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
-    ProvisioningError::Store(crate::db(e).0)
+    ProvisioningError::Store(crate::db(e))
 }
 
 /// (`org_id`, `key_label`, `key_version`, cipher, KEM, has a subject KEK).
@@ -124,7 +124,9 @@ impl MySqlProvisioning {
                 .filter(|c| !HISTORY_META.contains(&c.as_str()))
                 .collect();
             if data.is_empty() {
-                return Err(ProvisioningError::Store(format!("{history} not found")));
+                return Err(ProvisioningError::Store(StoreError::data(format!(
+                    "{history} not found"
+                ))));
             }
             for c in &data {
                 ident(c)?;
@@ -164,7 +166,7 @@ impl MySqlProvisioning {
     fn uuid(&self) -> ProvisioningResult<String> {
         self.chain
             .new_uuid_v7(time::now_ms())
-            .ok_or(ProvisioningError::Store("random".into()))
+            .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
     /// Starts a transaction and locks the audit chain head (serializing provisioning writers).
@@ -281,7 +283,9 @@ impl MySqlProvisioning {
             .iter()
             .find(|(name, _)| *name == table)
             .map(|(_, sql)| sql.clone())
-            .ok_or(ProvisioningError::Store("untracked table".into()))?;
+            .ok_or(ProvisioningError::Store(StoreError::data(
+                "untracked table",
+            )))?;
         let params: Vec<mysql::Value> = vec![
             self.uuid()?.into(),
             change.into(),
@@ -293,7 +297,9 @@ impl MySqlProvisioning {
         ];
         t.tx.exec_drop(sql, params).map_err(dbe)?;
         if t.tx.affected_rows() != 1 {
-            return Err(ProvisioningError::Store("history snapshot failed".into()));
+            return Err(ProvisioningError::Store(StoreError::unavailable(
+                "history snapshot failed",
+            )));
         }
         Ok(())
     }
@@ -1611,8 +1617,9 @@ impl MySqlProvisioning {
                     cmvp,
                     json,
                 )| {
-                    let algorithms = ProviderObservation::parse_algorithms_json(&json)
-                        .ok_or(ProvisioningError::Store("inventory algorithms_json".into()))?;
+                    let algorithms = ProviderObservation::parse_algorithms_json(&json).ok_or(
+                        ProvisioningError::Store(StoreError::data("inventory algorithms_json")),
+                    )?;
                     Ok(ProviderUse {
                         service_name,
                         node_id,
@@ -1902,7 +1909,9 @@ impl MySqlProvisioning {
                 (),
             )
             .map_err(dbe)?
-            .ok_or(ProvisioningError::Store("server time".into()))?;
+            .ok_or(ProvisioningError::Store(StoreError::unavailable(
+                "server time",
+            )))?;
         // One statement, so the document shows one consistent state of the keys.
         let rows: Vec<CbomRow> = conn
             .exec(
@@ -1944,8 +1953,9 @@ impl MySqlProvisioning {
                     created,
                 )| {
                     Ok(CbomKey {
-                        purpose: CbomPurpose::parse(&purpose)
-                            .ok_or(ProvisioningError::Store("unknown key purpose".into()))?,
+                        purpose: CbomPurpose::parse(&purpose).ok_or(ProvisioningError::Store(
+                            StoreError::data("unknown key purpose"),
+                        ))?,
                         org_id,
                         counterparty,
                         key_label,
@@ -2015,15 +2025,19 @@ impl MySqlProvisioning {
             let extra: Option<(i64, String)> = conn
                 .exec_first(format!("SELECT event_datetime_epoch, row_hash FROM {k}.key_lifecycle_audit_log WHERE audit_event_id = ?"), (&r.0,))
                 .map_err(dbe)?;
-            let (epoch, stored) =
-                extra.ok_or(ProvisioningError::Store("audit row vanished".into()))?;
+            let (epoch, stored) = extra.ok_or(ProvisioningError::Store(StoreError::data(
+                "audit row vanished",
+            )))?;
             // Canonicalize the stored details again, whatever formatting the database applied.
             let details =
                 r.10.as_deref()
                     .map(canonical_details_from_str)
                     .transpose()
                     .map_err(|_| {
-                        ProvisioningError::Store(format!("audit event {} was altered", r.0))
+                        ProvisioningError::Store(StoreError::data(format!(
+                            "audit event {} was altered",
+                            r.0
+                        )))
                     })?;
             let event = AuditEvent {
                 audit_event_id: &r.0,
@@ -2039,27 +2053,29 @@ impl MySqlProvisioning {
                 details_json: details.as_deref(),
                 actor: &r.11,
                 event_datetime_epoch: u64::try_from(epoch)
-                    .map_err(|_| ProvisioningError::Store("epoch".into()))?,
+                    .map_err(|_| ProvisioningError::Store(StoreError::data("epoch")))?,
             };
             let computed = event
                 .row_hash(&prev)
-                .map_err(|_| ProvisioningError::Store("audit event encoding".into()))?;
+                .map_err(|_| ProvisioningError::Store(StoreError::data("audit event encoding")))?;
             if hex(&computed) != stored {
-                return Err(ProvisioningError::Store(format!(
+                return Err(ProvisioningError::Store(StoreError::data(format!(
                     "audit event {} was altered",
                     r.0
-                )));
+                ))));
             }
             prev = computed;
             count = count.saturating_add(1);
         }
         if prev != head {
-            return Err(ProvisioningError::Store(
-                "the chain does not end at the recorded head".into(),
-            ));
+            return Err(ProvisioningError::Store(StoreError::data(
+                "the chain does not end at the recorded head",
+            )));
         }
         if Some(count) != total {
-            return Err(ProvisioningError::Store("events outside the chain".into()));
+            return Err(ProvisioningError::Store(StoreError::data(
+                "events outside the chain",
+            )));
         }
         Ok(count)
     }

@@ -27,8 +27,8 @@ mod scenarios;
 /// Port scenarios implemented here; the catalogue's `port` scenarios must equal this list.
 pub const IMPLEMENTED: &[&str] = &[
     "KM-01", "KM-02", "KM-03", "KM-04", "FP-01", "RG-01", "RG-02", "RG-03", "RG-04", "RG-05",
-    "DS-01", "DS-02", "DS-03", "DS-04", "DS-05", "DS-06", "DS-07", "DS-08", "SB-01", "SB-02",
-    "SB-03", "SB-04", "RS-01",
+    "DS-01", "DS-02", "DS-03", "DS-04", "DS-05", "DS-06", "DS-07", "DS-08", "EK-01", "EK-02",
+    "SB-01", "SB-02", "SB-03", "SB-04", "RS-01",
 ];
 
 /// Setup operations an adapter provides for the scenarios.
@@ -209,7 +209,7 @@ impl Ctx<'_> {
 }
 
 pub(crate) fn st<T>(r: StoreResult<T>, what: &str) -> Result<T, String> {
-    r.map_err(|e| format!("{what}: {}", e.0))
+    r.map_err(|e| format!("{what}: {}", e.message()))
 }
 
 pub(crate) fn ensure(condition: bool, message: impl FnOnce() -> String) -> Outcome {

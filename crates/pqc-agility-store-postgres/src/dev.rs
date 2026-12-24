@@ -119,7 +119,7 @@ impl SecretKeyWriter for DevSecretWriter {
         let id = self
             .chain
             .new_uuid_v7(now)
-            .ok_or(StoreError("random".into()))?;
+            .ok_or(StoreError::unavailable("random"))?;
         self.store.put(kind, algorithm, material, id)
     }
 
@@ -139,11 +139,11 @@ impl SecretKeyStore for DevSecretStore {
             .client()?
             .query_opt(&self.select, &[&uid(reference)?])
             .map_err(db)?
-            .ok_or(StoreError("secret not found".into()))?;
+            .ok_or(StoreError::data("secret not found"))?;
         let value: Zeroizing<String> = Zeroizing::new(col(&row, 0)?);
         B64.decode(value.as_bytes())
             .map(Zeroizing::new)
-            .map_err(|_| StoreError("secret is not Base64".into()))
+            .map_err(|_| StoreError::data("secret is not Base64"))
     }
 }
 
@@ -190,12 +190,12 @@ impl DevProvisioner {
     fn uuid(&self) -> StoreResult<String> {
         self.chain
             .new_uuid_v7(u64::try_from(epoch_ms(SystemTime::now())).unwrap_or(0))
-            .ok_or(StoreError("random".into()))
+            .ok_or(StoreError::unavailable("random"))
     }
 
     fn generate(&self, algorithm: &str) -> StoreResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         generate_key_material(&self.chain, algorithm)
-            .map_err(|_| StoreError(format!("cannot generate {algorithm}")))
+            .map_err(|_| StoreError::invalid_input(format!("cannot generate {algorithm}")))
     }
 
     /// Generates and registers a lock-step key set (encryption, signature or MAC, optional blind
@@ -261,7 +261,7 @@ impl DevProvisioner {
                     &[&name],
                 )
                 .map_err(db)?
-                .ok_or(StoreError(format!("algorithm {name} is not in the registry")))?;
+                .ok_or(StoreError::invalid_input(format!("algorithm {name} is not in the registry")))?;
             col(&row, 0)
         };
         let cipher_id = algorithm_id(&mut tx, &spec.cipher)?;

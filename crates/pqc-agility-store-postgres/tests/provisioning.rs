@@ -636,7 +636,7 @@ fn counterparties_and_tampered_audit_chain() {
         "UPDATE security_keys.key_lifecycle_audit_log SET new_value = 'active' WHERE audit_event_id = $1::text::uuid",
     );
     assert!(
-        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.contains("altered"))
+        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.message().contains("altered"))
     );
     set(
         c,
@@ -651,7 +651,7 @@ fn counterparties_and_tampered_audit_chain() {
         "UPDATE security_keys.key_lifecycle_audit_log SET details_json = jsonb_set(details_json, '{reason}', '\"forged\"') WHERE audit_event_id = $1::text::uuid",
     );
     assert!(
-        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.contains("altered"))
+        matches!(p.verify_audit_chain(), Err(ProvisioningError::Store(m)) if m.message().contains("altered"))
     );
     set(
         c,

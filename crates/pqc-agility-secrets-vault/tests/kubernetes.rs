@@ -58,14 +58,18 @@ fn service_account_authentication_against_a_real_cluster() {
     let e = outside
         .store("symmetric_key", "AES-256-CTR", &[1; 32])
         .unwrap_err();
-    assert!(e.0.contains("HTTP 403"), "{e:?}");
+    assert!(
+        e.message().contains("HTTP 403")
+            && e.kind() == pqc_agility_core::engine::StoreErrorKind::Refused,
+        "{e:?}"
+    );
 
     // The Vault token lives 60 seconds; after 45 seconds the source has logged in again, and
     // requests keep working without any token on disk.
     std::thread::sleep(Duration::from_secs(45));
     assert_eq!(*kv.load(&r).unwrap(), [9; 32]);
     kv.destroy(&r).unwrap();
-    assert!(kv.load(&r).unwrap_err().0.contains("not found"));
+    assert!(kv.load(&r).unwrap_err().message().contains("not found"));
 
     // A service account not bound to the role cannot log in.
     let other = KubernetesAuth::new(&server, "kubernetes", &role, &other_jwt).unwrap();

@@ -195,6 +195,14 @@ fn retention_aware_erasure() {
             Some(&org),
         )
         .unwrap();
+    // The runtime role may not place holds (UPDATE not granted): reported as a missing grant.
+    assert_eq!(
+        engine()
+            .set_legal_hold(Some(&org), &alice, "AML retention")
+            .unwrap_err()
+            .reason(),
+        pqc_agility_core::crypto_core::Reason::StoreRefused
+    );
     svc.set_retention(
         Some(&org),
         &alice,

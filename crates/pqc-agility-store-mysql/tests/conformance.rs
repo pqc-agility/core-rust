@@ -41,10 +41,14 @@ struct MySqlFixture {
 
 impl Fixture for MySqlFixture {
     fn provision(&self, binding: &Binding, spec: &KeySetSpec) -> Result<(), String> {
-        self.dev.provision(binding, spec).map_err(|e| e.0)
+        self.dev
+            .provision(binding, spec)
+            .map_err(|e| e.message().to_string())
     }
     fn set_status(&self, binding: &Binding, status: KeyStatus) -> Result<(), String> {
-        self.dev.set_status(binding, status).map_err(|e| e.0)
+        self.dev
+            .set_status(binding, status)
+            .map_err(|e| e.message().to_string())
     }
     fn put_field_policy(
         &self,
@@ -71,7 +75,7 @@ impl Fixture for MySqlFixture {
                 policy.normalization_rule.as_deref(),
                 &compound,
             )
-            .map_err(|e| e.0)
+            .map_err(|e| e.message().to_string())
     }
     /// The inline table needs the business row before a value is written into it.
     fn prepare_row(

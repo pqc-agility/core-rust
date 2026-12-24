@@ -76,8 +76,16 @@ pub enum Reason {
     ReplayDetected,
     /// No key metadata or key material for the binding.
     KeyNotFound,
-    /// A metadata store or secrets store failed.
+    /// A metadata store or secrets store cannot be reached or failed: retry later.
     StoreUnavailable,
+    /// Another writer got there first (unique violation, serialization failure): retry now.
+    StoreConflict,
+    /// The store is overloaded or rate-limiting: retry with backoff.
+    StoreBusy,
+    /// The store refused the credentials' access (a missing permission or grant).
+    StoreRefused,
+    /// The store returned data the library cannot read (a malformed row, missing key material).
+    StoreDataInvalid,
     /// A private key does not match its registered public key.
     FingerprintMismatch,
     /// No active policy for the field.
@@ -112,6 +120,10 @@ impl Reason {
             Self::ReplayDetected => "replay_detected",
             Self::KeyNotFound => "key_not_found",
             Self::StoreUnavailable => "store_unavailable",
+            Self::StoreConflict => "store_conflict",
+            Self::StoreBusy => "store_busy",
+            Self::StoreRefused => "store_refused",
+            Self::StoreDataInvalid => "store_data_invalid",
             Self::FingerprintMismatch => "fingerprint_mismatch",
             Self::PolicyNotFound => "policy_not_found",
             Self::PolicyNotSupported => "policy_not_supported",

@@ -26,7 +26,7 @@ struct Alternating {
 impl DatabaseCredentials for Alternating {
     fn current(&self) -> StoreResult<DatabaseCredential> {
         if self.failing.load(Ordering::SeqCst) {
-            return Err(StoreError("secrets engine unavailable".into()));
+            return Err(StoreError::unavailable("secrets engine unavailable"));
         }
         let n = self.issued.fetch_add(1, Ordering::SeqCst);
         let (user, password) = if n.is_multiple_of(2) {
@@ -94,5 +94,5 @@ fn pool_is_rebuilt_with_renewed_credentials() {
     // Without any working credentials, opening fails without details from the secrets engine.
     source.failing.store(true, Ordering::SeqCst);
     let e = c.pool().unwrap_err();
-    assert!(!e.0.contains("secrets engine"), "{e:?}");
+    assert!(!e.message().contains("secrets engine"), "{e:?}");
 }

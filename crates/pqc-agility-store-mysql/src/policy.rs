@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use mysql::prelude::Queryable;
+use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::policy::{
     AlgorithmRule, Milestone, PolicySnapshot, Profile, Publication, Requirement, RuleStatus,
 };
@@ -16,7 +17,7 @@ use pqc_agility_core::policy::{
 use crate::provisioning::{ProvisioningError, ProvisioningResult};
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
-    ProvisioningError::Store(crate::db(e).0)
+    ProvisioningError::Store(crate::db(e))
 }
 
 /// Loads the current policy data.
@@ -62,7 +63,7 @@ pub fn load_snapshot(conn: &mut impl Queryable, k: &str) -> ProvisioningResult<P
                     publication,
                     algorithm,
                     status: RuleStatus::parse(&status)
-                        .ok_or(ProvisioningError::Store("rule_status".into()))?,
+                        .ok_or(ProvisioningError::Store(StoreError::data("rule_status")))?,
                     recommendation,
                     effective_from,
                 })

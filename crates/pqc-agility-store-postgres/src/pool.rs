@@ -111,12 +111,14 @@ impl PgConfig {
                 .ok()
                 .filter(|v| !v.is_empty())
         };
-        let need = |name: &'static str| var(name).ok_or(StoreError(format!("{name} is required")));
+        let need = |name: &'static str| {
+            var(name).ok_or(StoreError::invalid_input(format!("{name} is required")))
+        };
         let password = match var("PASSWORD_FILE") {
             Some(path) => {
                 let raw = Zeroizing::new(
                     std::fs::read_to_string(path)
-                        .map_err(|_| StoreError("PASSWORD_FILE unreadable".into()))?,
+                        .map_err(|_| StoreError::invalid_input("PASSWORD_FILE unreadable"))?,
                 );
                 raw.trim_end_matches(['\r', '\n']).to_owned()
             }
@@ -130,7 +132,7 @@ impl PgConfig {
             need("ACTOR_ID")?,
         );
         if let Some(p) = var("PORT") {
-            c.port = p.parse().map_err(|_| StoreError("PORT".into()))?;
+            c.port = p.parse().map_err(|_| StoreError::invalid_input("PORT"))?;
         }
         if let Some(d) = var("DATABASE") {
             c.database = d;
@@ -148,14 +150,22 @@ impl PgConfig {
             None => None,
             Some("1.3") => Some(true),
             Some("1.2") => Some(false),
-            Some(_) => return Err(StoreError("TLS_MIN_VERSION must be 1.2 or 1.3".into())),
+            Some(_) => {
+                return Err(StoreError::invalid_input(
+                    "TLS_MIN_VERSION must be 1.2 or 1.3",
+                ));
+            }
         };
         if let Some(n) = var("POOL_MAX") {
-            c.pool_max = n.parse().map_err(|_| StoreError("POOL_MAX".into()))?;
+            c.pool_max = n
+                .parse()
+                .map_err(|_| StoreError::invalid_input("POOL_MAX"))?;
         }
         if let Some(ms) = var("TIMEOUT_MS") {
-            c.timeout =
-                Duration::from_millis(ms.parse().map_err(|_| StoreError("TIMEOUT_MS".into()))?);
+            c.timeout = Duration::from_millis(
+                ms.parse()
+                    .map_err(|_| StoreError::invalid_input("TIMEOUT_MS"))?,
+            );
         }
         Ok(c)
     }
@@ -173,11 +183,13 @@ impl PgConfig {
             ident(schema)?;
         }
         if !pqc_agility_core::ids::is_canonical_uuid(&self.actor_id) {
-            return Err(StoreError("ACTOR_ID must be a lowercase UUID".into()));
+            return Err(StoreError::invalid_input(
+                "ACTOR_ID must be a lowercase UUID",
+            ));
         }
         if self.credentials.is_none() && (self.user.is_empty() || self.password.is_empty()) {
-            return Err(StoreError(
-                "USER and PASSWORD (or dynamic credentials) are required".into(),
+            return Err(StoreError::invalid_input(
+                "USER and PASSWORD (or dynamic credentials) are required",
             ));
         }
         let mut config = postgres::Config::new();
@@ -229,12 +241,12 @@ impl PgConfig {
         match &self.ca_file {
             Some(path) => {
                 for cert in CertificateDer::pem_file_iter(path)
-                    .map_err(|_| StoreError("CA_FILE unreadable".into()))?
+                    .map_err(|_| StoreError::invalid_input("CA_FILE unreadable"))?
                 {
-                    let cert = cert.map_err(|_| StoreError("CA_FILE is not PEM".into()))?;
+                    let cert = cert.map_err(|_| StoreError::invalid_input("CA_FILE is not PEM"))?;
                     roots
                         .add(cert)
-                        .map_err(|_| StoreError("CA_FILE certificate rejected".into()))?;
+                        .map_err(|_| StoreError::invalid_input("CA_FILE certificate rejected"))?;
                 }
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
@@ -247,7 +259,7 @@ impl PgConfig {
         } else {
             builder.with_safe_default_protocol_versions()
         }
-        .map_err(|_| StoreError("TLS configuration".into()))?
+        .map_err(|_| StoreError::invalid_input("TLS configuration"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
         Ok(MakeRustlsConnect::new(config))
@@ -372,7 +384,7 @@ impl PgPool {
             }
             let wait = left();
             if wait.is_zero() {
-                return Err(StoreError("postgres pool exhausted".into()));
+                return Err(StoreError::busy("postgres pool exhausted"));
             }
             st = inner
                 .freed
@@ -398,10 +410,10 @@ impl PgPool {
                 // Nobody waits any more: dropping the connection returns it to the pool.
                 let _ = done.send(connected);
             })
-            .map_err(|_| StoreError("cannot start a thread to connect".into()))?;
+            .map_err(|_| StoreError::unavailable("cannot start a thread to connect"))?;
         result
             .recv_timeout(wait)
-            .map_err(|_| StoreError("postgres connection timed out".into()))?
+            .map_err(|_| StoreError::unavailable("postgres connection timed out"))?
     }
 }
 
@@ -438,7 +450,7 @@ impl PgConn {
     pub fn client(&mut self) -> StoreResult<&mut Client> {
         self.client
             .as_mut()
-            .ok_or(StoreError("connection already returned".into()))
+            .ok_or(StoreError::unavailable("connection already returned"))
     }
 }
 

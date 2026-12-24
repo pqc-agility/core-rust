@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use postgres::GenericClient;
+use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::policy::{
     AlgorithmRule, Milestone, PolicySnapshot, Profile, Publication, Requirement, RuleStatus,
 };
@@ -18,7 +19,7 @@ use pqc_agility_core::provisioning::{ProvisioningError, ProvisioningResult};
 use crate::col;
 
 pub(crate) fn dbe(e: postgres::Error) -> ProvisioningError {
-    ProvisioningError::Store(crate::db(e).0)
+    ProvisioningError::Store(crate::db(e))
 }
 
 fn text(row: &postgres::Row, i: usize) -> ProvisioningResult<String> {
@@ -82,7 +83,7 @@ pub fn load_snapshot(conn: &mut impl GenericClient, k: &str) -> ProvisioningResu
                 publication: text(r, 1)?,
                 algorithm: text(r, 2)?,
                 status: RuleStatus::parse(&text(r, 3)?)
-                    .ok_or(ProvisioningError::Store("rule_status".into()))?,
+                    .ok_or(ProvisioningError::Store(StoreError::data("rule_status")))?,
                 recommendation: text(r, 4)?,
                 effective_from: text(r, 5)?,
             })
@@ -176,9 +177,9 @@ pub fn load_snapshot(conn: &mut impl GenericClient, k: &str) -> ProvisioningResu
         .map(|r| {
             let id = text(r, 0)?;
             let lead = u32::try_from(col::<i64>(r, 2)?)
-                .map_err(|_| ProvisioningError::Store("planning_lead_time_months".into()))?;
+                .map_err(|_| ProvisioningError::Store(StoreError::data("planning_lead_time_months")))?;
             let minimum = u8::try_from(col::<i64>(r, 4)?)
-                .map_err(|_| ProvisioningError::Store("minimum_security_category".into()))?;
+                .map_err(|_| ProvisioningError::Store(StoreError::data("minimum_security_category")))?;
             Ok(Profile {
                 publications: followed
                     .iter()

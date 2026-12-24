@@ -20,6 +20,7 @@ use std::sync::Arc;
 use mysql::prelude::Queryable;
 use mysql::{Transaction, TxOpts};
 use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::erasure::{
     check_optional_label, check_ref, check_subject, deferral_outcome, retention_rule_columns,
 };
@@ -34,7 +35,7 @@ use crate::{ident, time};
 pub use pqc_agility_core::erasure::{Deferral, ErasedLabel, ErasureDecision};
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
-    ProvisioningError::Store(crate::db(e).0)
+    ProvisioningError::Store(crate::db(e))
 }
 
 /// The erasure service.
@@ -86,7 +87,7 @@ impl MySqlErasureService {
     fn uuid(&self) -> ProvisioningResult<String> {
         self.chain
             .new_uuid_v7(time::now_ms())
-            .ok_or(ProvisioningError::Store("random".into()))
+            .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -69,14 +69,23 @@ fn store_load_destroy_on_the_emulator() {
         }
         s.destroy(&r).unwrap();
         s.destroy(&r).unwrap();
-        assert!(s.load(&r).unwrap_err().0.contains("not found"), "{alg}");
+        let e = s.load(&r).unwrap_err();
+        assert!(
+            e.message().contains("not found")
+                && e.kind() == pqc_agility_core::engine::StoreErrorKind::Data,
+            "{alg}"
+        );
     }
     // Names outside the prefix are never read or destroyed, even if the secret exists.
     let other = store(&endpoint, "other-team/");
     let foreign = other
         .store("symmetric_key", "AES-256-CTR", &[7; 32])
         .unwrap();
-    assert!(s.load(&foreign).unwrap_err().0.contains("prefix"));
+    let e = s.load(&foreign).unwrap_err();
+    assert!(
+        e.message().contains("prefix")
+            && e.kind() == pqc_agility_core::engine::StoreErrorKind::InvalidInput
+    );
     assert!(s.destroy(&foreign).is_err());
     assert_eq!(*other.load(&foreign).unwrap(), [7; 32]);
     other.destroy(&foreign).unwrap();
@@ -104,6 +113,10 @@ fn unreachable_endpoint_fails_closed_within_the_timeout() {
     let e = s
         .load("pqc-agility/0190f1a2-0000-7000-8000-000000000001")
         .unwrap_err();
-    assert!(e.0.contains("unavailable"), "{e:?}");
+    assert!(
+        e.message().contains("unavailable")
+            && e.kind() == pqc_agility_core::engine::StoreErrorKind::Unavailable,
+        "{e:?}"
+    );
     assert!(started.elapsed() < Duration::from_secs(5));
 }

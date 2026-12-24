@@ -50,8 +50,9 @@ pub use pqc_agility_core::provisioning::{
 };
 pub use pqc_agility_core::storage::StoredValue;
 
-/// A configuration or setup error: a stable reason code (`invalid_config`, `store_error`, or a
-/// provisioning reason) and a message without secrets.
+/// A configuration or setup error: a stable reason code (`invalid_config`, a store error kind's
+/// reason such as `store_unavailable` or `store_refused`, or a provisioning reason) and a message
+/// without secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     /// Reason code.
@@ -87,7 +88,7 @@ impl std::error::Error for Error {}
 
 impl From<StoreError> for Error {
     fn from(e: StoreError) -> Self {
-        Self::new("store_error", e.0)
+        Self::new(e.kind().reason().as_str(), e.message())
     }
 }
 
@@ -100,7 +101,7 @@ impl From<ProvisioningError> for Error {
             ProvisioningError::SameActor => "same_actor",
             ProvisioningError::Algorithm(_) => "algorithm_not_allowed",
             ProvisioningError::Policy(_) => "policy_refused",
-            ProvisioningError::Store(_) => "store_error",
+            ProvisioningError::Store(s) => s.kind().reason().as_str(),
         };
         Self::new(reason, e.to_string())
     }

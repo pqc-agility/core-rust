@@ -25,7 +25,7 @@ use crate::{PgPool, col, db, epoch_ms, ident, ouid, uid, ustr};
 
 fn name(s: &str) -> StoreResult<String> {
     if s.len() > 63 {
-        return Err(StoreError("invalid identifier".into()));
+        return Err(StoreError::invalid_input("invalid identifier"));
     }
     ident(s).map(str::to_owned)
 }
@@ -39,7 +39,7 @@ fn check_value(value: &StoredValue, data_subject_id: Option<&str>) -> StoreResul
         || value.signature.is_empty()
         || value.blind_index.as_ref().is_some_and(String::is_empty)
     {
-        return Err(StoreError("invalid stored value".into()));
+        return Err(StoreError::data("invalid stored value"));
     }
     Ok(())
 }
@@ -70,11 +70,11 @@ fn stored(row: &postgres::Row) -> StoreResult<(String, StoredValue, Option<Strin
             key_version: crate::version(row, 3)?,
         },
         // This adapter keeps the ciphertext in the envelope; an envelope without it fails closed.
-        ciphertext: ciphertext.ok_or(StoreError("envelope without ciphertext".into()))?,
+        ciphertext: ciphertext.ok_or(StoreError::data("envelope without ciphertext"))?,
         signature: col(row, 6)?,
         blind_index: col(row, 7)?,
         row_version: col::<Option<i64>>(row, 4)?
-            .map(|v| u32::try_from(v).map_err(|_| StoreError("row version".into())))
+            .map(|v| u32::try_from(v).map_err(|_| StoreError::data("row version")))
             .transpose()?,
     };
     Ok((pk, value, col::<Option<Uuid>>(row, 8)?.map(ustr)))
@@ -94,7 +94,7 @@ impl PgSidecarBinding {
             || service_name.len() > 100
             || !service_name.bytes().all(|b| b.is_ascii_graphic())
         {
-            return Err(StoreError("invalid service name".into()));
+            return Err(StoreError::invalid_input("invalid service name"));
         }
         Ok(Self {
             pool,
@@ -107,7 +107,7 @@ impl PgSidecarBinding {
     fn pk(ctx: &FieldContext) -> StoreResult<String> {
         name(&ctx.table)?;
         name(&ctx.column)?;
-        record_pk_string(&ctx.record_pk).ok_or(StoreError("invalid record_pk".into()))
+        record_pk_string(&ctx.record_pk).ok_or(StoreError::invalid_input("invalid record_pk"))
     }
 
     /// [`StorageBinding::write`] on the caller's client or transaction.
@@ -124,7 +124,7 @@ impl PgSidecarBinding {
         let id = uid(&self
             .chain
             .new_uuid_v7(u64::try_from(epoch_ms(now)).unwrap_or(0))
-            .ok_or(StoreError("random".into()))?)?;
+            .ok_or(StoreError::unavailable("random"))?)?;
         let b = &value.binding;
         let row_version = value.row_version.map(i64::from);
         client
@@ -235,7 +235,7 @@ impl StorageBinding for PgSidecarBinding {
         rows.iter()
             .map(|r| {
                 let pk: String = col(r, 0)?;
-                parse_record_pk(&pk).ok_or(StoreError("stored record_pk".into()))
+                parse_record_pk(&pk).ok_or(StoreError::data("stored record_pk"))
             })
             .collect()
     }
@@ -247,7 +247,7 @@ impl StorageBinding for PgSidecarBinding {
         key_labels: Option<&[String]>,
     ) -> StoreResult<u64> {
         if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {
-            return Err(StoreError("invalid data subject".into()));
+            return Err(StoreError::invalid_input("invalid data subject"));
         }
         if key_labels.is_some_and(<[String]>::is_empty) {
             return Ok(0);
@@ -288,10 +288,12 @@ impl RotationSource for PgSidecarBinding {
         limit: u32,
     ) -> StoreResult<Vec<RotationRow>> {
         if limit == 0 || limit > MAX_ROTATION_BATCH {
-            return Err(StoreError("rotation batch size".into()));
+            return Err(StoreError::invalid_input("rotation batch size"));
         }
         let after = match after {
-            Some(a) => Some(record_pk_string(a).ok_or(StoreError("invalid record_pk".into()))?),
+            Some(a) => {
+                Some(record_pk_string(a).ok_or(StoreError::invalid_input("invalid record_pk"))?)
+            }
             None => None,
         };
         let mut c = self.pool.get()?;
@@ -320,7 +322,7 @@ impl RotationSource for PgSidecarBinding {
             .map(|r| {
                 let (pk, value, data_subject_id) = stored(r)?;
                 Ok(RotationRow {
-                    record_pk: parse_record_pk(&pk).ok_or(StoreError("stored record_pk".into()))?,
+                    record_pk: parse_record_pk(&pk).ok_or(StoreError::data("stored record_pk"))?,
                     value,
                     data_subject_id,
                 })
@@ -347,7 +349,9 @@ impl BoundTable {
         let ty = self
             .types
             .get(column)
-            .ok_or(StoreError(format!("column {column} not found")))?;
+            .ok_or(StoreError::invalid_input(format!(
+                "column {column} not found"
+            )))?;
         Ok(format!("${n}::text::{ty}"))
     }
 
@@ -394,7 +398,7 @@ fn opt_u32(row: &postgres::Row, i: usize) -> StoreResult<Option<u32>> {
     opt_text(row, i)?
         .map(|v| {
             v.parse::<u32>()
-                .map_err(|_| StoreError("value out of range".into()))
+                .map_err(|_| StoreError::data("value out of range"))
         })
         .transpose()
 }
@@ -427,7 +431,10 @@ impl PgInlineBinding {
                     .map(|r| Ok((col::<String>(r, 0)?, col::<String>(r, 1)?)))
                     .collect::<StoreResult<_>>()?;
                 if types.is_empty() {
-                    return Err(StoreError(format!("table {} not found", layout.table)));
+                    return Err(StoreError::invalid_input(format!(
+                        "table {} not found",
+                        layout.table
+                    )));
                 }
                 let t = BoundTable { layout, types };
                 let l = &t.layout;
@@ -455,7 +462,7 @@ impl PgInlineBinding {
         self.tables
             .iter()
             .find(|t| t.layout.table == table)
-            .ok_or(StoreError("table not bound".into()))
+            .ok_or(StoreError::invalid_input("table not bound"))
     }
 
     fn field<'a>(&'a self, ctx: &FieldContext) -> StoreResult<(&'a BoundTable, &'a InlineField)> {
@@ -474,7 +481,9 @@ impl PgInlineBinding {
             .types
             .get(column)
             .map(String::as_str)
-            .ok_or(StoreError(format!("column {column} not found")))
+            .ok_or(StoreError::invalid_input(format!(
+                "column {column} not found"
+            )))
     }
 
     /// Column names and text values of a protected field, for the application's own `INSERT` (or
@@ -501,7 +510,7 @@ impl PgInlineBinding {
         ];
         match (&f.bi_column, &value.blind_index) {
             (Some(c), b) => out.push((c.clone(), b.clone())),
-            (None, Some(_)) => return Err(StoreError("column is not searchable".into())),
+            (None, Some(_)) => return Err(StoreError::invalid_input("column is not searchable")),
             (None, None) => {}
         }
         Ok(out)
@@ -550,7 +559,9 @@ impl PgInlineBinding {
             )
             .map_err(db)?;
         if n == 0 {
-            return Err(StoreError("row not found for this organization".into()));
+            return Err(StoreError::invalid_input(
+                "row not found for this organization",
+            ));
         }
         Ok(())
     }
@@ -623,7 +634,7 @@ impl PgInlineBinding {
             opt_text(row, i(3))?,
             opt_u32(row, i(4))?,
         ) else {
-            return Err(StoreError("incomplete protected value".into()));
+            return Err(StoreError::data("incomplete protected value"));
         };
         Ok(Some((
             StoredValue {
@@ -713,7 +724,7 @@ impl StorageBinding for PgInlineBinding {
             .iter()
             .find(|f| f.column == column)
             .and_then(|f| f.bi_column.as_ref())
-            .ok_or(StoreError("column is not searchable".into()))?;
+            .ok_or(StoreError::invalid_input("column is not searchable"))?;
         let ty = self.column_type(table, bi)?;
         let mut c = self.pool.get()?;
         let rows = c
@@ -744,7 +755,7 @@ impl StorageBinding for PgInlineBinding {
         key_labels: Option<&[String]>,
     ) -> StoreResult<u64> {
         if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {
-            return Err(StoreError("invalid data subject".into()));
+            return Err(StoreError::invalid_input("invalid data subject"));
         }
         if key_labels.is_some_and(<[String]>::is_empty) {
             return Ok(0);
@@ -767,7 +778,9 @@ impl StorageBinding for PgInlineBinding {
                 .layout
                 .subject_column
                 .as_ref()
-                .ok_or(StoreError("table without data_subject_id column".into()))?;
+                .ok_or(StoreError::invalid_input(
+                    "table without data_subject_id column",
+                ))?;
             for (f, bi) in searchable {
                 // Every parameter is referenced, so each statement has the same three parameters.
                 let org_filter = match &t.layout.org_column {
@@ -804,7 +817,7 @@ impl RotationSource for PgInlineBinding {
         limit: u32,
     ) -> StoreResult<Vec<RotationRow>> {
         if limit == 0 || limit > MAX_ROTATION_BATCH {
-            return Err(StoreError("rotation batch size".into()));
+            return Err(StoreError::invalid_input("rotation batch size"));
         }
         let t = self.table(table)?;
         let f = t.layout.find_field(column)?;
@@ -862,7 +875,7 @@ impl RotationSource for PgInlineBinding {
                     .map(|i| col::<String>(r, i))
                     .collect::<StoreResult<Vec<String>>>()?;
                 let (value, data_subject_id) = Self::parse_value(r, n)?
-                    .ok_or(StoreError("incomplete protected value".into()))?;
+                    .ok_or(StoreError::data("incomplete protected value"))?;
                 Ok(RotationRow {
                     record_pk,
                     value,

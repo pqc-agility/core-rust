@@ -94,7 +94,7 @@ impl From<CryptoError> for FfiError {
 
 impl From<StoreError> for FfiError {
     fn from(e: StoreError) -> Self {
-        Self::new("store_error", e.0)
+        Self::new(e.kind().reason().as_str(), e.message())
     }
 }
 
@@ -107,7 +107,7 @@ impl From<ProvisioningError> for FfiError {
             ProvisioningError::SameActor => "same_actor",
             ProvisioningError::Algorithm(_) => "algorithm_not_allowed",
             ProvisioningError::Policy(_) => "policy_refused",
-            ProvisioningError::Store(_) => "store_error",
+            ProvisioningError::Store(s) => s.kind().reason().as_str(),
         };
         Self::new(reason, e.to_string())
     }
@@ -876,8 +876,9 @@ mod tests {
     #[test]
     fn configuration_is_checked_before_connecting() {
         assert_eq!(err(EngineHandle::open("not json")).reason, "invalid_config");
-        // A valid configuration reaches the connection step: the missing environment is reported.
-        assert_eq!(reason_and_message(&base()).0, "store_error");
+        // A valid configuration reaches the connection step: the missing environment is reported
+        // as the caller's input to fix.
+        assert_eq!(reason_and_message(&base()).0, "invalid_input");
         let refused = |edit: &dyn Fn(&mut Value), needle: &str| {
             let mut c = base();
             edit(&mut c);
@@ -1022,7 +1023,8 @@ mod tests {
                 continue;
             }
             let e = err(EngineHandle::open(&read(&path)));
-            let accepted = e.reason == "store_error"
+            let accepted = e.reason.starts_with("store_")
+                || e.reason == "invalid_input"
                 || e.message.contains("not available in this build")
                 || e.message.contains("sans-I/O");
             assert!(accepted, "{}: {e:?}", path.display());

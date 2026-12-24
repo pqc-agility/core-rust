@@ -85,7 +85,11 @@ fn store_load_destroy_on_openbao_and_vault() {
             store.destroy(&r).unwrap();
             store.destroy(&r).unwrap();
             let e = store.load(&r).unwrap_err();
-            assert!(e.0.contains("not found"), "{addr}: {e:?}");
+            assert!(
+                e.message().contains("not found")
+                    && e.kind() == pqc_agility_core::engine::StoreErrorKind::Data,
+                "{addr}: {e:?}"
+            );
         }
 
         // References outside the prefix are never read, even if the entry exists.
@@ -97,7 +101,11 @@ fn store_load_destroy_on_openbao_and_vault() {
         let foreign = other
             .store("symmetric_key", "AES-256-CTR", &[7; 32])
             .unwrap();
-        assert!(store.load(&foreign).unwrap_err().0.contains("prefix"));
+        let e = store.load(&foreign).unwrap_err();
+        assert!(
+            e.message().contains("prefix")
+                && e.kind() == pqc_agility_core::engine::StoreErrorKind::InvalidInput
+        );
         assert!(store.destroy(&foreign).is_err());
         assert_eq!(*other.load(&foreign).unwrap(), [7; 32]);
         other.destroy(&foreign).unwrap();
@@ -111,8 +119,12 @@ fn store_load_destroy_on_openbao_and_vault() {
         let e = wrong
             .store("symmetric_key", "AES-256-CTR", &[1; 32])
             .unwrap_err();
-        assert!(e.0.contains("HTTP 403"), "{addr}: {e:?}");
-        assert!(!e.0.contains(&token));
+        assert!(
+            e.message().contains("HTTP 403")
+                && e.kind() == pqc_agility_core::engine::StoreErrorKind::Refused,
+            "{addr}: {e:?}"
+        );
+        assert!(!e.message().contains(&token));
 
         // A token file is re-read on every request (Vault Agent / OpenBao Agent sinks).
         let dir = std::env::temp_dir().join(format!("pqca-kv-{}", std::process::id()));
@@ -150,6 +162,10 @@ fn unreachable_server_fails_closed_within_the_timeout() {
     let e = store
         .load("pqc-agility/0190f1a2-0000-7000-8000-000000000001")
         .unwrap_err();
-    assert!(e.0.contains("unavailable"), "{e:?}");
+    assert!(
+        e.message().contains("unavailable")
+            && e.kind() == pqc_agility_core::engine::StoreErrorKind::Unavailable,
+        "{e:?}"
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

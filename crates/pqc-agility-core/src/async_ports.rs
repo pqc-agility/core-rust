@@ -603,7 +603,7 @@ impl<T: ?Sized + Send + Sync + 'static> Offload<T> {
         Box::pin(async move {
             done.await;
             let result = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            result.unwrap_or_else(|| Err(StoreError("blocking task did not complete".into())))
+            result.unwrap_or_else(|| Err(StoreError::unavailable("blocking task did not complete")))
         })
     }
 }

@@ -575,6 +575,22 @@ fn storage_binding_adapters() {
             .unwrap(),
         b"carol@example.com"
     );
+    // A cursor the database rejects (a quote in a uuid key) is the caller's input, not an outage.
+    let bad = engine
+        .rotate_batch(
+            inline.clone(),
+            inline.clone(),
+            &RotationBatch {
+                table: "customers_example".into(),
+                column: "email".into(),
+                org_id: Some(org.clone()),
+                target_version: 2,
+                after: Some(vec!["x'; SELECT 1 --".into()]),
+                limit: 100,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(bad.reason(), Reason::InvalidInput);
     // Nothing is left under version 1.
     let again = engine
         .rotate_batch(

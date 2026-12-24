@@ -215,8 +215,8 @@ impl KeyWrapper for LocalKeyWrapper {
     }
 }
 
-fn store(_: StoreError) -> CryptoError {
-    CryptoError::new(Reason::StoreUnavailable)
+fn store(e: StoreError) -> CryptoError {
+    CryptoError::new(e.kind().reason())
 }
 
 /// Result of an erasure request.

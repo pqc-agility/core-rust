@@ -26,7 +26,9 @@ pub use pqc_agility_aws_client::{
 };
 use pqc_agility_aws_client::{AwsJsonClient, SECRETS_MANAGER};
 use pqc_agility_core::chain::ProviderChain;
-use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
+use pqc_agility_core::engine::{
+    SecretKeyStore, SecretKeyWriter, StoreError, StoreErrorKind, StoreResult,
+};
 use zeroize::Zeroizing;
 
 /// `secret_store_provider` recorded for material stored by this adapter.
@@ -52,7 +54,45 @@ impl std::fmt::Debug for AwsSecretsStore {
 }
 
 fn store_err(e: &AwsError) -> StoreError {
-    StoreError(format!("secrets store: {e}"))
+    let kind = match e {
+        AwsError::Config(_) => StoreErrorKind::InvalidInput,
+        AwsError::Refused(t) => refused_kind(t),
+        AwsError::Credentials | AwsError::Unavailable | AwsError::Malformed => {
+            StoreErrorKind::Unavailable
+        }
+    };
+    StoreError::new(kind, format!("secrets store: {e}"))
+}
+
+/// The kind for an AWS error type (or an HTTP status the client reported instead).
+fn refused_kind(t: &str) -> StoreErrorKind {
+    if let Ok(status) = t.parse::<u16>() {
+        return StoreErrorKind::from_http_status(status);
+    }
+    if t.starts_with("AccessDenied")
+        || matches!(
+            t,
+            "UnrecognizedClientException" | "InvalidSignatureException" | "ExpiredTokenException"
+        )
+    {
+        StoreErrorKind::Refused
+    } else if t.starts_with("Throttling")
+        || t.contains("LimitExceeded")
+        || t == "TooManyRequestsException"
+    {
+        StoreErrorKind::Busy
+    } else if matches!(t, "ResourceExistsException" | "PreconditionNotMetException") {
+        StoreErrorKind::Conflict
+    } else if t.starts_with("InvalidParameter")
+        || matches!(
+            t,
+            "ValidationException" | "InvalidRequestException" | "MalformedPolicyDocumentException"
+        )
+    {
+        StoreErrorKind::InvalidInput
+    } else {
+        StoreErrorKind::Unavailable
+    }
 }
 
 /// Secret-name characters Secrets Manager accepts.
@@ -88,16 +128,17 @@ impl AwsSecretsStore {
 
     /// The reference must be `{name_prefix}{id}` with an id of letters, digits, and `-`.
     fn checked<'a>(&self, reference: &'a str) -> StoreResult<&'a str> {
-        let rest = reference
-            .strip_prefix(self.prefix.as_str())
-            .ok_or(StoreError(
-                "secret reference outside the configured prefix".into(),
-            ))?;
+        let rest =
+            reference
+                .strip_prefix(self.prefix.as_str())
+                .ok_or(StoreError::invalid_input(
+                    "secret reference outside the configured prefix",
+                ))?;
         if rest.is_empty()
             || rest.len() > 64
             || !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(StoreError("invalid secret reference".into()));
+            return Err(StoreError::invalid_input("invalid secret reference"));
         }
         Ok(reference)
     }
@@ -112,22 +153,22 @@ impl SecretKeyStore for AwsSecretsStore {
         {
             Ok(r) => r,
             Err(AwsError::Refused(kind)) if kind == "ResourceNotFoundException" => {
-                return Err(StoreError("secret not found".into()));
+                return Err(StoreError::data("secret not found"));
             }
             Err(e) => return Err(store_err(&e)),
         };
         let encoded = Zeroizing::new(
             resp.get("SecretBinary")
                 .and_then(serde_json::Value::as_str)
-                .ok_or(StoreError("secret without binary material".into()))?
+                .ok_or(StoreError::data("secret without binary material"))?
                 .to_owned(),
         );
         let material = Zeroizing::new(
             B64.decode(encoded.as_bytes())
-                .map_err(|_| StoreError("secret material is not Base64".into()))?,
+                .map_err(|_| StoreError::data("secret material is not Base64"))?,
         );
         if material.is_empty() || material.len() > MAX_MATERIAL {
-            return Err(StoreError("secret material has an invalid size".into()));
+            return Err(StoreError::data("secret material has an invalid size"));
         }
         Ok(material)
     }
@@ -140,7 +181,7 @@ impl SecretKeyWriter for AwsSecretsStore {
 
     fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
         if !matches!(kind, "symmetric_key" | "private_key" | "public_key") {
-            return Err(StoreError("unknown secret kind".into()));
+            return Err(StoreError::invalid_input("unknown secret kind"));
         }
         if material.is_empty()
             || material.len() > MAX_MATERIAL
@@ -148,7 +189,7 @@ impl SecretKeyWriter for AwsSecretsStore {
             || algorithm.len() > 64
             || !name_chars_ok(algorithm)
         {
-            return Err(StoreError("secret material has an invalid size".into()));
+            return Err(StoreError::data("secret material has an invalid size"));
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -157,7 +198,7 @@ impl SecretKeyWriter for AwsSecretsStore {
         let id = self
             .chain
             .new_uuid_v7(now)
-            .ok_or(StoreError("random".into()))?;
+            .ok_or(StoreError::unavailable("random"))?;
         let name = format!("{}{id}", self.prefix);
         let encoded = Zeroizing::new(B64.encode(material));
         let body = serde_json::json!({
@@ -191,6 +232,26 @@ impl SecretKeyWriter for AwsSecretsStore {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn aws_error_types_have_kinds() {
+        let k = |t: &str| store_err(&AwsError::Refused(t.into())).kind();
+        assert_eq!(k("AccessDeniedException"), StoreErrorKind::Refused);
+        assert_eq!(k("ThrottlingException"), StoreErrorKind::Busy);
+        assert_eq!(k("LimitExceededException"), StoreErrorKind::Busy);
+        assert_eq!(k("ResourceExistsException"), StoreErrorKind::Conflict);
+        assert_eq!(k("InvalidParameterException"), StoreErrorKind::InvalidInput);
+        assert_eq!(k("403"), StoreErrorKind::Refused);
+        assert_eq!(k("InternalServiceError"), StoreErrorKind::Unavailable);
+        assert_eq!(
+            store_err(&AwsError::Unavailable).kind(),
+            StoreErrorKind::Unavailable
+        );
+        assert_eq!(
+            store_err(&AwsError::Config("region")).kind(),
+            StoreErrorKind::InvalidInput
+        );
+    }
 
     fn store(prefix: &str) -> Result<AwsSecretsStore, AwsError> {
         AwsSecretsStore::new(

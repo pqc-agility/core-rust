@@ -29,7 +29,7 @@ use crate::{db, ident, time};
 /// A plain identifier of at most 64 characters (MySQL's limit).
 fn name(s: &str) -> StoreResult<String> {
     if s.len() > 64 {
-        return Err(StoreError("invalid identifier".into()));
+        return Err(StoreError::invalid_input("invalid identifier"));
     }
     ident(s).map(str::to_owned)
 }
@@ -49,7 +49,7 @@ fn check_value(value: &StoredValue, data_subject_id: Option<&str>) -> StoreResul
         || value.signature.is_empty()
         || value.blind_index.as_ref().is_some_and(String::is_empty)
     {
-        return Err(StoreError("invalid stored value".into()));
+        return Err(StoreError::data("invalid stored value"));
     }
     Ok(())
 }
@@ -92,7 +92,7 @@ impl MySqlSidecarBinding {
             || service_name.len() > 100
             || !service_name.bytes().all(|b| b.is_ascii_graphic())
         {
-            return Err(StoreError("invalid service name".into()));
+            return Err(StoreError::invalid_input("invalid service name"));
         }
         Ok(Self {
             pool,
@@ -109,12 +109,12 @@ impl MySqlSidecarBinding {
     fn uuid(&self) -> StoreResult<String> {
         self.chain
             .new_uuid_v7(time::now_ms())
-            .ok_or(StoreError("random".into()))
+            .ok_or(StoreError::unavailable("random"))
     }
 
     fn pk(ctx: &FieldContext) -> StoreResult<String> {
         check_ctx(ctx)?;
-        record_pk_string(&ctx.record_pk).ok_or(StoreError("invalid record_pk".into()))
+        record_pk_string(&ctx.record_pk).ok_or(StoreError::invalid_input("invalid record_pk"))
     }
 
     /// [`StorageBinding::write`] on the caller's connection or transaction.
@@ -223,7 +223,7 @@ impl StorageBinding for MySqlSidecarBinding {
             return Ok(None);
         };
         // This adapter keeps the ciphertext in the envelope; an envelope without it fails closed.
-        let ciphertext = ciphertext.ok_or(StoreError("envelope without ciphertext".into()))?;
+        let ciphertext = ciphertext.ok_or(StoreError::data("envelope without ciphertext"))?;
         Ok(Some(StoredValue {
             binding: Binding {
                 org_id,
@@ -267,7 +267,7 @@ impl StorageBinding for MySqlSidecarBinding {
             )
             .map_err(db)?;
         rows.iter()
-            .map(|r| parse_record_pk(r).ok_or(StoreError("stored record_pk".into())))
+            .map(|r| parse_record_pk(r).ok_or(StoreError::data("stored record_pk")))
             .collect()
     }
 
@@ -278,7 +278,7 @@ impl StorageBinding for MySqlSidecarBinding {
         key_labels: Option<&[String]>,
     ) -> StoreResult<u64> {
         if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {
-            return Err(StoreError("invalid data subject".into()));
+            return Err(StoreError::invalid_input("invalid data subject"));
         }
         if key_labels.is_some_and(<[String]>::is_empty) {
             return Ok(0);
@@ -370,7 +370,7 @@ impl MySqlInlineBinding {
         self.tables
             .iter()
             .find(|t| t.table == table)
-            .ok_or(StoreError("table not bound".into()))
+            .ok_or(StoreError::invalid_input("table not bound"))
     }
 
     fn field<'a>(&'a self, ctx: &FieldContext) -> StoreResult<(&'a InlineTable, &'a InlineField)> {
@@ -379,7 +379,7 @@ impl MySqlInlineBinding {
             .fields
             .iter()
             .find(|f| f.column == ctx.column)
-            .ok_or(StoreError("column not bound".into()))?;
+            .ok_or(StoreError::invalid_input("column not bound"))?;
         Ok((t, f))
     }
 
@@ -408,7 +408,7 @@ impl MySqlInlineBinding {
         ];
         match (&f.bi_column, &value.blind_index) {
             (Some(c), b) => out.push((c.clone(), b.as_deref().into())),
-            (None, Some(_)) => return Err(StoreError("column is not searchable".into())),
+            (None, Some(_)) => return Err(StoreError::invalid_input("column is not searchable")),
             (None, None) => {}
         }
         Ok(out)
@@ -458,9 +458,9 @@ impl MySqlInlineBinding {
                 where_params,
             )
             .map_err(db)?;
-        found
-            .map(|_| ())
-            .ok_or(StoreError("row not found for this organization".into()))
+        found.map(|_| ()).ok_or(StoreError::invalid_input(
+            "row not found for this organization",
+        ))
     }
 
     /// [`StorageBinding::delete`] on the caller's connection or transaction: clears the field's
@@ -539,7 +539,7 @@ impl StorageBinding for MySqlInlineBinding {
         // A value without its signature or key references fails closed.
         let (Some(signature), Some(key_label), Some(key_version)) = (signature, label, version)
         else {
-            return Err(StoreError("incomplete protected value".into()));
+            return Err(StoreError::data("incomplete protected value"));
         };
         Ok(Some(StoredValue {
             binding: Binding {
@@ -571,7 +571,7 @@ impl StorageBinding for MySqlInlineBinding {
             .iter()
             .find(|f| f.column == column)
             .and_then(|f| f.bi_column.as_ref())
-            .ok_or(StoreError("column is not searchable".into()))?;
+            .ok_or(StoreError::invalid_input("column is not searchable"))?;
         let keys = t
             .pk_columns
             .iter()
@@ -604,7 +604,7 @@ impl StorageBinding for MySqlInlineBinding {
                 (0..t.pk_columns.len())
                     .map(|i| match row.get_opt::<String, usize>(i) {
                         Some(Ok(v)) => Ok(v),
-                        _ => Err(StoreError("record key".into())),
+                        _ => Err(StoreError::data("record key")),
                     })
                     .collect()
             })
@@ -618,7 +618,7 @@ impl StorageBinding for MySqlInlineBinding {
         key_labels: Option<&[String]>,
     ) -> StoreResult<u64> {
         if !is_canonical_uuid(data_subject_id) || org_id.is_some_and(|o| !is_canonical_uuid(o)) {
-            return Err(StoreError("invalid data subject".into()));
+            return Err(StoreError::invalid_input("invalid data subject"));
         }
         if key_labels.is_some_and(<[String]>::is_empty) {
             return Ok(0);
@@ -634,10 +634,9 @@ impl StorageBinding for MySqlInlineBinding {
             if searchable.is_empty() {
                 continue;
             }
-            let subject = t
-                .subject_column
-                .as_ref()
-                .ok_or(StoreError("table without data_subject_id column".into()))?;
+            let subject = t.subject_column.as_ref().ok_or(StoreError::invalid_input(
+                "table without data_subject_id column",
+            ))?;
             for (f, bi) in searchable {
                 let mut filter = format!("`{subject}` = ? AND `{bi}` IS NOT NULL");
                 let mut params: Vec<Value> = vec![data_subject_id.into()];
@@ -673,13 +672,13 @@ impl StorageBinding for MySqlInlineBinding {
 fn opt_at<T: mysql::prelude::FromValue>(row: &Row, i: usize) -> StoreResult<Option<T>> {
     match row.get_opt::<Option<T>, usize>(i) {
         Some(Ok(v)) => Ok(v),
-        _ => Err(StoreError("unexpected column value".into())),
+        _ => Err(StoreError::data("unexpected column value")),
     }
 }
 
 fn rotation_limit(limit: u32) -> StoreResult<u32> {
     if limit == 0 || limit > MAX_ROTATION_BATCH {
-        return Err(StoreError("rotation batch size".into()));
+        return Err(StoreError::invalid_input("rotation batch size"));
     }
     Ok(limit)
 }
@@ -706,7 +705,8 @@ impl RotationSource for MySqlSidecarBinding {
         ];
         let after_filter = match after {
             Some(a) => {
-                let pk = record_pk_string(a).ok_or(StoreError("invalid record_pk".into()))?;
+                let pk =
+                    record_pk_string(a).ok_or(StoreError::invalid_input("invalid record_pk"))?;
                 params.push(pk.into());
                 " AND record_pk > ?"
             }
@@ -727,17 +727,17 @@ impl RotationSource for MySqlSidecarBinding {
             .map_err(db)?;
         rows.iter()
             .map(|r| {
-                let pk: String = opt_at(r, 0)?.ok_or(StoreError("record_pk".into()))?;
+                let pk: String = opt_at(r, 0)?.ok_or(StoreError::data("record_pk"))?;
                 let (Some(key_label), Some(key_version), Some(ciphertext), Some(signature)) = (
                     opt_at::<String>(r, 2)?,
                     opt_at::<u32>(r, 3)?,
                     opt_at::<String>(r, 5)?,
                     opt_at::<String>(r, 6)?,
                 ) else {
-                    return Err(StoreError("incomplete envelope".into()));
+                    return Err(StoreError::data("incomplete envelope"));
                 };
                 Ok(RotationRow {
-                    record_pk: parse_record_pk(&pk).ok_or(StoreError("stored record_pk".into()))?,
+                    record_pk: parse_record_pk(&pk).ok_or(StoreError::data("stored record_pk"))?,
                     value: StoredValue {
                         binding: Binding {
                             org_id: opt_at(r, 1)?,
@@ -773,7 +773,7 @@ impl RotationSource for MySqlInlineBinding {
             .fields
             .iter()
             .find(|f| f.column == column)
-            .ok_or(StoreError("column not bound".into()))?;
+            .ok_or(StoreError::invalid_input("column not bound"))?;
         let opt = |c: &Option<String>| c.as_ref().map_or("NULL".to_owned(), |c| format!("`{c}`"));
         let pk_list = t
             .pk_columns
@@ -827,7 +827,7 @@ impl RotationSource for MySqlInlineBinding {
         rows.iter()
             .map(|r| {
                 let record_pk = (0..n)
-                    .map(|i| opt_at::<String>(r, i)?.ok_or(StoreError("record key".into())))
+                    .map(|i| opt_at::<String>(r, i)?.ok_or(StoreError::data("record key")))
                     .collect::<StoreResult<Vec<String>>>()?;
                 let (Some(ciphertext), Some(signature), Some(key_label), Some(key_version)) = (
                     opt_at::<String>(r, at(0))?,
@@ -835,7 +835,7 @@ impl RotationSource for MySqlInlineBinding {
                     opt_at::<String>(r, at(3))?,
                     opt_at::<u32>(r, at(4))?,
                 ) else {
-                    return Err(StoreError("incomplete protected value".into()));
+                    return Err(StoreError::data("incomplete protected value"));
                 };
                 Ok(RotationRow {
                     record_pk,

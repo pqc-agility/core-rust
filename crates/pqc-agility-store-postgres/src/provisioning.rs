@@ -26,7 +26,7 @@ use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_
 use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
 use pqc_agility_core::chain::{ProviderChain, ProviderObservation};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
-use pqc_agility_core::engine::{SecretKeyWriter, ValidationCheck};
+use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
 use pqc_agility_core::memory::generate_key_material;
 use pqc_agility_core::policy::{Finding, KeyVersionUse, ProviderUse, minus_months};
@@ -56,7 +56,7 @@ fn opt_text(row: &Row, i: usize) -> ProvisioningResult<Option<String>> {
 
 fn u32_col(row: &Row, i: usize) -> ProvisioningResult<u32> {
     u32::try_from(col::<i64>(row, i)?)
-        .map_err(|_| ProvisioningError::Store("value out of range".into()))
+        .map_err(|_| ProvisioningError::Store(StoreError::data("value out of range")))
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -140,7 +140,9 @@ impl PgProvisioning {
                 .filter(|c| !HISTORY_META.contains(&c.as_str()))
                 .collect();
             if data.is_empty() {
-                return Err(ProvisioningError::Store(format!("{history} not found")));
+                return Err(ProvisioningError::Store(StoreError::data(format!(
+                    "{history} not found"
+                ))));
             }
             for c in &data {
                 ident(c)?;
@@ -185,7 +187,7 @@ impl PgProvisioning {
     fn uuid(&self) -> ProvisioningResult<String> {
         self.chain
             .new_uuid_v7(Self::now_ms())
-            .ok_or(ProvisioningError::Store("random".into()))
+            .ok_or(ProvisioningError::Store(StoreError::unavailable("random")))
     }
 
     /// Starts a transaction and locks the audit chain head (serializing provisioning writers).
@@ -307,7 +309,9 @@ impl PgProvisioning {
             .iter()
             .find(|(name, _)| *name == table)
             .map(|(_, sql)| sql.clone())
-            .ok_or(ProvisioningError::Store("untracked table".into()))?;
+            .ok_or(ProvisioningError::Store(StoreError::data(
+                "untracked table",
+            )))?;
         let (now, epoch) = (t.now, t.epoch());
         let n =
             t.tx.execute(
@@ -324,7 +328,9 @@ impl PgProvisioning {
             )
             .map_err(dbe)?;
         if n != 1 {
-            return Err(ProvisioningError::Store("history snapshot failed".into()));
+            return Err(ProvisioningError::Store(StoreError::unavailable(
+                "history snapshot failed",
+            )));
         }
         Ok(())
     }
@@ -408,7 +414,7 @@ impl PgProvisioning {
         if self.config.enforce_policy {
             let days = i64::try_from(Self::now_ms() / 86_400_000).unwrap_or(0);
             let today = pqc_agility_core::retention::add_days("1970-01-01", days)
-                .ok_or(ProvisioningError::Store("date".into()))?;
+                .ok_or(ProvisioningError::Store(StoreError::data("date")))?;
             let snapshot = crate::policy::load_snapshot(client, &self.k)?;
             let ids = crate::policy::assigned_profiles(client, &self.k, org, &today)?;
             let profiles: Vec<_> = ids
@@ -1679,8 +1685,9 @@ impl PgProvisioning {
             .map_err(dbe)?;
         rows.iter()
             .map(|r| {
-                let algorithms = ProviderObservation::parse_algorithms_json(&text(r, 7)?)
-                    .ok_or(ProvisioningError::Store("inventory algorithms_json".into()))?;
+                let algorithms = ProviderObservation::parse_algorithms_json(&text(r, 7)?).ok_or(
+                    ProvisioningError::Store(StoreError::data("inventory algorithms_json")),
+                )?;
                 Ok(ProviderUse {
                     service_name: text(r, 0)?,
                     node_id: text(r, 1)?,
@@ -2013,7 +2020,7 @@ impl PgProvisioning {
                 let purpose = text(r, 0)?;
                 Ok(CbomKey {
                     purpose: CbomPurpose::parse(&purpose)
-                        .ok_or(ProvisioningError::Store("unknown key purpose".into()))?,
+                        .ok_or(ProvisioningError::Store(StoreError::data("unknown key purpose")))?,
                     org_id: opt_text(r, 1)?,
                     counterparty: col(r, 2)?,
                     key_label: text(r, 3)?,
@@ -2080,10 +2087,15 @@ impl PgProvisioning {
                 .as_deref()
                 .map(canonical_details_from_str)
                 .transpose()
-                .map_err(|_| ProvisioningError::Store(format!("audit event {id} was altered")))?;
+                .map_err(|_| {
+                    ProvisioningError::Store(StoreError::data(format!(
+                        "audit event {id} was altered"
+                    )))
+                })?;
             let key_version = col::<Option<i64>>(&r, 4)?
                 .map(|v| {
-                    u32::try_from(v).map_err(|_| ProvisioningError::Store("key_version".into()))
+                    u32::try_from(v)
+                        .map_err(|_| ProvisioningError::Store(StoreError::data("key_version")))
                 })
                 .transpose()?;
             let (event_type, org_id, key_label) =
@@ -2106,26 +2118,28 @@ impl PgProvisioning {
                 details_json: details.as_deref(),
                 actor: &actor,
                 event_datetime_epoch: u64::try_from(col::<i64>(&r, 12)?)
-                    .map_err(|_| ProvisioningError::Store("epoch".into()))?,
+                    .map_err(|_| ProvisioningError::Store(StoreError::data("epoch")))?,
             };
             let computed = event
                 .row_hash(&prev)
-                .map_err(|_| ProvisioningError::Store("audit event encoding".into()))?;
+                .map_err(|_| ProvisioningError::Store(StoreError::data("audit event encoding")))?;
             if hex(&computed) != text(&r, 13)? {
-                return Err(ProvisioningError::Store(format!(
+                return Err(ProvisioningError::Store(StoreError::data(format!(
                     "audit event {id} was altered"
-                )));
+                ))));
             }
             prev = computed;
             count = count.saturating_add(1);
         }
         if prev != head {
-            return Err(ProvisioningError::Store(
-                "the chain does not end at the recorded head".into(),
-            ));
+            return Err(ProvisioningError::Store(StoreError::data(
+                "the chain does not end at the recorded head",
+            )));
         }
         if u64::try_from(total).ok() != Some(count) {
-            return Err(ProvisioningError::Store("events outside the chain".into()));
+            return Err(ProvisioningError::Store(StoreError::data(
+                "events outside the chain",
+            )));
         }
         Ok(count)
     }

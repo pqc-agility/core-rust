@@ -21,7 +21,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::chain::ProviderChain;
-use pqc_agility_core::engine::{SecretKeyStore, SecretKeyWriter, StoreError, StoreResult};
+use pqc_agility_core::engine::{
+    SecretKeyStore, SecretKeyWriter, StoreError, StoreErrorKind, StoreResult,
+};
 pub use pqc_agility_vault_client::{
     KubernetesAuth, StaticToken, TokenFile, TokenSource, VaultConfig, VaultError, token_from_env,
 };
@@ -87,7 +89,21 @@ impl std::fmt::Debug for VaultKvStore {
 }
 
 fn store_err(e: &VaultError) -> StoreError {
-    StoreError(format!("secrets store: {e}"))
+    let kind = match e {
+        VaultError::Config(_) => StoreErrorKind::InvalidInput,
+        VaultError::Refused(s) => StoreErrorKind::from_http_status(*s),
+        VaultError::Token | VaultError::Unavailable | VaultError::Malformed => {
+            StoreErrorKind::Unavailable
+        }
+    };
+    StoreError::new(kind, format!("secrets store: {e}"))
+}
+
+fn rejected(what: &str, status: u16) -> StoreError {
+    StoreError::new(
+        StoreErrorKind::from_http_status(status),
+        format!("{what} (HTTP {status})"),
+    )
 }
 
 impl VaultKvStore {
@@ -115,11 +131,11 @@ impl VaultKvStore {
         let rest = reference
             .strip_prefix(self.prefix.as_str())
             .and_then(|r| r.strip_prefix('/'))
-            .ok_or(StoreError(
-                "secret reference outside the configured prefix".into(),
+            .ok_or(StoreError::invalid_input(
+                "secret reference outside the configured prefix",
             ))?;
         if !valid_segment(rest) {
-            return Err(StoreError("invalid secret reference".into()));
+            return Err(StoreError::invalid_input("invalid secret reference"));
         }
         Ok(reference)
     }
@@ -140,20 +156,18 @@ impl SecretKeyStore for VaultKvStore {
                     .and_then(|d| d.get("data"))
                     .and_then(|d| d.get("material_b64"))
                     .and_then(serde_json::Value::as_str)
-                    .ok_or(StoreError("secret entry without material".into()))?;
+                    .ok_or(StoreError::data("secret entry without material"))?;
                 let material = Zeroizing::new(
                     B64.decode(encoded)
-                        .map_err(|_| StoreError("secret material is not Base64".into()))?,
+                        .map_err(|_| StoreError::data("secret material is not Base64"))?,
                 );
                 if material.is_empty() || material.len() > MAX_MATERIAL {
-                    return Err(StoreError("secret material has an invalid size".into()));
+                    return Err(StoreError::data("secret material has an invalid size"));
                 }
                 Ok(material)
             }
-            Response::NotFound => Err(StoreError("secret not found".into())),
-            Response::Rejected(s) => Err(StoreError(format!(
-                "secrets store refused the request (HTTP {s})"
-            ))),
+            Response::NotFound => Err(StoreError::data("secret not found")),
+            Response::Rejected(s) => Err(rejected("secrets store refused the request", s)),
         }
     }
 }
@@ -165,10 +179,10 @@ impl SecretKeyWriter for VaultKvStore {
 
     fn store(&self, kind: &str, algorithm: &str, material: &[u8]) -> StoreResult<String> {
         if !matches!(kind, "symmetric_key" | "private_key" | "public_key") {
-            return Err(StoreError("unknown secret kind".into()));
+            return Err(StoreError::invalid_input("unknown secret kind"));
         }
         if material.is_empty() || material.len() > MAX_MATERIAL || algorithm.len() > 64 {
-            return Err(StoreError("secret material has an invalid size".into()));
+            return Err(StoreError::data("secret material has an invalid size"));
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -177,7 +191,7 @@ impl SecretKeyWriter for VaultKvStore {
         let id = self
             .chain
             .new_uuid_v7(now)
-            .ok_or(StoreError("random".into()))?;
+            .ok_or(StoreError::unavailable("random"))?;
         let reference = format!("{}/{id}", self.prefix);
         let encoded = Zeroizing::new(B64.encode(material));
         let body = serde_json::json!({
@@ -191,10 +205,8 @@ impl SecretKeyWriter for VaultKvStore {
             .map_err(|e| store_err(&e))?
         {
             Response::Ok(_) => Ok(reference),
-            Response::NotFound => Err(StoreError("KV mount not found".into())),
-            Response::Rejected(s) => Err(StoreError(format!(
-                "secrets store refused the request (HTTP {s})"
-            ))),
+            Response::NotFound => Err(StoreError::invalid_input("KV mount not found")),
+            Response::Rejected(s) => Err(rejected("secrets store refused the request", s)),
         }
     }
 
@@ -207,9 +219,7 @@ impl SecretKeyWriter for VaultKvStore {
             .map_err(|e| store_err(&e))?
         {
             Response::Ok(_) | Response::NotFound => Ok(()),
-            Response::Rejected(s) => Err(StoreError(format!(
-                "secrets store refused the request (HTTP {s})"
-            ))),
+            Response::Rejected(s) => Err(rejected("secrets store refused the request", s)),
         }
     }
 }
@@ -274,12 +284,10 @@ impl pqc_agility_core::credentials::DatabaseCredentials for VaultDatabaseCredent
         {
             Response::Ok(json) => json,
             Response::NotFound => {
-                return Err(StoreError("database credentials role not found".into()));
+                return Err(StoreError::refused("database credentials role not found"));
             }
             Response::Rejected(s) => {
-                return Err(StoreError(format!(
-                    "database credentials refused (HTTP {s})"
-                )));
+                return Err(rejected("database credentials refused", s));
             }
         };
         let field = |k: &str| {
@@ -287,13 +295,13 @@ impl pqc_agility_core::credentials::DatabaseCredentials for VaultDatabaseCredent
                 .and_then(|d| d.get(k))
                 .and_then(serde_json::Value::as_str)
                 .filter(|v| !v.is_empty())
-                .ok_or(StoreError("malformed database credentials".into()))
+                .ok_or(StoreError::data("malformed database credentials"))
         };
         let lease = json
             .get("lease_duration")
             .and_then(serde_json::Value::as_u64)
             .filter(|l| *l > 0)
-            .ok_or(StoreError("database credentials without a lease".into()))?;
+            .ok_or(StoreError::data("database credentials without a lease"))?;
         let credential = pqc_agility_core::credentials::DatabaseCredential {
             username: field("username")?.to_owned(),
             password: Zeroizing::new(field("password")?.to_owned()),
@@ -309,6 +317,27 @@ impl pqc_agility_core::credentials::DatabaseCredentials for VaultDatabaseCredent
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn vault_errors_have_kinds() {
+        assert_eq!(
+            store_err(&VaultError::Refused(403)).kind(),
+            StoreErrorKind::Refused
+        );
+        assert_eq!(
+            store_err(&VaultError::Refused(429)).kind(),
+            StoreErrorKind::Busy
+        );
+        assert_eq!(
+            store_err(&VaultError::Refused(400)).kind(),
+            StoreErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store_err(&VaultError::Unavailable).kind(),
+            StoreErrorKind::Unavailable
+        );
+        assert_eq!(rejected("x", 412).kind(), StoreErrorKind::Conflict);
+    }
 
     fn store() -> VaultKvStore {
         let mut server = VaultConfig::new("https://vault.internal:8200");

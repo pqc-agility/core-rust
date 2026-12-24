@@ -2,7 +2,7 @@
 
 use pqc_agility_core::crypto_core::KeyStatus;
 use pqc_agility_core::engine::{
-    BlindIndexMode, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore,
+    BlindIndexMode, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, StoreErrorKind,
 };
 use pqc_agility_core::storage::{RecordPk, StoredValue};
 use pqc_agility_core::wire::Channel;
@@ -46,6 +46,8 @@ pub(crate) fn subjects() -> Vec<(&'static str, SubjectFn)> {
         ("DS-06", ds_06),
         ("DS-07", ds_07),
         ("DS-08", ds_08),
+        ("EK-01", ek_01),
+        ("EK-02", ek_02),
     ]
 }
 
@@ -304,9 +306,9 @@ fn rg_05(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
                 scope.spawn(|| {
                     (
                         r.record(&sender, Channel::Webhook, &id, later)
-                            .map_err(|e| e.0),
+                            .map_err(|e| e.message().to_string()),
                         r.advance_sequence(&sender, Channel::Ws, &session, 0, 7)
-                            .map_err(|e| e.0),
+                            .map_err(|e| e.message().to_string()),
                     )
                 })
             })
@@ -336,6 +338,50 @@ fn rg_05(cx: &Ctx<'_>, r: &dyn ReplayGuardStore) -> Outcome {
 }
 
 type StoreOutcome = Result<bool, String>;
+
+// ----------------------------------------------------------------------------- error kinds
+
+/// A missing grant is reported as `Refused`, not as an outage: the runtime role may not place a
+/// legal hold. Not applicable when the adapter does not split privileges (one implementation for
+/// every role).
+fn ek_01(cx: &Ctx<'_>, s: SubjectRoles<'_>) -> Outcome {
+    if std::ptr::addr_eq(s.runtime, s.erasure) {
+        return Ok(());
+    }
+    let (org, subject) = (cx.uuid()?, cx.uuid()?);
+    let key = subject_key(cx, Some(&org), &subject, &cx.label("ek1")?, 1)?;
+    ensure(st(s.runtime.insert(&key), "insert")?, || {
+        "insert refused".into()
+    })?;
+    match s
+        .runtime
+        .set_legal_hold(Some(&org), &subject, Some("EK-01"))
+    {
+        Err(e) if e.kind() == StoreErrorKind::Refused => Ok(()),
+        Err(e) => Err(format!(
+            "kind {:?}, expected Refused: {}",
+            e.kind(),
+            e.message()
+        )),
+        Ok(n) => Err(format!("the runtime role placed a legal hold ({n} keys)")),
+    }
+}
+
+/// A value longer than the store accepts is `InvalidInput` (fix the request, never retry),
+/// whether the adapter checks it first or the database refuses it.
+fn ek_02(cx: &Ctx<'_>, s: SubjectRoles<'_>) -> Outcome {
+    let (org, subject) = (cx.uuid()?, cx.uuid()?);
+    let key = subject_key(cx, Some(&org), &subject, &"l".repeat(300), 1)?;
+    match s.runtime.insert(&key) {
+        Err(e) if e.kind() == StoreErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(format!(
+            "kind {:?}, expected InvalidInput: {}",
+            e.kind(),
+            e.message()
+        )),
+        Ok(_) => Err("a 300-character key_label was stored".into()),
+    }
+}
 
 // ----------------------------------------------------------------------------- subject keys
 
@@ -371,7 +417,7 @@ fn ds_02(cx: &Ctx<'_>, s: SubjectRoles<'_>) -> Outcome {
     let results: Vec<StoreOutcome> = std::thread::scope(|scope| {
         let handles: Vec<_> = keys
             .iter()
-            .map(|k| scope.spawn(move || s.runtime.insert(k).map_err(|e| e.0)))
+            .map(|k| scope.spawn(move || s.runtime.insert(k).map_err(|e| e.message().to_string())))
             .collect();
         handles
             .into_iter()

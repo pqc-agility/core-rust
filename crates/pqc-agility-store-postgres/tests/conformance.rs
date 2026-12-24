@@ -40,10 +40,14 @@ struct PgFixture {
 
 impl Fixture for PgFixture {
     fn provision(&self, binding: &Binding, spec: &KeySetSpec) -> Result<(), String> {
-        self.dev.provision(binding, spec).map_err(|e| e.0)
+        self.dev
+            .provision(binding, spec)
+            .map_err(|e| e.message().to_string())
     }
     fn set_status(&self, binding: &Binding, status: KeyStatus) -> Result<(), String> {
-        self.dev.set_status(binding, status).map_err(|e| e.0)
+        self.dev
+            .set_status(binding, status)
+            .map_err(|e| e.message().to_string())
     }
     fn put_field_policy(
         &self,
@@ -70,7 +74,7 @@ impl Fixture for PgFixture {
                 policy.normalization_rule.as_deref(),
                 &compound,
             )
-            .map_err(|e| e.0)
+            .map_err(|e| e.message().to_string())
     }
     fn prepare_row(
         &self,
@@ -83,9 +87,9 @@ impl Fixture for PgFixture {
             return Ok(());
         }
         let pk = record_pk.first().ok_or("record key")?;
-        let mut c = self.runtime.get().map_err(|e| e.0)?;
+        let mut c = self.runtime.get().map_err(|e| e.message().to_string())?;
         c.client()
-            .map_err(|e| e.0)?
+            .map_err(|e| e.message().to_string())?
             .execute(
                 &format!(
                     "INSERT INTO {APP}.customers_example (customer_id, org_id, data_subject_id, display_name, key_label, \

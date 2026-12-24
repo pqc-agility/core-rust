@@ -24,8 +24,8 @@ use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{
     BlindIndexKeyRecord, BlindIndexMode, Counterparty, CounterpartyRepository, EncryptionKeyRecord,
     FieldPolicy, FieldPolicyRepository, KeyMetadataRepository, ReplayGuardStore, SecretKeyStore,
-    SignatureKeyRecord, StoreError, StoreResult, WireChannelPolicy, WireChannelPolicyRepository,
-    WireDirection,
+    SignatureKeyRecord, StoreError, StoreErrorKind, StoreResult, WireChannelPolicy,
+    WireChannelPolicyRepository, WireDirection,
 };
 use pqc_agility_core::provider::Backend;
 use pqc_agility_core::storage::TextEncoding;
@@ -54,15 +54,19 @@ fn ident(name: &str) -> StoreResult<&str> {
     {
         Ok(name)
     } else {
-        Err(StoreError("invalid schema name".into()))
+        Err(StoreError::invalid_input("invalid schema name"))
     }
 }
 
-/// Maps a driver error to a store error carrying only the SQLSTATE code.
+/// Maps a driver error to a store error carrying only the SQLSTATE code; the kind follows the
+/// SQLSTATE (interface contracts, "Store error kinds").
 fn db(e: postgres::Error) -> StoreError {
     match e.code() {
-        Some(code) => StoreError(format!("postgres error {}", code.code())),
-        None => StoreError("postgres unavailable".into()),
+        Some(code) => StoreError::new(
+            StoreErrorKind::from_sqlstate(code.code()).unwrap_or(StoreErrorKind::Unavailable),
+            format!("postgres error {}", code.code()),
+        ),
+        None => StoreError::unavailable("postgres unavailable"),
     }
 }
 
@@ -110,9 +114,11 @@ fn typed<'a>(params: &[&'a dyn TypedParam]) -> Vec<(Param<'a>, Type)> {
 /// A canonical identifier as a `uuid` parameter.
 pub(crate) fn uid(s: &str) -> StoreResult<Uuid> {
     if !pqc_agility_core::ids::is_canonical_uuid(s) {
-        return Err(StoreError("identifier is not a canonical UUID".into()));
+        return Err(StoreError::invalid_input(
+            "identifier is not a canonical UUID",
+        ));
     }
-    Uuid::parse_str(s).map_err(|_| StoreError("identifier is not a UUID".into()))
+    Uuid::parse_str(s).map_err(|_| StoreError::invalid_input("identifier is not a UUID"))
 }
 
 pub(crate) fn ouid(s: Option<&str>) -> StoreResult<Option<Uuid>> {
@@ -126,11 +132,12 @@ pub(crate) fn ustr(u: Uuid) -> String {
 
 pub(crate) fn col<'a, T: FromSql<'a>>(row: &'a Row, i: usize) -> StoreResult<T> {
     row.try_get(i)
-        .map_err(|_| StoreError(format!("unexpected value in column {i}")))
+        .map_err(|_| StoreError::data(format!("unexpected value in column {i}")))
 }
 
 pub(crate) fn version(row: &Row, i: usize) -> StoreResult<u32> {
-    u32::try_from(col::<i64>(row, i)?).map_err(|_| StoreError("key version out of range".into()))
+    u32::try_from(col::<i64>(row, i)?)
+        .map_err(|_| StoreError::invalid_input("key version out of range"))
 }
 
 pub(crate) fn epoch_ms(t: SystemTime) -> i64 {
@@ -146,12 +153,12 @@ fn status(s: &str) -> StoreResult<KeyStatus> {
         "compromised_revoked" => KeyStatus::CompromisedRevoked,
         "disabled" => KeyStatus::Disabled,
         "destroyed" => KeyStatus::Destroyed,
-        _ => return Err(StoreError(format!("unknown key status {s}"))),
+        _ => return Err(StoreError::data(format!("unknown key status {s}"))),
     })
 }
 
 fn text_encoding(s: &str) -> StoreResult<TextEncoding> {
-    TextEncoding::parse(s).ok_or(StoreError(format!("unknown output encoding {s}")))
+    TextEncoding::parse(s).ok_or(StoreError::data(format!("unknown output encoding {s}")))
 }
 
 struct Sql {
@@ -402,8 +409,8 @@ impl PgStore {
         if self.has_app_schema {
             Ok(())
         } else {
-            Err(StoreError(
-                "the application schema for wire replay state is not configured".into(),
+            Err(StoreError::invalid_input(
+                "the application schema for wire replay state is not configured",
             ))
         }
     }
@@ -424,8 +431,8 @@ impl PgStore {
             .collect();
         match fingerprint {
             Some(expected) if expected == actual => Ok(Some(key)),
-            _ => Err(StoreError(
-                "public key does not match its registered fingerprint".into(),
+            _ => Err(StoreError::data(
+                "public key does not match its registered fingerprint",
             )),
         }
     }
@@ -479,20 +486,20 @@ impl PgStore {
         language_runtime: &str,
     ) -> StoreResult<u64> {
         if service_name.is_empty() || node_id.is_empty() || language_runtime.is_empty() {
-            return Err(StoreError("inventory context".into()));
+            return Err(StoreError::invalid_input("inventory context"));
         }
         let mut written: u64 = 0;
         for o in chain.observe(report) {
             let now = SystemTime::now();
             let id = uid(&chain
                 .new_uuid_v7(u64::try_from(epoch_ms(now)).unwrap_or(0))
-                .ok_or(StoreError("random".into()))?)?;
+                .ok_or(StoreError::unavailable("random"))?)?;
             let backend = match o.backend {
                 Backend::Native => "native",
                 Backend::Core => "core",
             };
             let algorithms: serde_json::Value = serde_json::from_str(&o.algorithms_json())
-                .map_err(|_| StoreError("algorithms_json".into()))?;
+                .map_err(|_| StoreError::data("algorithms_json"))?;
             self.execute(
                 &self.sql.inventory_insert,
                 &[
@@ -523,7 +530,7 @@ impl KeyMetadataRepository for PgStore {
         let row = self.query_opt(&self.sql.current_version, &[&org, &key_label])?;
         match row {
             Some(r) => col::<Option<i64>>(&r, 0)?
-                .map(|v| u32::try_from(v).map_err(|_| StoreError("key version".into())))
+                .map(|v| u32::try_from(v).map_err(|_| StoreError::data("key version")))
                 .transpose(),
             None => Ok(None),
         }
@@ -592,11 +599,11 @@ impl FieldPolicyRepository for PgStore {
             "none" => BlindIndexMode::None,
             "standalone" => BlindIndexMode::Standalone,
             "compound" => BlindIndexMode::Compound,
-            _ => return Err(StoreError("unknown blind_index_mode".into())),
+            _ => return Err(StoreError::data("unknown blind_index_mode")),
         };
         let compound_columns = match col::<Option<serde_json::Value>>(&r, 4)? {
             Some(v) => serde_json::from_value::<Vec<String>>(v)
-                .map_err(|_| StoreError("compound_bi_columns_json".into()))?,
+                .map_err(|_| StoreError::data("compound_bi_columns_json"))?,
             None => Vec::new(),
         };
         let st: String = col(&r, 6)?;
@@ -648,7 +655,7 @@ impl CounterpartyRepository for PgStore {
         let id = uid(counterparty_id)?;
         match self.query_opt(&self.sql.cp_current_enc, &[&id, &key_label])? {
             Some(r) => col::<Option<i64>>(&r, 0)?
-                .map(|v| u32::try_from(v).map_err(|_| StoreError("key version".into())))
+                .map(|v| u32::try_from(v).map_err(|_| StoreError::data("key version")))
                 .transpose(),
             None => Ok(None),
         }
@@ -695,14 +702,14 @@ impl WireChannelPolicyRepository for PgStore {
             "outbound" => WireDirection::Outbound,
             "inbound" => WireDirection::Inbound,
             "both" => WireDirection::Both,
-            _ => return Err(StoreError("unknown direction".into())),
+            _ => return Err(StoreError::invalid_input("unknown direction")),
         };
         Ok(Some(WireChannelPolicy {
             direction,
             signer_key_label: col(&r, 1)?,
             recipient_key_label: col(&r, 2)?,
             replay_window_seconds: u32::try_from(col::<i64>(&r, 3)?)
-                .map_err(|_| StoreError("replay window".into()))?,
+                .map_err(|_| StoreError::data("replay window"))?,
             enabled: col(&r, 4)?,
         }))
     }
@@ -754,13 +761,13 @@ impl ReplayGuardStore for PgStore {
     ) -> StoreResult<Option<u64>> {
         self.app()?;
         let sender = uid(sender_org_id)?;
-        let stream = i64::try_from(stream_id).map_err(|_| StoreError("stream_id".into()))?;
+        let stream = i64::try_from(stream_id).map_err(|_| StoreError::data("stream_id"))?;
         match self.query_opt(
             &self.sql.seq_last,
             &[&sender, &channel.as_str(), &session_id, &stream],
         )? {
             Some(r) => Ok(Some(
-                u64::try_from(col::<i64>(&r, 0)?).map_err(|_| StoreError("sequence".into()))?,
+                u64::try_from(col::<i64>(&r, 0)?).map_err(|_| StoreError::data("sequence"))?,
             )),
             None => Ok(None),
         }
@@ -776,9 +783,9 @@ impl ReplayGuardStore for PgStore {
     ) -> StoreResult<bool> {
         self.app()?;
         let sender = uid(sender_org_id)?;
-        let stream = i64::try_from(stream_id).map_err(|_| StoreError("stream_id".into()))?;
-        let seq =
-            i64::try_from(sequence).map_err(|_| StoreError("sequence out of range".into()))?;
+        let stream = i64::try_from(stream_id).map_err(|_| StoreError::data("stream_id"))?;
+        let seq = i64::try_from(sequence)
+            .map_err(|_| StoreError::invalid_input("sequence out of range"))?;
         let n = self.execute(
             &self.sql.seq_advance,
             &[
@@ -806,7 +813,7 @@ fn subject_key(r: &Row) -> StoreResult<WrappedSubjectKey> {
         wrap_algorithm: col(r, 5)?,
         wrapped_key: B64
             .decode(wrapped.as_bytes())
-            .map_err(|_| StoreError("wrapped_key is not Base64".into()))?,
+            .map_err(|_| StoreError::data("wrapped_key is not Base64"))?,
         legal_hold: col(r, 7)?,
         legal_hold_reason: col(r, 8)?,
         erasure_deferred: st == "erasure_deferred",

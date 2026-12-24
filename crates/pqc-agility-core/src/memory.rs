@@ -349,7 +349,7 @@ impl SecretKeyStore for MemoryStore {
             .secrets
             .get(reference)
             .cloned()
-            .ok_or_else(|| StoreError(format!("no secret at {reference}")))
+            .ok_or_else(|| StoreError::data(format!("no secret at {reference}")))
     }
 }
 
@@ -558,6 +558,10 @@ impl DataSubjectKeyRepository for MemoryStore {
     }
 
     fn insert(&self, key: &WrappedSubjectKey) -> StoreResult<bool> {
+        // The same limit as the `key_label` column of the schema.
+        if key.key_label.len() > crate::limits::MAX_KEY_LABEL {
+            return Err(StoreError::invalid_input("key_label too long"));
+        }
         let k = (
             key.org_id.clone(),
             key.data_subject_id.clone(),

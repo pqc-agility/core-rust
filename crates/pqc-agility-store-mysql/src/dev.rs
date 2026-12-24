@@ -119,7 +119,7 @@ impl SecretKeyWriter for DevSecretWriter {
         let id = self
             .chain
             .new_uuid_v7(time::now_ms())
-            .ok_or(StoreError("random".into()))?;
+            .ok_or(StoreError::unavailable("random"))?;
         self.store.put(kind, algorithm, material, id)
     }
 
@@ -141,10 +141,10 @@ impl SecretKeyStore for DevSecretStore {
             .map_err(db)?
             .exec_first(&self.select, (reference,))
             .map_err(db)?;
-        let value = Zeroizing::new(value.ok_or(StoreError("secret not found".into()))?);
+        let value = Zeroizing::new(value.ok_or(StoreError::data("secret not found"))?);
         Ok(Zeroizing::new(
             B64.decode(value.as_bytes())
-                .map_err(|_| StoreError("secret is not Base64".into()))?,
+                .map_err(|_| StoreError::data("secret is not Base64"))?,
         ))
     }
 }
@@ -192,7 +192,7 @@ impl DevProvisioner {
     fn uuid(&self) -> StoreResult<String> {
         self.chain
             .new_uuid_v7(time::now_ms())
-            .ok_or(StoreError("random".into()))
+            .ok_or(StoreError::unavailable("random"))
     }
 
     fn audit(&self) -> (String, i64, String) {
@@ -210,14 +210,14 @@ impl DevProvisioner {
             self.k
         );
         let id: Option<String> = conn.exec_first(sql, (name,)).map_err(db)?;
-        id.ok_or(StoreError(format!(
+        id.ok_or(StoreError::invalid_input(format!(
             "algorithm {name} is not in the registry"
         )))
     }
 
     fn generate(&self, algorithm: &str) -> StoreResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         generate_key_material(&self.chain, algorithm)
-            .map_err(|_| StoreError(format!("cannot generate {algorithm}")))
+            .map_err(|_| StoreError::invalid_input(format!("cannot generate {algorithm}")))
     }
 
     /// Generates and registers a lock-step key set (encryption, signature or MAC, optional blind
@@ -540,7 +540,7 @@ impl DevProvisioner {
         } else {
             Some(
                 serde_json::to_string(compound_columns)
-                    .map_err(|_| StoreError("compound columns".into()))?,
+                    .map_err(|_| StoreError::data("compound columns"))?,
             )
         };
         let params: Vec<mysql::Value> = vec![
