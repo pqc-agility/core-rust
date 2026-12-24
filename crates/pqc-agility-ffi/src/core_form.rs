@@ -1048,8 +1048,9 @@ impl CoreHandle {
                     }
                 }
                 v.order.push_back(id.clone());
+                let committed = verified.is_committed();
                 v.values.insert(id.clone(), (keys, verified));
-                json!({ "verified_id": id }).to_string()
+                json!({ "verified_id": id, "committed": committed }).to_string()
             }
             "decrypt_subject_field" => {
                 let id = str_field(req, "verified_id")?;

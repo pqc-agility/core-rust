@@ -426,6 +426,7 @@ struct Deployment {
     secrets: Secrets,
     key_wrapping: KeyWrapping,
     key_ttl_seconds: u64,
+    accept_v1_subject_values: bool,
     provisioning: Value,
 }
 
@@ -445,6 +446,7 @@ impl Deployment {
                 "secrets",
                 "key_wrapping",
                 "cache",
+                "subject_values",
                 "provisioning",
             ],
         )?;
@@ -600,6 +602,10 @@ impl Deployment {
                 .ok_or_else(|| Error::config("cache.key_ttl_seconds must be 0 to 86400"))?,
         };
 
+        let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
+        only_keys(&subject_values, "subject_values", &["accept_v1"])?;
+        let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
+
         let provisioning = c.get("provisioning").cloned().unwrap_or(Value::Null);
         only_keys(
             &provisioning,
@@ -621,6 +627,7 @@ impl Deployment {
             secrets,
             key_wrapping,
             key_ttl_seconds,
+            accept_v1_subject_values,
             provisioning,
         })
     }
@@ -923,6 +930,7 @@ impl FromConfig for Engine {
             ttl,
         )
         .with_data_subjects(subject)
+        .with_uncommitted_subject_values(d.accept_v1_subject_values)
         .with_wire(wire))
     }
 }

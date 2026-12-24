@@ -52,18 +52,25 @@ impl DbField<'_> {
         self.build(None)
     }
 
-    fn build(&self, subject: Option<(&str, &str)>) -> Result<Vec<u8>, Error> {
+    fn build(&self, subject: Option<(&str, &str, Option<&[u8]>)>) -> Result<Vec<u8>, Error> {
         validate_key_label(self.key.key_label)?;
         if self.record_pk.is_empty() {
             return Err(Error::InvalidRecordPk("empty".into()));
         }
         let mut f = match subject {
             None => vec![Field::Utf8("DB_FIELD:v1"), Field::opt_uuid(self.key.org_id)],
-            Some((data_subject_id, subject_key_id)) => vec![
+            Some((data_subject_id, subject_key_id, None)) => vec![
                 Field::Utf8("DB_FIELD_SUBJECT:v1"),
                 Field::opt_uuid(self.key.org_id),
                 Field::Uuid(data_subject_id),
                 Field::Uuid(subject_key_id),
+            ],
+            Some((data_subject_id, subject_key_id, Some(commitment))) => vec![
+                Field::Utf8("DB_FIELD_SUBJECT:v2"),
+                Field::opt_uuid(self.key.org_id),
+                Field::Uuid(data_subject_id),
+                Field::Uuid(subject_key_id),
+                Field::Bytes(commitment),
             ],
         };
         f.extend([
@@ -83,10 +90,12 @@ impl DbField<'_> {
     }
 }
 
-/// `DB_FIELD_SUBJECT:v1` signed input (Section 9.2, Mode C): the `DB_FIELD:v1` fields with
-/// `data_subject_id` and `subject_key_id` after `org_id`, so a value read under another subject's
-/// key, or under a key that replaced an erased one, fails verification instead of decrypting to
-/// wrong plaintext.
+/// `DB_FIELD_SUBJECT:v2` signed input (Section 9.2, Mode C): the `DB_FIELD:v1` fields with
+/// `data_subject_id`, `subject_key_id`, and the subject key commitment after `org_id`, so a value
+/// read under another subject's key, or under a key that replaced an erased one, fails
+/// verification, and a value opened with the wrong subject key fails the commitment check instead
+/// of decrypting to wrong plaintext. Without a commitment it is the `DB_FIELD_SUBJECT:v1` input of
+/// values written before the commitment existed.
 #[derive(Debug, Clone)]
 pub struct DbSubjectField<'a> {
     /// The field.
@@ -95,13 +104,18 @@ pub struct DbSubjectField<'a> {
     pub data_subject_id: &'a str,
     /// `data_subject_keys.subject_key_id` of the key that encrypted the value.
     pub subject_key_id: &'a str,
+    /// The subject key commitment (`DB_FIELD_SUBJECT:v2`); `None` for a `v1` value.
+    pub commitment: Option<&'a [u8]>,
 }
 
 impl DbSubjectField<'_> {
     /// Builds the canonical signed input.
     pub fn signed_input(&self) -> Result<Vec<u8>, Error> {
-        self.field
-            .build(Some((self.data_subject_id, self.subject_key_id)))
+        self.field.build(Some((
+            self.data_subject_id,
+            self.subject_key_id,
+            self.commitment,
+        )))
     }
 }
 

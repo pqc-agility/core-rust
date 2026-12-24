@@ -97,6 +97,12 @@ pub enum Reason {
     /// The data subject was erased for this key label (tombstone); new subject keys are refused
     /// until the application reinstates the identifier.
     SubjectErased,
+    /// A Mode C value was opened with a subject key other than the one that wrote it (its
+    /// signed commitment does not match); nothing was decrypted.
+    SubjectKeyMismatch,
+    /// A Mode C value written before the subject key commitment (`DB_FIELD_SUBJECT:v1`), refused
+    /// because the deployment no longer accepts such values.
+    SubjectValueUncommitted,
 }
 
 impl Reason {
@@ -129,6 +135,8 @@ impl Reason {
             Self::PolicyNotSupported => "policy_not_supported",
             Self::IoFailed => "io_failed",
             Self::SubjectErased => "subject_erased",
+            Self::SubjectKeyMismatch => "subject_key_mismatch",
+            Self::SubjectValueUncommitted => "subject_value_uncommitted",
         }
     }
 }
@@ -293,6 +301,45 @@ pub enum EncryptionMode {
 /// A Mode C value whose signature has verified (see [`CryptoCore::verify_subject_field`]).
 pub struct VerifiedSubjectField {
     parts: Parts,
+    /// The signed subject key commitment of a `DB_FIELD_SUBJECT:v2` value; `None` for `v1`.
+    commitment: Option<Vec<u8>>,
+    data_subject_id: String,
+    subject_key_id: String,
+}
+
+impl VerifiedSubjectField {
+    /// Whether the value carries a subject key commitment (`DB_FIELD_SUBJECT:v2`), so a wrong
+    /// subject key is refused before decryption. `v1` values (written before the commitment
+    /// existed) are upgraded by rotation.
+    pub fn is_committed(&self) -> bool {
+        self.commitment.is_some()
+    }
+}
+
+/// Length of the subject key commitment at the start of a `DB_FIELD_SUBJECT:v2` stored value.
+pub const SUBJECT_KEY_COMMITMENT_LEN: usize = 32;
+
+/// The nonce of the subject key commitment: the first `iv_len(cipher)` bytes of
+/// SHA-256 over the canonical encoding of `PQCA-SUBJECT-KEY-COMMIT:v1`, `data_subject_id`, and
+/// `subject_key_id`. Random value IVs meet it with negligible probability.
+fn commitment_nonce(cipher: &str, subject: SubjectKeyRef<'_>) -> CoreResult<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let input = crate::encoding::canonical(&[
+        crate::encoding::Field::Utf8("PQCA-SUBJECT-KEY-COMMIT:v1"),
+        crate::encoding::Field::Uuid(subject.data_subject_id),
+        crate::encoding::Field::Uuid(subject.subject_key_id),
+    ])?;
+    let digest = Sha256::digest(&input);
+    digest
+        .get(..iv_len(cipher)?)
+        .map(<[u8]>::to_vec)
+        .ok_or(CryptoError::new(Reason::AlgorithmMismatch))
+}
+
+/// Constant-time equality of two byte strings of public length.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
 impl std::fmt::Debug for VerifiedSubjectField {
@@ -301,7 +348,8 @@ impl std::fmt::Debug for VerifiedSubjectField {
     }
 }
 
-/// The data subject and subject key a Mode C value is bound to (`DB_FIELD_SUBJECT:v1`).
+/// The data subject and subject key a Mode C value is bound to (`DB_FIELD_SUBJECT:v2`, and `v1`
+/// for values written before the subject key commitment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubjectKeyRef<'a> {
     /// Surrogate data-subject identifier.
@@ -584,7 +632,32 @@ impl CryptoCore {
             iv,
             ciphertext,
         };
-        self.seal_field(keys, ctx, parts, normalized_for_index, Some(subject))
+        let commitment = self.subject_commitment(cipher, subject_key, subject)?;
+        self.seal_field(
+            keys,
+            ctx,
+            parts,
+            normalized_for_index,
+            Some((subject, &commitment)),
+        )
+    }
+
+    /// The subject key commitment: 32 zero bytes encrypted under the subject key with the field's
+    /// cipher and [`commitment_nonce`] (a key check value). It reveals nothing about the key, and
+    /// another key gives another value.
+    fn subject_commitment(
+        &self,
+        cipher: &str,
+        subject_key: &KeyHandle,
+        subject: SubjectKeyRef<'_>,
+    ) -> CoreResult<Vec<u8>> {
+        let nonce = commitment_nonce(cipher, subject)?;
+        self.encrypt_with(
+            cipher,
+            &DataKey::Borrowed(subject_key),
+            &nonce,
+            &[0u8; SUBJECT_KEY_COMMITMENT_LEN],
+        )
     }
 
     /// Opens a Mode C field: verifies `DB_FIELD:v1` first and only then obtains the subject key
@@ -605,9 +678,10 @@ impl CryptoCore {
         self.decrypt_verified_subject_field(keys, verified, &handle)
     }
 
-    /// First step of opening a Mode C field: checks the bindings and verifies `DB_FIELD_SUBJECT:v1`.
-    /// The returned token is the only way to reach [`CryptoCore::decrypt_verified_subject_field`],
-    /// so the subject key is obtained (unwrapped) only after verification.
+    /// First step of opening a Mode C field: checks the bindings and verifies
+    /// `DB_FIELD_SUBJECT:v2` (or `v1` for a value written before the subject key commitment). The
+    /// returned token is the only way to reach [`CryptoCore::decrypt_verified_subject_field`], so
+    /// the subject key is obtained (unwrapped) only after verification.
     pub fn verify_subject_field(
         &self,
         keys: &ResolvedFieldKeys,
@@ -620,19 +694,58 @@ impl CryptoCore {
         if !matches!(keys.encryption.mode, EncryptionMode::Symmetric(_)) {
             return fail(Reason::PolicyNotSupported);
         }
+        let token = |parts: Parts, commitment: Option<&[u8]>| VerifiedSubjectField {
+            parts,
+            commitment: commitment.map(<[u8]>::to_vec),
+            data_subject_id: subject.data_subject_id.to_owned(),
+            subject_key_id: subject.subject_key_id.to_owned(),
+        };
+        // v2: commitment || iv || ciphertext, with the commitment signed.
+        if let Some((commitment, rest)) = value
+            .stored_ciphertext
+            .split_at_checked(SUBJECT_KEY_COMMITMENT_LEN)
+            && let Ok(parts) = split(&keys.encryption, rest)
+        {
+            let input = field_input(
+                &value.binding,
+                ctx,
+                &parts,
+                Some((subject, Some(commitment))),
+            )?;
+            if self
+                .verify(&keys.authentication, &input, &value.signature)
+                .is_ok()
+            {
+                return Ok(token(parts, Some(commitment)));
+            }
+        }
+        // v1: iv || ciphertext, written before the commitment existed.
         let parts = split(&keys.encryption, &value.stored_ciphertext)?;
-        let input = field_input(&value.binding, ctx, &parts, Some(subject))?;
+        let input = field_input(&value.binding, ctx, &parts, Some((subject, None)))?;
         self.verify(&keys.authentication, &input, &value.signature)?;
-        Ok(VerifiedSubjectField { parts })
+        Ok(token(parts, None))
     }
 
-    /// Second step: decrypts a verified Mode C value with the subject key.
+    /// Second step: checks the subject key against the value's commitment (`v2`), then decrypts.
+    /// A wrong subject key fails with `subject_key_mismatch` and nothing is decrypted.
     pub fn decrypt_verified_subject_field(
         &self,
         keys: &ResolvedFieldKeys,
         verified: VerifiedSubjectField,
         subject_key: &KeyHandle,
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        if let Some(expected) = &verified.commitment {
+            let subject = SubjectKeyRef {
+                data_subject_id: &verified.data_subject_id,
+                subject_key_id: &verified.subject_key_id,
+            };
+            let actual = self
+                .subject_commitment(&keys.encryption.cipher, subject_key, subject)
+                .map_err(|_| CryptoError::new(Reason::SubjectKeyMismatch))?;
+            if !ct_eq(&actual, expected) {
+                return fail(Reason::SubjectKeyMismatch);
+            }
+        }
         self.decrypt_with(
             &keys.encryption.cipher,
             &DataKey::Borrowed(subject_key),
@@ -647,9 +760,14 @@ impl CryptoCore {
         ctx: &FieldContext,
         parts: Parts,
         normalized_for_index: Option<&str>,
-        subject: Option<SubjectKeyRef<'_>>,
+        subject: Option<(SubjectKeyRef<'_>, &[u8])>,
     ) -> CoreResult<ProtectedValue> {
-        let input = field_input(&keys.encryption.binding, ctx, &parts, subject)?;
+        let input = field_input(
+            &keys.encryption.binding,
+            ctx,
+            &parts,
+            subject.map(|(s, c)| (s, Some(c))),
+        )?;
         let signature = self.authenticate(&keys.authentication, &input)?;
         let blind_index = match normalized_for_index {
             Some(normalized) => {
@@ -664,7 +782,10 @@ impl CryptoCore {
         };
         Ok(ProtectedValue {
             binding: keys.encryption.binding.clone(),
-            stored_ciphertext: parts.stored(),
+            stored_ciphertext: match subject {
+                Some((_, commitment)) => [commitment, &parts.stored()].concat(),
+                None => parts.stored(),
+            },
             signature,
             blind_index,
             row_version: ctx.row_version,
@@ -1182,7 +1303,7 @@ fn field_input(
     binding: &Binding,
     ctx: &FieldContext,
     parts: &Parts,
-    subject: Option<SubjectKeyRef<'_>>,
+    subject: Option<(SubjectKeyRef<'_>, Option<&[u8]>)>,
 ) -> CoreResult<Vec<u8>> {
     crate::limits::check_field_context(ctx)?;
     let field = DbField {
@@ -1195,10 +1316,11 @@ fn field_input(
     };
     Ok(match subject {
         None => field.signed_input()?,
-        Some(r) => DbSubjectField {
+        Some((r, commitment)) => DbSubjectField {
             field,
             data_subject_id: r.data_subject_id,
             subject_key_id: r.subject_key_id,
+            commitment,
         }
         .signed_input()?,
     })

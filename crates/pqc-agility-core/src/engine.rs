@@ -1018,6 +1018,7 @@ pub struct AsyncEngine {
     cache_ttl_ms: u64,
     wire_cache: WireCache,
     events: Arc<dyn EventSink>,
+    accept_uncommitted_subject_values: bool,
 }
 
 /// `ICryptoAgilityEngine`, blocking form: the same engine driven over blocking ports (each port
@@ -1139,7 +1140,17 @@ impl AsyncEngine {
             cache_ttl_ms: ttl_ms,
             wire_cache: WireCache::new(ttl_ms),
             events: Arc::new(NoopSink),
+            accept_uncommitted_subject_values: true,
         }
+    }
+
+    /// Whether Mode C values written before the subject key commitment (`DB_FIELD_SUBJECT:v1`)
+    /// are still opened (default `true`; the default becomes `false` at 1.0). Turn it off once a
+    /// rotation has rewritten every Mode C value (rotation writes `DB_FIELD_SUBJECT:v2`); a `v1`
+    /// value then fails with `subject_value_uncommitted`.
+    pub fn with_uncommitted_subject_values(mut self, accept: bool) -> Self {
+        self.accept_uncommitted_subject_values = accept;
+        self
     }
 
     /// Records security events (failures, and changes of protection state) in `sink`
@@ -2538,6 +2549,9 @@ impl AsyncEngine {
             };
             // Verify first; only then obtain (unwrap) the subject key.
             let verified = self.core.verify_subject_field(&keys, r, ctx, value)?;
+            if !verified.is_committed() && !self.accept_uncommitted_subject_values {
+                return fail(Reason::SubjectValueUncommitted);
+            }
             let key = match source {
                 Ok(key) => key.key,
                 Err(rec) => {
@@ -2751,6 +2765,12 @@ impl Engine {
     /// See [`AsyncEngine::with_events`].
     pub fn with_events(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.inner = self.inner.with_events(sink);
+        self
+    }
+
+    /// See [`AsyncEngine::with_uncommitted_subject_values`].
+    pub fn with_uncommitted_subject_values(mut self, accept: bool) -> Self {
+        self.inner = self.inner.with_uncommitted_subject_values(accept);
         self
     }
 

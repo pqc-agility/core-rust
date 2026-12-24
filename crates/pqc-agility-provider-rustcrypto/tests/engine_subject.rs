@@ -16,12 +16,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pqc_agility_core::chain::ProviderChain;
-use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus, Reason};
+use pqc_agility_core::crypto_core::{
+    Binding, CryptoError, FieldContext, KeyStatus, ProtectedValue, Reason,
+    SUBJECT_KEY_COMMITMENT_LEN,
+};
 use pqc_agility_core::engine::{
     BlindIndexMode, Clock, Engine, FieldPolicy, SecretKeyStore, SubjectPorts,
 };
 use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
 use pqc_agility_core::provider::CryptoProvider;
+use pqc_agility_core::signed_inputs::{DbField, DbSubjectField, KeyBinding, Payload};
 use pqc_agility_core::subject::{DataSubjectKeyRepository, ErasureOutcome, LocalKeyWrapper};
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_provider_rustcrypto::RustCryptoProvider;
@@ -416,5 +420,97 @@ fn kek_is_separate_from_the_data_key() {
     assert_eq!(
         reason(t.store.provision(&t.chain, &b(3), &mode_b)),
         Reason::PolicyNotSupported
+    );
+}
+
+#[test]
+fn swapped_wrapped_key_is_refused_before_decrypting() {
+    let s = setup();
+    let e = s.engine();
+    let va = e
+        .protect_subject_field(&ctx(ROW_A), b"1990-04-01", ALICE, Some(ORG))
+        .unwrap();
+    e.protect_subject_field(&ctx(ROW_B), b"1985-01-01", BOB, Some(ORG))
+        .unwrap();
+    // Someone with write access to data_subject_keys copies Bob's wrapped key into Alice's row
+    // (same KEK, so it unwraps). The value names Alice's subject_key_id, so it verifies; the
+    // commitment check then refuses Bob's key instead of decrypting to wrong plaintext.
+    let bob = s.store.find(Some(ORG), BOB, LABEL).unwrap().unwrap();
+    assert!(
+        s.store
+            .rewrap(Some(ORG), ALICE, LABEL, 1, 1, &bob.wrapped_key)
+            .unwrap()
+    );
+    let fresh = s.engine();
+    assert_eq!(
+        reason(fresh.open_subject_field(&ctx(ROW_A), &va, ALICE)),
+        Reason::SubjectKeyMismatch
+    );
+}
+
+#[test]
+fn uncommitted_values_open_until_turned_off() {
+    let s = setup();
+    let e = s.engine();
+    let v2 = e
+        .protect_subject_field(&ctx(ROW_A), b"1990-04-01", ALICE, Some(ORG))
+        .unwrap();
+    // The same value as written before the commitment existed: iv || ciphertext, signed as
+    // DB_FIELD_SUBJECT:v1.
+    let subject_key_id = s
+        .store
+        .find(Some(ORG), ALICE, LABEL)
+        .unwrap()
+        .unwrap()
+        .subject_key_id;
+    let rest = &v2.stored_ciphertext[SUBJECT_KEY_COMMITMENT_LEN..];
+    let (iv, ciphertext) = rest.split_at(16);
+    let c = ctx(ROW_A);
+    let input = DbSubjectField {
+        field: DbField {
+            key: KeyBinding {
+                org_id: Some(ORG),
+                key_label: LABEL,
+                key_version: 1,
+            },
+            table: &c.table,
+            column: &c.column,
+            record_pk: &c.record_pk,
+            row_version: c.row_version,
+            payload: Payload {
+                kem_ciphertext: None,
+                iv,
+                ciphertext,
+            },
+        },
+        data_subject_id: ALICE,
+        subject_key_id: &subject_key_id,
+        commitment: None,
+    }
+    .signed_input()
+    .unwrap();
+    let keys = e.resolve_keys(&b(1)).unwrap();
+    let signer = keys.authentication.secret.as_ref().unwrap();
+    let v1 = ProtectedValue {
+        stored_ciphertext: rest.to_vec(),
+        signature: AwsLcProvider::new()
+            .unwrap()
+            .sign("ML-DSA-65", signer, &input, &[])
+            .unwrap(),
+        ..v2.clone()
+    };
+    assert_eq!(
+        *e.open_subject_field(&ctx(ROW_A), &v1, ALICE).unwrap(),
+        b"1990-04-01"
+    );
+    // Once every value has been rewritten, v1 values can be refused.
+    let strict = s.engine().with_uncommitted_subject_values(false);
+    assert_eq!(
+        reason(strict.open_subject_field(&ctx(ROW_A), &v1, ALICE)),
+        Reason::SubjectValueUncommitted
+    );
+    assert_eq!(
+        *strict.open_subject_field(&ctx(ROW_A), &v2, ALICE).unwrap(),
+        b"1990-04-01"
     );
 }

@@ -239,6 +239,21 @@ fn conformance_vectors() {
     let vectors = doc["vectors"].as_array().unwrap();
     let by_id = |id: &str| vectors.iter().find(|v| v["id"] == id).unwrap().clone();
     let k = key(&p, "HMAC-SHA512", doc["keys"]["ds_key"].as_str().unwrap());
+    // Subject key commitment (Mode C): 32 zero bytes under the subject key and derived nonce.
+    let sc = by_id("subject-key-commit-001");
+    let sk = key(&p, "AES-256-CTR", sc["subject_key_hex"].as_str().unwrap());
+    assert_eq!(
+        hex::encode(
+            p.encrypt(
+                "AES-256-CTR",
+                &sk,
+                &h(sc["expected"]["nonce_hex"].as_str().unwrap()),
+                &[0u8; 32]
+            )
+            .unwrap()
+        ),
+        sc["expected"]["commitment_hex"].as_str().unwrap()
+    );
     let db = by_id("db-field-001");
     let input = hv(&db["expected"]["canonical_hex"]);
     assert_eq!(

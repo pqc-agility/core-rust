@@ -215,6 +215,21 @@ fn canonical_suite_generic_runner() {
                     "{id} okm"
                 );
             }
+            "subject_key_commitment_v1" => {
+                // The nonce; the AES-256-CTR commitment is recomputed by the provider tests.
+                let input = encode(&v["nonce_fields"]);
+                assert_eq!(
+                    hex::encode(&input),
+                    exp["nonce_input_hex"].as_str().unwrap()
+                );
+                let digest = hex::encode(Sha256::digest(&input));
+                assert_eq!(digest, exp["nonce_input_sha256"].as_str().unwrap());
+                assert_eq!(
+                    digest.get(..32).unwrap(),
+                    exp["nonce_hex"].as_str().unwrap(),
+                    "{id} nonce"
+                );
+            }
             "file_object_v1" => check_file_object(&doc, v),
             "audit_chain_v1" => check_audit_chain(v),
             "jcs_details_v1" => check_jcs(v),
@@ -404,11 +419,24 @@ fn typed_db_subject_field_builder() {
         field: field.clone(),
         data_subject_id: s(f, "data_subject_id").unwrap(),
         subject_key_id: s(f, "subject_key_id").unwrap(),
+        commitment: None,
     };
     assert_eq!(
         hex::encode(input.signed_input().unwrap()),
         expected_canonical(&doc, "db-field-subject-001")
     );
+    // v2: the same field with the subject key commitment after subject_key_id.
+    let f2 = &vector(&doc, "db-field-subject-002")["fields"];
+    let commitment = bytes(f2, "key_commitment").unwrap();
+    let v2 = DbSubjectField {
+        commitment: Some(&commitment),
+        ..input.clone()
+    };
+    assert_eq!(
+        hex::encode(v2.signed_input().unwrap()),
+        expected_canonical(&doc, "db-field-subject-002")
+    );
+    assert_ne!(v2.signed_input().unwrap(), input.signed_input().unwrap());
     // Distinct from the DB_FIELD:v1 input of the same field, and the identifier must be canonical.
     assert_ne!(input.signed_input().unwrap(), field.signed_input().unwrap());
     let upper = "0190F1A2-8A00-7B11-9C22-0123456789AB";

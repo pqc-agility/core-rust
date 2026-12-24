@@ -20,12 +20,14 @@ use pqc_agility_core::composite;
 use pqc_agility_core::crypto_core::{
     AuthenticationKey, Binding, BlindIndexKey, CryptoCore, CryptoError, EncryptionKey,
     EncryptionMode, FieldContext, KeyStatus, LogContext, ProtectedValue, Reason, ResolvedFieldKeys,
+    SUBJECT_KEY_COMMITMENT_LEN, SubjectKeyRef,
 };
 use pqc_agility_core::hybrid;
 use pqc_agility_core::provider::{
     CryptoProvider, Encapsulation, GeneratedKey, IncrementalHash, KeyHandle, ProviderInfo,
     ProviderResult,
 };
+use pqc_agility_core::signed_inputs::{DbField, DbSubjectField, KeyBinding, Payload};
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_provider_rustcrypto::RustCryptoProvider;
 use zeroize::Zeroizing;
@@ -1182,5 +1184,223 @@ fn hybrid_components_held_by_different_providers() {
     assert_eq!(
         *f.core.open_field(&r, &ctx(), &v).unwrap(),
         b"split-provider hybrid"
+    );
+}
+
+// ----------------------------------------------------------------------------- Mode C key commitment
+
+const SUBJECT: &str = "0190f1a2-8a00-7b11-9c22-0123456789ab";
+const SUBJECT_KEY_ID: &str = "0190f1a2-8b00-7c11-8d22-0123456789ab";
+
+fn subject() -> SubjectKeyRef<'static> {
+    SubjectKeyRef {
+        data_subject_id: SUBJECT,
+        subject_key_id: SUBJECT_KEY_ID,
+    }
+}
+
+/// A `DB_FIELD_SUBJECT:v1` value (written before the commitment existed), MAC'd directly.
+fn v1_value(f: &Fixture, keys: &ResolvedFieldKeys, subject_key: &KeyHandle) -> ProtectedValue {
+    let iv = vec![0x24u8; 16];
+    let ciphertext = f
+        .aws
+        .encrypt("AES-256-CTR", subject_key, &iv, b"1990-04-01")
+        .unwrap();
+    let c = ctx();
+    let b = &keys.encryption.binding;
+    let input = DbSubjectField {
+        field: DbField {
+            key: KeyBinding {
+                org_id: b.org_id.as_deref(),
+                key_label: &b.key_label,
+                key_version: b.key_version,
+            },
+            table: &c.table,
+            column: &c.column,
+            record_pk: &c.record_pk,
+            row_version: c.row_version,
+            payload: Payload {
+                kem_ciphertext: None,
+                iv: &iv,
+                ciphertext: &ciphertext,
+            },
+        },
+        data_subject_id: SUBJECT,
+        subject_key_id: SUBJECT_KEY_ID,
+        commitment: None,
+    }
+    .signed_input()
+    .unwrap();
+    let mac_key = keys.authentication.secret.as_ref().unwrap();
+    ProtectedValue {
+        binding: b.clone(),
+        stored_ciphertext: [iv, ciphertext].concat(),
+        signature: f.aws.mac("HMAC-SHA512", mac_key, &input).unwrap(),
+        blind_index: None,
+        row_version: c.row_version,
+    }
+}
+
+#[test]
+fn subject_key_commitment_refuses_a_wrong_key_before_decrypting() {
+    let f = Fixture::new();
+    let (writer, reader) = f.keys(1, "HMAC-SHA512", None);
+    let key = f.aws.generate_key("AES-256-CTR").unwrap().handle;
+    let other = f.aws.generate_key("AES-256-CTR").unwrap().handle;
+    let v = f
+        .core
+        .protect_subject_field(&writer, &key, subject(), &ctx(), b"1990-04-01", None)
+        .unwrap();
+    // commitment || iv || ciphertext
+    assert_eq!(
+        v.stored_ciphertext.len(),
+        SUBJECT_KEY_COMMITMENT_LEN + 16 + b"1990-04-01".len()
+    );
+    let verified = f
+        .core
+        .verify_subject_field(&reader, subject(), &ctx(), &v)
+        .unwrap();
+    assert!(verified.is_committed());
+    assert_eq!(
+        *f.core
+            .decrypt_verified_subject_field(&reader, verified, &key)
+            .unwrap(),
+        b"1990-04-01"
+    );
+    // The right subject and key id, the wrong key (a swapped wrapped-key row): refused, and the
+    // spy provider shows nothing was decrypted.
+    let verified = f
+        .core
+        .verify_subject_field(&reader, subject(), &ctx(), &v)
+        .unwrap();
+    let before = f.counts().0;
+    assert_eq!(
+        reason(
+            f.core
+                .decrypt_verified_subject_field(&reader, verified, &other)
+        ),
+        Reason::SubjectKeyMismatch
+    );
+    assert_eq!(f.counts().0, before, "no decryption with the wrong key");
+    // A key of another algorithm is refused the same way.
+    let hmac = f.aws.generate_key("HMAC-SHA512").unwrap().handle;
+    let verified = f
+        .core
+        .verify_subject_field(&reader, subject(), &ctx(), &v)
+        .unwrap();
+    assert_eq!(
+        reason(
+            f.core
+                .decrypt_verified_subject_field(&reader, verified, &hmac)
+        ),
+        Reason::SubjectKeyMismatch
+    );
+}
+
+#[test]
+fn subject_key_commitment_cannot_be_stripped_or_altered() {
+    let f = Fixture::new();
+    let (writer, reader) = f.keys(1, "HMAC-SHA512", None);
+    let key = f.aws.generate_key("AES-256-CTR").unwrap().handle;
+    let v = f
+        .core
+        .protect_subject_field(&writer, &key, subject(), &ctx(), b"1990-04-01", None)
+        .unwrap();
+    // Relabelled as a v1 value (commitment removed, same MAC): the v1 input differs, so it fails.
+    let stripped = ProtectedValue {
+        stored_ciphertext: v.stored_ciphertext[SUBJECT_KEY_COMMITMENT_LEN..].to_vec(),
+        ..v.clone()
+    };
+    assert!(
+        f.core
+            .verify_subject_field(&reader, subject(), &ctx(), &stripped)
+            .is_err()
+    );
+    // An altered commitment fails verification.
+    let mut altered = v.clone();
+    altered.stored_ciphertext[0] ^= 1;
+    assert!(
+        f.core
+            .verify_subject_field(&reader, subject(), &ctx(), &altered)
+            .is_err()
+    );
+    // Another subject key id: fails verification.
+    let other = SubjectKeyRef {
+        data_subject_id: SUBJECT,
+        subject_key_id: "0190f1a2-8b00-7c11-8d22-0000000000ff",
+    };
+    assert!(
+        f.core
+            .verify_subject_field(&reader, other, &ctx(), &v)
+            .is_err()
+    );
+}
+
+#[test]
+fn subject_values_without_a_commitment_still_open() {
+    let f = Fixture::new();
+    let (_, reader) = f.keys(1, "HMAC-SHA512", None);
+    let key = f.aws.generate_key("AES-256-CTR").unwrap().handle;
+    let v1 = v1_value(&f, &reader, &key);
+    let verified = f
+        .core
+        .verify_subject_field(&reader, subject(), &ctx(), &v1)
+        .unwrap();
+    assert!(!verified.is_committed());
+    assert_eq!(
+        *f.core
+            .decrypt_verified_subject_field(&reader, verified, &key)
+            .unwrap(),
+        b"1990-04-01"
+    );
+    // A v1 value with a 32-byte-or-longer ciphertext is not mistaken for v2 either.
+    let iv = vec![0x24u8; 16];
+    let long = vec![0x41u8; 64];
+    let mut lv = v1_value(&f, &reader, &key);
+    let ct = f.aws.encrypt("AES-256-CTR", &key, &iv, &long).unwrap();
+    let c = ctx();
+    let b = &reader.encryption.binding;
+    let input = DbSubjectField {
+        field: DbField {
+            key: KeyBinding {
+                org_id: b.org_id.as_deref(),
+                key_label: &b.key_label,
+                key_version: b.key_version,
+            },
+            table: &c.table,
+            column: &c.column,
+            record_pk: &c.record_pk,
+            row_version: c.row_version,
+            payload: Payload {
+                kem_ciphertext: None,
+                iv: &iv,
+                ciphertext: &ct,
+            },
+        },
+        data_subject_id: SUBJECT,
+        subject_key_id: SUBJECT_KEY_ID,
+        commitment: None,
+    }
+    .signed_input()
+    .unwrap();
+    lv.stored_ciphertext = [iv, ct].concat();
+    lv.signature = f
+        .aws
+        .mac(
+            "HMAC-SHA512",
+            reader.authentication.secret.as_ref().unwrap(),
+            &input,
+        )
+        .unwrap();
+    let verified = f
+        .core
+        .verify_subject_field(&reader, subject(), &ctx(), &lv)
+        .unwrap();
+    assert!(!verified.is_committed());
+    assert_eq!(
+        *f.core
+            .decrypt_verified_subject_field(&reader, verified, &key)
+            .unwrap(),
+        long
     );
 }
