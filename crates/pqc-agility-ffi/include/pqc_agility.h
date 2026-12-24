@@ -12,7 +12,8 @@
  *     evaluate_policy, verify_audit_chain, export_cbom, register_counterparty,
  *     set_counterparty_status, import_counterparty_keys, upsert_wire_channel_policy; rotation
  *     jobs: plan_rotation, approve_rotation, start_rotation, cancel_rotation, record_checks,
- *     complete_validation, cut_over
+ *     complete_validation, cut_over; signed audit checkpoints: write_checkpoint, checkpoints,
+ *     generate_checkpoint_key
  *   - erasure (the erasure operator's database user): set_retention, record_trigger,
  *     release_retention, set_legal_hold, release_legal_hold, request_erasure, process_due,
  *     cancel_request, reinstate

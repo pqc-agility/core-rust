@@ -156,6 +156,9 @@ pub mod operations {
         "assign_profile",
         "evaluate_policy",
         "verify_audit_chain",
+        "write_checkpoint",
+        "checkpoints",
+        "generate_checkpoint_key",
         "export_cbom",
         "register_counterparty",
         "set_counterparty_status",
@@ -629,6 +632,7 @@ impl EngineHandle {
 /// The provisioning handle (provisioning or policy administration credential).
 pub struct ProvisioningHandle {
     inner: pqca::Provisioning,
+    checkpoints: pqca::AuditCheckpoints,
 }
 
 impl std::fmt::Debug for ProvisioningHandle {
@@ -676,6 +680,7 @@ impl ProvisioningHandle {
     /// inventory window.
     pub fn open(config_json: &str) -> FfiResult<Self> {
         Ok(Self {
+            checkpoints: pqca::AuditCheckpoints::from_config(config_json)?,
             inner: pqca::Provisioning::from_config(config_json)?,
         })
     }
@@ -837,9 +842,38 @@ impl ProvisioningHandle {
                 both!(self, p => p.export_cbom(options))?
             }
             "verify_audit_chain" => {
-                let n = both!(self, p => p.verify_audit_chain())?;
-                json!({ "events": n }).to_string()
+                // Checkpoints to check: the copies the caller kept outside the database, and
+                // optionally the stored rows; signatures under the configured trusted keys.
+                let mut list = Vec::new();
+                if let Some(given) = req.get("checkpoints").filter(|v| !v.is_null()) {
+                    for c in given
+                        .as_array()
+                        .ok_or_else(|| FfiError::request("checkpoints must be a list"))?
+                    {
+                        list.push(
+                            pqca::checkpoint::AuditCheckpoint::from_json(c)
+                                .map_err(FfiError::request)?,
+                        );
+                    }
+                }
+                if bool_field(&req, "include_stored", false)? {
+                    list.extend(both!(self, p => p.checkpoints())?);
+                }
+                let n = both!(self, p => p.verify_audit_chain_with(&list, self.checkpoints.trusted_keys()))?;
+                json!({ "events": n, "checkpoints_checked": list.len() }).to_string()
             }
+            "write_checkpoint" => {
+                let signer = self.checkpoints.signer()?;
+                both!(self, p => p.write_checkpoint(signer.as_ref()))?
+                    .to_json()
+                    .to_string()
+            }
+            "checkpoints" => {
+                let list = both!(self, p => p.checkpoints())?;
+                json!({ "checkpoints": list.iter().map(pqca::checkpoint::AuditCheckpoint::to_json).collect::<Vec<_>>() })
+                    .to_string()
+            }
+            "generate_checkpoint_key" => self.checkpoints.generate_key()?.to_string(),
             other => match rotation::provisioning_call(&self.inner, other, &req)? {
                 Some(out) => out,
                 None => return Err(unknown_operation(other)),

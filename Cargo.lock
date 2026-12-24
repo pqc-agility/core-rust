@@ -1484,6 +1484,7 @@ dependencies = [
 name = "pqc-agility"
 version = "0.1.0-beta.4"
 dependencies = [
+ "base64 0.22.1",
  "pqc-agility-core",
  "pqc-agility-keywrap-awskms",
  "pqc-agility-keywrap-transit",
@@ -1494,6 +1495,7 @@ dependencies = [
  "pqc-agility-store-mysql",
  "pqc-agility-store-postgres",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

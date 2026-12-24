@@ -23,6 +23,8 @@ pqc-agility-secrets-vault = { path = "../pqc-agility-secrets-vault", version = "
 pqc-agility-store-mysql = { path = "../pqc-agility-store-mysql", version = "=0.1.0-beta.4" }
 pqc-agility-store-postgres = { path = "../pqc-agility-store-postgres", version = "=0.1.0-beta.4" }
 serde_json = "1"
+base64 = "0.22"
+zeroize = "1"
 
 [lints]
 workspace = true

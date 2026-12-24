@@ -56,43 +56,12 @@ impl std::fmt::Debug for AwsSecretsStore {
 fn store_err(e: &AwsError) -> StoreError {
     let kind = match e {
         AwsError::Config(_) => StoreErrorKind::InvalidInput,
-        AwsError::Refused(t) => refused_kind(t),
+        AwsError::Refused(t) => StoreErrorKind::from_aws_error_type(t),
         AwsError::Credentials | AwsError::Unavailable | AwsError::Malformed => {
             StoreErrorKind::Unavailable
         }
     };
     StoreError::new(kind, format!("secrets store: {e}"))
-}
-
-/// The kind for an AWS error type (or an HTTP status the client reported instead).
-fn refused_kind(t: &str) -> StoreErrorKind {
-    if let Ok(status) = t.parse::<u16>() {
-        return StoreErrorKind::from_http_status(status);
-    }
-    if t.starts_with("AccessDenied")
-        || matches!(
-            t,
-            "UnrecognizedClientException" | "InvalidSignatureException" | "ExpiredTokenException"
-        )
-    {
-        StoreErrorKind::Refused
-    } else if t.starts_with("Throttling")
-        || t.contains("LimitExceeded")
-        || t == "TooManyRequestsException"
-    {
-        StoreErrorKind::Busy
-    } else if matches!(t, "ResourceExistsException" | "PreconditionNotMetException") {
-        StoreErrorKind::Conflict
-    } else if t.starts_with("InvalidParameter")
-        || matches!(
-            t,
-            "ValidationException" | "InvalidRequestException" | "MalformedPolicyDocumentException"
-        )
-    {
-        StoreErrorKind::InvalidInput
-    } else {
-        StoreErrorKind::Unavailable
-    }
 }
 
 /// Secret-name characters Secrets Manager accepts.

@@ -247,6 +247,9 @@ impl StoreErrorKind {
             "23502" | "23514" => Self::InvalidInput,
             "42501" | "28000" | "28P01" => Self::Refused,
             "55P03" | "57014" => Self::Busy,
+            // Statement completion unknown: it may have committed, so an immediate retry could
+            // apply it twice.
+            "40003" => Self::Unavailable,
             _ => match class {
                 "22" | "23" | "42" => Self::InvalidInput,
                 "28" => Self::Refused,
@@ -259,15 +262,52 @@ impl StoreErrorKind {
     }
 
     /// The kind for an HTTP status from a store's API (secrets stores, KMS, cloud databases):
-    /// 400 and 422 the request, 401 and 403 the credentials, 409 and 412 a concurrent change,
-    /// 429 rate limiting, anything else the store.
+    /// 400 and 422 the request, 401 and 403 the credentials, 404 a key, mount, or path from the
+    /// configuration that does not exist (a configuration error, not an outage), 409 and 412 a
+    /// concurrent change, 429 rate limiting, anything else the store.
     pub fn from_http_status(status: u16) -> Self {
         match status {
             400 | 413 | 414 | 422 => Self::InvalidInput,
-            401 | 403 => Self::Refused,
+            401 | 403 | 404 => Self::Refused,
             409 | 412 => Self::Conflict,
             429 => Self::Busy,
             _ => Self::Unavailable,
+        }
+    }
+
+    /// The kind for an AWS error type (`__type`, e.g. `AccessDeniedException`), or an HTTP status
+    /// an AWS client reported instead (contracts Section 6.1).
+    pub fn from_aws_error_type(t: &str) -> Self {
+        if let Ok(status) = t.parse::<u16>() {
+            return Self::from_http_status(status);
+        }
+        if t.starts_with("AccessDenied")
+            || matches!(
+                t,
+                "UnrecognizedClientException"
+                    | "InvalidSignatureException"
+                    | "ExpiredTokenException"
+            )
+        {
+            Self::Refused
+        } else if t.starts_with("Throttling")
+            || t.contains("LimitExceeded")
+            || t == "TooManyRequestsException"
+        {
+            Self::Busy
+        } else if matches!(t, "ResourceExistsException" | "PreconditionNotMetException") {
+            Self::Conflict
+        } else if t.starts_with("InvalidParameter")
+            || matches!(
+                t,
+                "ValidationException"
+                    | "InvalidRequestException"
+                    | "MalformedPolicyDocumentException"
+            )
+        {
+            Self::InvalidInput
+        } else {
+            Self::Unavailable
         }
     }
 }
@@ -3296,6 +3336,8 @@ mod store_error_kinds {
         assert_eq!(k("23505"), Some(StoreErrorKind::Conflict));
         assert_eq!(k("40001"), Some(StoreErrorKind::Conflict));
         assert_eq!(k("40P01"), Some(StoreErrorKind::Conflict));
+        assert_eq!(k("40002"), Some(StoreErrorKind::Conflict));
+        assert_eq!(k("40003"), Some(StoreErrorKind::Unavailable));
         assert_eq!(k("42501"), Some(StoreErrorKind::Refused));
         assert_eq!(k("28P01"), Some(StoreErrorKind::Refused));
         assert_eq!(k("55P03"), Some(StoreErrorKind::Busy));
@@ -3311,6 +3353,7 @@ mod store_error_kinds {
         let k = StoreErrorKind::from_http_status;
         assert_eq!(k(400), StoreErrorKind::InvalidInput);
         assert_eq!(k(403), StoreErrorKind::Refused);
+        assert_eq!(k(404), StoreErrorKind::Refused);
         assert_eq!(k(409), StoreErrorKind::Conflict);
         assert_eq!(k(429), StoreErrorKind::Busy);
         assert_eq!(k(503), StoreErrorKind::Unavailable);

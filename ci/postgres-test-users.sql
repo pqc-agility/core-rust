@@ -21,3 +21,7 @@ GRANT SELECT, INSERT, DELETE ON security_keys_dev.dev_secret_store TO pqca_prov;
 CREATE USER pqca_tamper PASSWORD 'tamper-test-only';
 GRANT USAGE ON SCHEMA security_keys TO pqca_tamper;
 GRANT SELECT, UPDATE ON security_keys.key_lifecycle_audit_log TO pqca_tamper;
+-- ... and the rights to rebuild the chain (move the head) and delete checkpoint rows, to prove that
+-- signed checkpoints detect a rebuilt chain.
+GRANT SELECT, UPDATE ON security_keys.audit_chain_head TO pqca_tamper;
+GRANT SELECT, DELETE ON security_keys.audit_checkpoints TO pqca_tamper;

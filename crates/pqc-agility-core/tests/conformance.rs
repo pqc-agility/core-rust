@@ -161,6 +161,53 @@ fn key(doc: &Value, name: &str) -> Vec<u8> {
 
 // ----------------------------------------------------------------------------- generic runner
 
+/// The generic encoding of the fields, and `AuditCheckpoint::signed_input`, give the expected bytes.
+fn check_audit_checkpoint(v: &Value) {
+    use pqc_agility_core::checkpoint::AuditCheckpoint;
+    let id = v["id"].as_str().unwrap();
+    let exp = &v["expected"];
+    let c = encode(&v["fields"]);
+    assert_eq!(
+        hex::encode(&c),
+        exp["canonical_hex"].as_str().unwrap(),
+        "{id}"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(&c)),
+        exp["canonical_sha256"].as_str().unwrap()
+    );
+    let field = |name: &str| {
+        v["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap()["value"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let n = |name: &str| field(name).unwrap().parse::<u64>().unwrap();
+    let cp = AuditCheckpoint {
+        checkpoint_id: field("checkpoint_id").unwrap(),
+        chain_name: field("chain_name").unwrap(),
+        event_count: n("event_count"),
+        last_row_hash: hex::decode(field("last_row_hash").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        last_audit_event_id: field("last_audit_event_id"),
+        created_epoch_ms: n("created_epoch_ms"),
+        signature_algorithm: field("signature_algorithm").unwrap(),
+        signer_key_id: field("signer_key_id").unwrap(),
+        signature: Vec::new(),
+    };
+    assert_eq!(
+        hex::encode(cp.signed_input().unwrap()),
+        exp["canonical_hex"].as_str().unwrap(),
+        "{id} signed_input"
+    );
+}
+
 #[test]
 fn canonical_suite_generic_runner() {
     let doc = load("canonical-v1.json");
@@ -230,6 +277,7 @@ fn canonical_suite_generic_runner() {
                     "{id} nonce"
                 );
             }
+            "audit_checkpoint_v1" => check_audit_checkpoint(v),
             "file_object_v1" => check_file_object(&doc, v),
             "audit_chain_v1" => check_audit_chain(v),
             "jcs_details_v1" => check_jcs(v),

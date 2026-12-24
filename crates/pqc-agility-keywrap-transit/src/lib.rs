@@ -28,8 +28,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::chain::{ProviderChain, Resolution};
+use pqc_agility_core::checkpoint::{CHECKPOINT_ALGORITHM, CheckpointSigner};
 use pqc_agility_core::crypto_core::{CoreResult, CryptoError, Reason};
 use pqc_agility_core::encoding::{Field, canonical};
+use pqc_agility_core::engine::StoreError;
 use pqc_agility_core::provider::KeyHandle;
 use pqc_agility_core::subject::{KekBinding, KeyWrapper};
 use pqc_agility_vault_client::{Method, Response, VaultClient, valid_segment};
@@ -219,6 +221,132 @@ impl KeyWrapper for TransitKeyWrapper {
             Resolution::Composed { .. } => return Err(CryptoError::new(Reason::AlgorithmMismatch)),
         };
         Ok(provider.import_key(key_algorithm, &material)?)
+    }
+}
+
+// ----------------------------------------------------------------------------- checkpoint signer
+
+/// The Transit key type of checkpoint keys (OpenBao 2.7.0 or later).
+pub const CHECKPOINT_KEY_TYPE: &str = "mldsa-65";
+
+const UNSUPPORTED: &str = "the Transit key must be of type mldsa-65, which needs OpenBao 2.7.0 or later; \
+     HashiCorp Vault offers ML-DSA only in Vault Enterprise (key type ml-dsa), which this adapter does not support";
+
+/// Signs audit checkpoints (`AUDIT_CHECKPOINT:v1`) with an ML-DSA-65 key held in OpenBao Transit,
+/// so the private key never leaves OpenBao. The token needs only `update` on
+/// `{mount}/sign/{key}` and `read` on `{mount}/keys/{key}` (for the public key).
+///
+/// The key version is fixed when the signer is created (the latest version), so every
+/// checkpoint it writes names the same `signer_key_id`: `{mount}/{key}:v{version}`. After
+/// rotating the Transit key, create a new signer and add its public key to the verifier's
+/// trusted keys.
+pub struct TransitCheckpointSigner {
+    client: VaultClient,
+    sign_path: String,
+    version: u64,
+    key_id: String,
+    public_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for TransitCheckpointSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransitCheckpointSigner")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TransitCheckpointSigner {
+    /// Reads the key `{mount}/{key}` (`key_ref`), checks its type, and fixes its latest version.
+    pub fn new(
+        config: &TransitConfig,
+        token: Arc<dyn TokenSource>,
+        key_ref: &str,
+    ) -> Result<Self, TransitError> {
+        let (mount, key) = key_ref
+            .rsplit_once('/')
+            .ok_or(TransitError::Config("key_ref must be {mount}/{key}"))?;
+        if !valid_segment(key) || !mount.split('/').all(valid_segment) {
+            return Err(TransitError::Config("key_ref has invalid characters"));
+        }
+        let client = VaultClient::new(config, token, "pqc-agility-keywrap-transit")?;
+        let data = match client.request(Method::Get, &format!("{mount}/keys/{key}"), None)? {
+            Response::Ok(json) => json.get("data").cloned().ok_or(TransitError::Malformed)?,
+            Response::NotFound => return Err(TransitError::Refused(404)),
+            Response::Rejected(status) => return Err(TransitError::Refused(status)),
+        };
+        if data.get("type").and_then(serde_json::Value::as_str) != Some(CHECKPOINT_KEY_TYPE) {
+            return Err(TransitError::Config(UNSUPPORTED));
+        }
+        let version = data
+            .get("latest_version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(TransitError::Malformed)?;
+        let public_key = data
+            .get("keys")
+            .and_then(|k| k.get(version.to_string()))
+            .and_then(|v| v.get("public_key"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| B64.decode(s).ok())
+            .ok_or(TransitError::Malformed)?;
+        if public_key.len() != 1952 {
+            return Err(TransitError::Malformed);
+        }
+        Ok(Self {
+            client,
+            sign_path: format!("{mount}/sign/{key}"),
+            version,
+            key_id: format!("{mount}/{key}:v{version}"),
+            public_key,
+        })
+    }
+}
+
+fn checkpoint_error(e: TransitError) -> StoreError {
+    match e {
+        TransitError::Config(m) => StoreError::invalid_input(m),
+        TransitError::Refused(s) => StoreError::new(
+            pqc_agility_core::engine::StoreErrorKind::from_http_status(s),
+            format!("Transit refused the checkpoint signature (HTTP {s})"),
+        ),
+        other => StoreError::unavailable(other.to_string()),
+    }
+}
+
+impl CheckpointSigner for TransitCheckpointSigner {
+    fn algorithm(&self) -> &str {
+        CHECKPOINT_ALGORITHM
+    }
+
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    fn public_key(&self) -> Result<Vec<u8>, StoreError> {
+        Ok(self.public_key.clone())
+    }
+
+    fn sign(&self, input: &[u8]) -> Result<Vec<u8>, StoreError> {
+        let body = serde_json::json!({ "input": B64.encode(input), "key_version": self.version });
+        let signature = match self
+            .client
+            .request(Method::Post, &self.sign_path, Some(&body))
+            .map_err(|e| checkpoint_error(e.into()))?
+        {
+            Response::Ok(json) => json
+                .get("data")
+                .and_then(|d| d.get("signature"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| checkpoint_error(TransitError::Malformed))?,
+            Response::NotFound => return Err(checkpoint_error(TransitError::Refused(404))),
+            Response::Rejected(s) => return Err(checkpoint_error(TransitError::Refused(s))),
+        };
+        let prefix = format!("vault:v{}:", self.version);
+        signature
+            .strip_prefix(&prefix)
+            .and_then(|s| B64.decode(s).ok())
+            .ok_or_else(|| checkpoint_error(TransitError::Malformed))
     }
 }
 

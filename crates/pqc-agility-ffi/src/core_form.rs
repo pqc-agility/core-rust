@@ -63,8 +63,8 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
-    CryptoSettings, FfiError, FfiResult, binding_json, cfg, field_context, key_status, only_keys,
-    opt_str, opt_u32, parse, str_field, u32_field, wipe_json,
+    CryptoSettings, FfiError, FfiResult, binding_json, bool_field, cfg, field_context, key_status,
+    only_keys, opt_str, opt_u32, parse, str_field, u32_field, wipe_json,
 };
 
 /// The provider serving an algorithm, or the two serving a post-quantum hybrid or composite.
@@ -147,6 +147,8 @@ pub struct CoreHandle {
     field_keys: Mutex<HashMap<String, KeySet>>,
     verified: Mutex<Verified>,
     files: Mutex<HashMap<String, FileState>>,
+    /// `subject_values.accept_v1`: whether Mode C values without a key commitment still open.
+    accept_v1_subject_values: bool,
 }
 
 impl std::fmt::Debug for CoreHandle {
@@ -331,9 +333,14 @@ impl CoreHandle {
                 "secrets",
                 "key_wrapping",
                 "cache",
+                "subject_values",
+                "audit_checkpoints",
                 "provisioning",
             ],
         )?;
+        let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
+        only_keys(&subject_values, "subject_values", &["accept_v1"])?;
+        let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
         if c.get("config_version").and_then(Value::as_u64) != Some(1) {
             return Err(FfiError::config("config_version must be 1"));
         }
@@ -361,6 +368,7 @@ impl CoreHandle {
             field_keys: Mutex::new(HashMap::new()),
             verified: Mutex::new(Verified::default()),
             files: Mutex::new(HashMap::new()),
+            accept_v1_subject_values,
         })
     }
 
@@ -1040,6 +1048,15 @@ impl CoreHandle {
                     &field_context(req)?,
                     &value_from_json(req)?,
                 )?;
+                // As in the engine: with accept_v1 false, a value without the key commitment is
+                // refused here, so no host can decrypt it with a swapped subject key.
+                if !verified.is_committed() && !self.accept_v1_subject_values {
+                    return Err(FfiError {
+                        reason: "subject_value_uncommitted".into(),
+                        message: "value without a subject key commitment (subject_values.accept_v1 is false)".into(),
+                        correlation_id: None,
+                    });
+                }
                 let id = self.new_id()?;
                 let mut v = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
                 while v.order.len() >= MAX_VERIFIED {
@@ -1825,6 +1842,89 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// `subject_values.accept_v1 = false` is enforced here too, not only in the engine: a value
+    /// written before the key commitment (DB_FIELD_SUBJECT:v1) never yields a verified_id.
+    #[test]
+    fn uncommitted_subject_values_follow_accept_v1() {
+        use pqc_agility_core::crypto_core::SUBJECT_KEY_COMMITMENT_LEN;
+        use pqc_agility_core::signed_inputs::{DbField, DbSubjectField, KeyBinding, Payload};
+        let strict = r#"{"config_version": 1, "profile": "development", "io": "native",
+                        "subject_values": {"accept_v1": false}}"#;
+        for (config, accepted) in [(CONFIG, true), (strict, false)] {
+            let core = CoreHandle::open(config).unwrap();
+            let keys = mode_a(&core, "active");
+            let mac_key = b64d(&keys["authentication"]["secret_b64"]);
+            let purpose = keys_id(&core, &keys);
+            let (subject_key, _) = material(&core, "AES-256-CTR");
+            let (ds, sk) = (
+                "0190f1a2-0000-7000-8000-0000000000d4",
+                "0190f1a2-0000-7000-8000-0000000000d5",
+            );
+            let subject = json!({"data_subject_id": ds, "subject_key_id": sk});
+            let v2 = call(
+                &core,
+                "protect_subject_field",
+                &with(
+                    with(field(&purpose), subject.clone()),
+                    json!({"subject_key_b64": b64(&subject_key), "plaintext_b64": b64(b"diagnosis")}),
+                ),
+            )
+            .unwrap();
+            // The same value as written before the commitment: iv || ciphertext, signed as v1.
+            let stored = b64d(&v2["ciphertext_b64"]);
+            let rest = &stored[SUBJECT_KEY_COMMITMENT_LEN..];
+            let (iv, ciphertext) = rest.split_at(16);
+            let record_pk = vec!["0190f1a2-0000-7000-8000-000000000001".to_owned()];
+            let input = DbSubjectField {
+                field: DbField {
+                    key: KeyBinding {
+                        org_id: Some("0190f1a2-0000-7000-8000-00000000000a"),
+                        key_label: "patients",
+                        key_version: 1,
+                    },
+                    table: "patients",
+                    column: "mrn",
+                    record_pk: &record_pk,
+                    row_version: None,
+                    payload: Payload {
+                        kem_ciphertext: None,
+                        iv,
+                        ciphertext,
+                    },
+                },
+                data_subject_id: ds,
+                subject_key_id: sk,
+                commitment: None,
+            }
+            .signed_input()
+            .unwrap();
+            let Resolution::Direct(i) = core.chain.resolve("HMAC-SHA512").unwrap() else {
+                panic!("HMAC is served directly");
+            };
+            let p = core.chain.provider(i).unwrap();
+            let mac = p
+                .mac(
+                    "HMAC-SHA512",
+                    &p.import_key("HMAC-SHA512", &mac_key).unwrap(),
+                    &input,
+                )
+                .unwrap();
+            let mut v1 = v2.clone();
+            v1["ciphertext_b64"] = json!(b64(rest));
+            v1["signature_b64"] = json!(b64(&mac));
+            let r = call(
+                &core,
+                "verify_subject_field",
+                &with(with(field(&purpose), subject), json!({"value": v1})),
+            );
+            if accepted {
+                assert_eq!(r.unwrap()["committed"], json!(false));
+            } else {
+                assert_eq!(r.unwrap_err().reason, "subject_value_uncommitted");
+            }
+        }
     }
 
     fn s(v: &Value, k: &str) -> String {

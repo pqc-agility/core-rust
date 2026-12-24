@@ -26,6 +26,7 @@
 use std::sync::Arc;
 
 use pqc_agility_core::chain::ProviderChain;
+use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner};
 use pqc_agility_core::engine::{
     FieldPolicyRepository, KeyMetadataRepository, SecretKeyStore, SecretKeyWriter, StoreError,
     SubjectPorts, SystemClock, WirePorts,
@@ -39,6 +40,10 @@ pub mod rotation;
 
 pub use pqc_agility_core;
 pub use pqc_agility_core::cbom::CbomOptions;
+pub use pqc_agility_core::checkpoint;
+
+mod checkpoints;
+pub use checkpoints::{AuditCheckpoints, generate_checkpoint_key};
 pub use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};
 pub use pqc_agility_core::engine::{
     EncryptionPublicKey, Engine, PublicKeys, RotationBatch, RotationProgress, SignaturePublicKey,
@@ -427,6 +432,7 @@ struct Deployment {
     key_wrapping: KeyWrapping,
     key_ttl_seconds: u64,
     accept_v1_subject_values: bool,
+    audit_checkpoints: Value,
     provisioning: Value,
 }
 
@@ -447,6 +453,7 @@ impl Deployment {
                 "key_wrapping",
                 "cache",
                 "subject_values",
+                "audit_checkpoints",
                 "provisioning",
             ],
         )?;
@@ -605,6 +612,8 @@ impl Deployment {
         let subject_values = c.get("subject_values").cloned().unwrap_or(Value::Null);
         only_keys(&subject_values, "subject_values", &["accept_v1"])?;
         let accept_v1_subject_values = cfg(bool_field(&subject_values, "accept_v1", true))?;
+        let audit_checkpoints = c.get("audit_checkpoints").cloned().unwrap_or(Value::Null);
+        AuditCheckpoints::check(&audit_checkpoints)?;
 
         let provisioning = c.get("provisioning").cloned().unwrap_or(Value::Null);
         only_keys(
@@ -628,6 +637,7 @@ impl Deployment {
             key_wrapping,
             key_ttl_seconds,
             accept_v1_subject_values,
+            audit_checkpoints,
             provisioning,
         })
     }
@@ -1354,6 +1364,55 @@ impl Provisioning {
         match self {
             Self::Postgres(p) => p.verify_audit_chain(),
             Self::MySql(p) => p.verify_audit_chain(),
+        }
+    }
+
+    /// Writes a signed checkpoint of the audit chain (policy administration credential;
+    /// contracts Section 4.5). Copy the result ([`AuditCheckpoint::to_json`]) outside the
+    /// database: a write-once bucket, a ticket, or a log service.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use pqc_agility::{AuditCheckpoints, Provisioning};
+    /// # fn example(provisioning: &Provisioning, config_json: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// let settings = AuditCheckpoints::from_config(config_json)?;
+    /// let checkpoint = provisioning.write_checkpoint(settings.signer()?.as_ref())?;
+    /// println!("{}", checkpoint.to_json()); // keep this copy outside the database
+    /// // Later: the chain must match every checkpoint, external copies included.
+    /// let events = provisioning.verify_audit_chain_with(&[checkpoint], settings.trusted_keys())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn write_checkpoint(
+        &self,
+        signer: &dyn CheckpointSigner,
+    ) -> ProvisioningResult<AuditCheckpoint> {
+        match self {
+            Self::Postgres(p) => p.write_checkpoint(signer),
+            Self::MySql(p) => p.write_checkpoint(signer),
+        }
+    }
+
+    /// The checkpoints stored in `audit_checkpoints`, oldest first.
+    pub fn checkpoints(&self) -> ProvisioningResult<Vec<AuditCheckpoint>> {
+        match self {
+            Self::Postgres(p) => p.checkpoints(),
+            Self::MySql(p) => p.checkpoints(),
+        }
+    }
+
+    /// [`Provisioning::verify_audit_chain`], and checks the chain against signed checkpoints
+    /// under `trusted_keys` (from configuration, never from the database): a rebuilt chain, or
+    /// removed events, fail.
+    pub fn verify_audit_chain_with(
+        &self,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &std::collections::HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<u64> {
+        match self {
+            Self::Postgres(p) => p.verify_audit_chain_with(checkpoints, trusted_keys),
+            Self::MySql(p) => p.verify_audit_chain_with(checkpoints, trusted_keys),
         }
     }
 }

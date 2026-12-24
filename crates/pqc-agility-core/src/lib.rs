@@ -33,6 +33,7 @@ pub mod audit;
 mod cache;
 pub mod cbom;
 pub mod chain;
+pub mod checkpoint;
 pub mod composite;
 pub mod credentials;
 pub mod crypto_core;

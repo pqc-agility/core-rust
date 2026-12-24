@@ -967,3 +967,162 @@ fn live_cbom_shows_the_current_keys_and_modules() {
     let full = e.policy_admin().export_cbom(all).unwrap();
     assert!(full.contains(&org) && full.contains("cbom-pod"));
 }
+
+/// The attacker's rebuild: changes `new_value` of the last event, recomputes its `row_hash`, and
+/// moves the chain head, so the hash chain alone still verifies. Returns the old
+/// (`new_value`, `row_hash`) for the restore.
+fn rebuild_last_event(
+    c: &mut postgres::Client,
+    new_value: Option<&str>,
+) -> (Option<String>, String) {
+    use pqc_agility_core::audit::{AuditEvent, canonical_details_from_str};
+    let r = c
+        .query_one(
+            "SELECT l.audit_event_id::text, l.event_type, l.org_id::text, l.key_label, l.key_version, l.target_table, \
+             l.target_id::text, l.old_value, l.new_value, l.request_ref, l.details_json::text, l.actor_sm_memb_id::text, \
+             l.event_datetime_epoch, l.prev_row_hash::text, l.row_hash::text FROM security_keys.key_lifecycle_audit_log l \
+             JOIN security_keys.audit_chain_head h ON h.last_row_hash = l.row_hash",
+            &[],
+        )
+        .unwrap();
+    let f: Vec<Option<String>> = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]
+        .iter()
+        .map(|&i| r.get::<_, Option<String>>(i))
+        .collect();
+    let s = |i: usize| {
+        f[[1, 2, 3, 5, 6, 7, 8, 9, 10, 11]
+            .iter()
+            .position(|&x| x == i)
+            .unwrap()]
+        .as_deref()
+    };
+    let id: String = r.get(0);
+    let details = s(10).map(|d| canonical_details_from_str(d).unwrap());
+    let prev = pqc_agility_core::provisioning::unhex32(&r.get::<_, String>(13)).unwrap();
+    let event = AuditEvent {
+        audit_event_id: &id,
+        event_type: s(1).unwrap(),
+        org_id: s(2),
+        key_label: s(3),
+        key_version: r
+            .get::<_, Option<i64>>(4)
+            .map(|v| u32::try_from(v).unwrap()),
+        target_table: s(5),
+        target_id: s(6),
+        old_value: s(7),
+        new_value,
+        request_ref: s(9),
+        details_json: details.as_deref(),
+        actor: s(11).unwrap(),
+        event_datetime_epoch: u64::try_from(r.get::<_, i64>(12)).unwrap(),
+    };
+    let hash = pqc_agility_core::provisioning::hex(&event.row_hash(&prev).unwrap());
+    let old = (s(8).map(str::to_owned), r.get::<_, String>(14));
+    c.execute(
+        "UPDATE security_keys.key_lifecycle_audit_log SET new_value = $1, row_hash = $2 WHERE audit_event_id = $3::text::uuid",
+        &[&new_value, &hash, &id],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE security_keys.audit_chain_head SET last_row_hash = $1 WHERE chain_name = 'key_lifecycle_audit_log'",
+        &[&hash],
+    )
+    .unwrap();
+    old
+}
+
+#[test]
+fn signed_checkpoints_detect_a_rebuilt_chain() {
+    use std::collections::HashMap;
+
+    use pqc_agility_core::checkpoint::{AuditCheckpoint, CheckpointSigner, KeyFileSigner};
+    let _g = serial();
+    let e = require_env!();
+    let (p, admin) = (e.dev(), e.policy_admin());
+    let org = uuid();
+    p.register_counterparty(Some(&org), &uuid(), "Checkpoint Bank", &actor())
+        .unwrap();
+    let (signer, _file) = KeyFileSigner::generate(e.chain.clone()).unwrap();
+    let trusted = HashMap::from([(signer.key_id().to_owned(), signer.public_key().unwrap())]);
+
+    // The policy administration role writes the checkpoint; the provisioning role cannot.
+    assert!(p.write_checkpoint(&signer).is_err());
+    let cp = admin.write_checkpoint(&signer).unwrap();
+    assert!(cp.last_audit_event_id.is_some() && cp.event_count >= 1);
+    let copy = AuditCheckpoint::from_json(&cp.to_json()).unwrap(); // kept outside the database
+    assert_eq!(copy, cp);
+    assert!(admin.checkpoints().unwrap().contains(&cp));
+    assert_eq!(
+        admin
+            .verify_audit_chain_with(std::slice::from_ref(&copy), &trusted)
+            .unwrap(),
+        cp.event_count
+    );
+
+    // Untrusted keys and forged signatures are refused.
+    assert!(
+        admin
+            .verify_audit_chain_with(std::slice::from_ref(&copy), &HashMap::new())
+            .is_err()
+    );
+    let (other, _) = KeyFileSigner::generate(e.chain.clone()).unwrap();
+    let mut forged = pqc_agility_core::checkpoint::sign_checkpoint(
+        &other,
+        pqc_agility_core::checkpoint::CheckpointHead {
+            checkpoint_id: uuid(),
+            event_count: cp.event_count,
+            last_row_hash: cp.last_row_hash,
+            last_audit_event_id: cp.last_audit_event_id.clone(),
+            created_epoch_ms: cp.created_epoch_ms,
+        },
+    )
+    .unwrap();
+    forged.signer_key_id = signer.key_id().to_owned();
+    assert!(admin.verify_audit_chain_with(&[forged], &trusted).is_err());
+
+    // An attacker with write access rebuilds the chain after changing the last event: the hash
+    // chain alone still verifies, the checkpoint does not.
+    let tamper = config(&e.host, e.port, "pqca_tamper", "tamper-test-only")
+        .pool()
+        .unwrap();
+    let mut conn = tamper.get().unwrap();
+    let c = conn.client().unwrap();
+    let (old_value, old_hash) = rebuild_last_event(c, Some("forged"));
+    let rebuilt = admin.verify_audit_chain();
+    let checked = admin.verify_audit_chain_with(std::slice::from_ref(&copy), &trusted);
+    // ... and deletes the stored checkpoint: only the external copy still catches it.
+    c.execute(
+        "DELETE FROM security_keys.audit_checkpoints WHERE checkpoint_id = $1::text::uuid",
+        &[&cp.checkpoint_id],
+    )
+    .unwrap();
+    let stored_only = admin.verify_audit_chain_with(&admin.checkpoints().unwrap(), &trusted);
+    let external = admin.verify_audit_chain_with(std::slice::from_ref(&copy), &trusted);
+    // Restore before asserting, so a failure leaves the shared database consistent.
+    let (restored_value, _) = rebuild_last_event(c, old_value.as_deref());
+    assert_eq!(restored_value.as_deref(), Some("forged"));
+    let restored_hash: String = c
+        .query_one(
+            "SELECT last_row_hash::text FROM security_keys.audit_chain_head WHERE chain_name = 'key_lifecycle_audit_log'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(restored_hash, old_hash);
+    assert!(
+        rebuilt.is_ok(),
+        "the hash chain alone does not detect a rebuild"
+    );
+    assert!(
+        matches!(checked, Err(ProvisioningError::Store(m)) if m.message().contains("differs from checkpoint"))
+    );
+    assert!(
+        stored_only.is_ok(),
+        "with the row deleted, the database has nothing to check"
+    );
+    assert!(external.is_err(), "the external copy catches it");
+    assert_eq!(
+        admin.verify_audit_chain_with(&[copy], &trusted).unwrap(),
+        cp.event_count
+    );
+}

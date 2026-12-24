@@ -22,7 +22,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::chain::{ProviderChain, Resolution};
+use pqc_agility_core::checkpoint::{CHECKPOINT_ALGORITHM, CheckpointSigner};
 use pqc_agility_core::crypto_core::{CoreResult, CryptoError, Reason};
+use pqc_agility_core::engine::{StoreError, StoreErrorKind};
 use pqc_agility_core::provider::KeyHandle;
 use pqc_agility_core::subject::{KekBinding, KeyWrapper};
 use zeroize::Zeroizing;
@@ -219,6 +221,119 @@ impl KeyWrapper for AwsKmsKeyWrapper {
             Resolution::Composed { .. } => return Err(CryptoError::new(Reason::AlgorithmMismatch)),
         };
         Ok(provider.import_key(key_algorithm, &material)?)
+    }
+}
+
+// ----------------------------------------------------------------------------- checkpoint signer
+
+/// DER prefix of an ML-DSA-65 `SubjectPublicKeyInfo` (RFC 9881): SEQUENCE, AlgorithmIdentifier
+/// with id-ml-dsa-65 (2.16.840.1.101.3.4.3.18) and no parameters, BIT STRING of 1952 bytes.
+const ML_DSA_65_SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
+
+const UNSUPPORTED_KEY: &str = "the KMS key must have key spec ML_DSA_65 and key usage SIGN_VERIFY \
+     (AWS KMS supports ML-DSA since June 2025; the local-kms emulator does not)";
+
+/// The raw FIPS 204 public key from an ML-DSA-65 `SubjectPublicKeyInfo`.
+pub fn ml_dsa_65_public_key_from_spki(spki: &[u8]) -> Option<Vec<u8>> {
+    let raw = spki.strip_prefix(&ML_DSA_65_SPKI_PREFIX[..])?;
+    (raw.len() == 1952).then(|| raw.to_vec())
+}
+
+/// Signs audit checkpoints (`AUDIT_CHECKPOINT:v1`) with an AWS KMS ML-DSA-65 key (key spec
+/// `ML_DSA_65`, usage `SIGN_VERIFY`), so the private key never leaves KMS. `Sign` is called with
+/// `MessageType` `RAW` (checkpoint inputs are far below the 4 KB limit) and
+/// `ML_DSA_SHAKE_256`. The credentials need `kms:Sign` and `kms:GetPublicKey` on the key only.
+/// `signer_key_id` is the key ARN that `GetPublicKey` returns.
+pub struct AwsKmsCheckpointSigner {
+    client: AwsJsonClient,
+    key_arn: String,
+    public_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for AwsKmsCheckpointSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AwsKmsCheckpointSigner")
+            .field("key_arn", &self.key_arn)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AwsKmsCheckpointSigner {
+    /// Reads the key's public key and checks its spec and usage. `key_ref` is a key ID, key ARN,
+    /// or alias ARN.
+    pub fn new(
+        config: &AwsKmsConfig,
+        credentials: Arc<dyn CredentialSource>,
+        key_ref: &str,
+    ) -> Result<Self, AwsKmsError> {
+        check_key_ref(key_ref)?;
+        let client = AwsJsonClient::new(config, credentials, KMS, "pqc-agility-keywrap-awskms")?;
+        let r = client
+            .call("GetPublicKey", &serde_json::json!({ "KeyId": key_ref }))
+            .map_err(AwsKmsError::from)?;
+        let field = |k: &str| r.get(k).and_then(serde_json::Value::as_str);
+        if field("KeySpec") != Some("ML_DSA_65") || field("KeyUsage") != Some("SIGN_VERIFY") {
+            return Err(AwsKmsError::Config(UNSUPPORTED_KEY));
+        }
+        let key_arn = field("KeyId").ok_or(AwsKmsError::Malformed)?.to_owned();
+        check_key_ref(&key_arn)?;
+        let public_key = field("PublicKey")
+            .and_then(|s| B64.decode(s).ok())
+            .and_then(|der| ml_dsa_65_public_key_from_spki(&der))
+            .ok_or(AwsKmsError::Malformed)?;
+        Ok(Self {
+            client,
+            key_arn,
+            public_key,
+        })
+    }
+}
+
+fn checkpoint_error(e: AwsKmsError) -> StoreError {
+    match e {
+        AwsKmsError::Config(m) => StoreError::invalid_input(m),
+        AwsKmsError::Refused(kind) => StoreError::new(
+            StoreErrorKind::from_aws_error_type(&kind),
+            format!("AWS KMS refused the checkpoint signature ({kind})"),
+        ),
+        AwsKmsError::Credentials => StoreError::new(StoreErrorKind::Refused, e.to_string()),
+        other => StoreError::unavailable(other.to_string()),
+    }
+}
+
+impl CheckpointSigner for AwsKmsCheckpointSigner {
+    fn algorithm(&self) -> &str {
+        CHECKPOINT_ALGORITHM
+    }
+
+    fn key_id(&self) -> &str {
+        &self.key_arn
+    }
+
+    fn public_key(&self) -> Result<Vec<u8>, StoreError> {
+        Ok(self.public_key.clone())
+    }
+
+    fn sign(&self, input: &[u8]) -> Result<Vec<u8>, StoreError> {
+        let r = self
+            .client
+            .call(
+                "Sign",
+                &serde_json::json!({
+                    "KeyId": self.key_arn,
+                    "Message": B64.encode(input),
+                    "MessageType": "RAW",
+                    "SigningAlgorithm": "ML_DSA_SHAKE_256",
+                }),
+            )
+            .map_err(|e| checkpoint_error(e.into()))?;
+        r.get("Signature")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| B64.decode(s).ok())
+            .ok_or_else(|| checkpoint_error(AwsKmsError::Malformed))
     }
 }
 

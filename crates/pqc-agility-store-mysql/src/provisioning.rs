@@ -16,12 +16,17 @@
 
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use mysql::prelude::Queryable;
 use mysql::{Transaction, TxOpts};
 use pqc_agility_core::audit::{AuditEvent, GENESIS, canonical_details, canonical_details_from_str};
 use pqc_agility_core::cbom::{CbomInput, CbomKey, CbomOptions, CbomPurpose, to_cyclonedx};
 use pqc_agility_core::chain::ProviderChain;
 use pqc_agility_core::chain::ProviderObservation;
+use pqc_agility_core::checkpoint::{
+    AuditCheckpoint, CheckpointHead, CheckpointSigner, CheckpointWalk, sign_checkpoint,
+};
 use pqc_agility_core::crypto_core::{Binding, KeyStatus};
 use pqc_agility_core::engine::{SecretKeyWriter, StoreError, ValidationCheck};
 use pqc_agility_core::ids::{is_canonical_uuid, validate_key_label};
@@ -35,7 +40,7 @@ use pqc_agility_core::provisioning::{
     out_of_band_finding, status_str, unhex32,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{ident, time};
 
@@ -1980,10 +1985,132 @@ impl MySqlProvisioning {
         ))
     }
 
+    /// Writes a signed checkpoint of the audit chain (contracts Section 4.5; policy administration
+    /// role). The head is read under the chain lock, so the count, hash, and last event belong
+    /// together; no audit event is appended. Copy the result (`to_json`) outside the database.
+    pub fn write_checkpoint(
+        &self,
+        signer: &dyn CheckpointSigner,
+    ) -> ProvisioningResult<AuditCheckpoint> {
+        let k = self.k.clone();
+        let checkpoint_id = self.uuid()?;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let mut t = self.open(&mut conn)?;
+        let last: Option<Option<String>> =
+            t.tx.exec_first(
+                format!(
+                    "SELECT last_audit_event_id FROM {k}.audit_chain_head WHERE chain_name = ?"
+                ),
+                (CHAIN,),
+            )
+            .map_err(dbe)?;
+        let count: Option<u64> =
+            t.tx.exec_first(
+                format!("SELECT COUNT(*) FROM {k}.key_lifecycle_audit_log"),
+                (),
+            )
+            .map_err(dbe)?;
+        let cp = sign_checkpoint(
+            signer,
+            CheckpointHead {
+                checkpoint_id,
+                event_count: count
+                    .ok_or(ProvisioningError::Store(StoreError::data("event count")))?,
+                last_row_hash: t.prev_hash,
+                last_audit_event_id: last.flatten(),
+                created_epoch_ms: t.now_ms,
+            },
+        )?;
+        t.tx
+            .exec_drop(
+                format!(
+                    "INSERT INTO {k}.audit_checkpoints (checkpoint_id, chain_name, event_count, last_row_hash, \
+                     last_audit_event_id, created_epoch_ms, signature_algorithm, signer_key_id, signature, created_datetime) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                Vec::<mysql::Value>::from([
+                    cp.checkpoint_id.clone().into(),
+                    cp.chain_name.clone().into(),
+                    cp.event_count.into(),
+                    hex(&cp.last_row_hash).into(),
+                    cp.last_audit_event_id.clone().into(),
+                    cp.created_epoch_ms.into(),
+                    cp.signature_algorithm.clone().into(),
+                    cp.signer_key_id.clone().into(),
+                    STANDARD.encode(&cp.signature).into(),
+                    time::datetime(t.now_ms).into(),
+                ]),
+            )
+            .map_err(dbe)?;
+        t.tx.commit().map_err(dbe)?;
+        Ok(cp)
+    }
+
+    /// The checkpoints stored in `audit_checkpoints`, oldest first. Verify against the external
+    /// copies too: a row can be deleted by someone with database write access.
+    pub fn checkpoints(&self) -> ProvisioningResult<Vec<AuditCheckpoint>> {
+        type Row = (
+            String,
+            String,
+            u64,
+            String,
+            Option<String>,
+            u64,
+            String,
+            String,
+            String,
+        );
+        let k = &self.k;
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let rows: Vec<Row> = conn
+            .exec(
+                format!(
+                    "SELECT checkpoint_id, chain_name, event_count, last_row_hash, last_audit_event_id, created_epoch_ms, \
+                     signature_algorithm, signer_key_id, signature FROM {k}.audit_checkpoints WHERE chain_name = ? \
+                     ORDER BY event_count, created_epoch_ms"
+                ),
+                (CHAIN,),
+            )
+            .map_err(dbe)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AuditCheckpoint {
+                    checkpoint_id: r.0,
+                    chain_name: r.1,
+                    event_count: r.2,
+                    last_row_hash: unhex32(&r.3)?,
+                    last_audit_event_id: r.4,
+                    created_epoch_ms: r.5,
+                    signature_algorithm: r.6,
+                    signer_key_id: r.7,
+                    signature: STANDARD.decode(&r.8).map_err(|_| {
+                        ProvisioningError::Store(StoreError::data("checkpoint signature"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
     /// Verifies the whole audit chain from its first event: every `row_hash` is recomputed from
     /// the stored fields, each event links to the previous one, the last event matches the head,
     /// and no event is missing. Returns the number of events.
+    /// Checks no checkpoints: see [`MySqlProvisioning::verify_audit_chain_with`].
     pub fn verify_audit_chain(&self) -> ProvisioningResult<u64> {
+        self.verify_audit_chain_with(&[], &HashMap::new())
+    }
+
+    /// [`MySqlProvisioning::verify_audit_chain`], and checks the chain against signed checkpoints
+    /// (contracts Section 4.5): each signature under the trusted public key of its signer (from
+    /// configuration, never from the database), and that the chain after each checkpoint's event
+    /// count ends at its hash and event. A rebuilt chain, or removed events, fail.
+    pub fn verify_audit_chain_with(
+        &self,
+        checkpoints: &[AuditCheckpoint],
+        trusted_keys: &HashMap<String, Vec<u8>>,
+    ) -> ProvisioningResult<u64> {
+        let tampered = |m: String| ProvisioningError::Store(StoreError::data(m));
+        let mut walk =
+            CheckpointWalk::new(&self.chain, checkpoints, trusted_keys).map_err(tampered)?;
         type Row = (
             String,
             String,
@@ -2066,7 +2193,9 @@ impl MySqlProvisioning {
             }
             prev = computed;
             count = count.saturating_add(1);
+            walk.at(count, &prev, Some(&r.0)).map_err(tampered)?;
         }
+        walk.finish(count).map_err(tampered)?;
         if prev != head {
             return Err(ProvisioningError::Store(StoreError::data(
                 "the chain does not end at the recorded head",
