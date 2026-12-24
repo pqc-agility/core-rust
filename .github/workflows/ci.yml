@@ -339,7 +339,7 @@ jobs:
           PQCA_TEST_AWS_SM_ENDPOINT: http://127.0.0.1:15000
 
   s3:
-    name: S3 object reader (SeaweedFS, SigV4 verified)
+    name: S3 object reader (SeaweedFS and RustFS, SigV4 verified)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -349,14 +349,26 @@ jobs:
       - name: Start SeaweedFS with an S3 identity
         run: |
           docker run -d --name seaweed -p 18333:8333 -e AWS_ACCESS_KEY_ID=pqcatestaccess -e AWS_SECRET_ACCESS_KEY=pqca-test-only-secret \
-            chrislusf/seaweedfs:4.56 server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=64
+            chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d server -dir=/data -s3 -s3.port=8333 -master.volumeSizeLimitMB=64
           # Ready when anonymous requests are refused (403).
           for i in $(seq 1 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18333/)" = "403" ] && break; sleep 2; done
+      - name: Start RustFS with an S3 identity
+        run: |
+          docker run -d --name rustfs -p 19000:9000 -e RUSTFS_ACCESS_KEY=pqcatestaccess -e RUSTFS_SECRET_KEY=pqca-test-only-secret \
+            rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+          for i in $(seq 1 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19000/)" = "403" ] && break; sleep 2; done
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
         with:
           toolchain: stable
-      - run: cargo test --locked -p pqc-agility-objectstore-s3 -p pqc-agility-aws-sigv4 -- --nocapture
+      - name: Tests against SeaweedFS
+        run: cargo test --locked -p pqc-agility-objectstore-s3 -p pqc-agility-aws-sigv4 -- --nocapture
         env:
           PQCA_TEST_S3_ENDPOINT: http://127.0.0.1:18333
+          PQCA_TEST_S3_ACCESS_KEY: pqcatestaccess
+          PQCA_TEST_S3_SECRET_KEY: pqca-test-only-secret
+      - name: Tests against RustFS
+        run: cargo test --locked -p pqc-agility-objectstore-s3 --test s3 -- --nocapture
+        env:
+          PQCA_TEST_S3_ENDPOINT: http://127.0.0.1:19000
           PQCA_TEST_S3_ACCESS_KEY: pqcatestaccess
           PQCA_TEST_S3_SECRET_KEY: pqca-test-only-secret

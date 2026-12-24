@@ -1,4 +1,4 @@
-//! Integration tests against an S3-compatible server that verifies SigV4 (SeaweedFS in CI). Set
+//! Integration tests against an S3-compatible server that verifies SigV4 (SeaweedFS and RustFS in CI). Set
 //! `PQCA_TEST_S3_ENDPOINT`, `PQCA_TEST_S3_ACCESS_KEY`, and `PQCA_TEST_S3_SECRET_KEY`; without them
 //! the tests are skipped.
 
