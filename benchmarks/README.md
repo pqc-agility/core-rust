@@ -9,6 +9,10 @@ python benchmarks/table.py   # the results as a table
 
 `run.sh` starts one database at a time in a container, over TLS, and writes `results.csv`. It uses only containers whose names start with `pqca-bench`, and keeps its build files in `target/bench`.
 
+Options, as environment variables (the comments at the top of `run.sh` list them all): `THREADS`, `DATABASES`, `SETS`, `OUT`; `PG_SSL_GROUPS` (PostgreSQL's key exchange groups); `SECRETS=vault_kv` (keys in OpenBao) with `KEY_TTL` (the key cache); `CONNECT=n` (the first call of a new engine, n times).
+
+The same databases measure the other languages: `benchmarks/run.sh` in [pqc-agility-python](https://github.com/pqc-agility/pqc-agility-python/tree/main/benchmarks) and [pqc-agility-php](https://github.com/pqc-agility/pqc-agility-php/tree/main/benchmarks), and the PHP servers with `benchmarks/servers.sh` there. `valgrind_check.py` reads the memory checks of both (`benchmarks/memcheck.sh` there).
+
 ## What is measured
 
 - Calls to `Engine` through the same interface as the C library and the PHP package, with 1, 4, 16, and 64 threads and one database connection per thread.
@@ -20,13 +24,43 @@ python benchmarks/table.py   # the results as a table
   - `public_key_envelope_category_5`: the same with ML-KEM-1024 key encapsulation (post-quantum only) and ML-DSA-87 digital signatures, NIST security category 5 instead of 3
 
   - `envelope_with_hmac` and `shared_key_with_ml_dsa`: one part of the public-key envelope each, X25519MLKEM768 key encapsulation with HMAC-SHA512, or a shared key with ML-DSA-65 signatures
-  Search uses an HMAC-SHA512 blind index with all of them.- Not the application's own query that stores or reads the protected value.
+  Search uses an HMAC-SHA512 blind index with all of them.
+- Not the application's own query that stores or reads the protected value.
 
 Each measurement lasts 3 seconds after a warm-up of 0.5 seconds and is repeated 3 times. The databases use their default settings, so this is not a comparison of databases.
 
 ## The results in `results.csv`
 
 Version `0.1.0-beta.4`, 21 December 2026: AMD Ryzen 7 250 (8 cores), Windows 11, containers in Rancher Desktop sharing 8 virtual CPUs. Other programs there used about 5% of the CPU.
+
+## Version 0.1.0-beta.5, up to 256 threads: `results-beta.5.csv`
+
+24 December 2026, the same computer, library code of commit `fbafb04` (`0.1.0-beta.5` and the old-format value count, which these operations do not use): `THREADS="1 4 16 64 128 256" SETS=shared_key,public_key_envelope OUT=benchmarks/results-beta.5.csv benchmarks/run.sh`. The databases allow 600 connections.
+
+- **Highest throughput at 16 threads**, with every database: as many threads as the computer has virtual CPUs, twice over, since each call also waits for the database. With the shared key, about 30,000 opens and 12,000 to 15,000 protects a second; with the public-key envelope, about 18,500 opens and 8,000 to 9,500 protects.
+- **Up to 256 threads: no errors**, and 75 to 100% of the highest throughput, but calls wait: the 99% time grows from 1 to 5 ms (16 threads) to 30 to 240 ms (256 threads). More threads than about 4 per CPU only make calls queue.
+- **Compared with beta.4** (`results.csv`), at the same thread counts: MySQL and MariaDB within 3% (median change -0.7% and -0.1%). PostgreSQL measured 6% lower in this run (-3 to -11%), more than the usual variation, so we measured it again later the same day with nothing else running (1 to 64 threads, `results-beta.5-postgresql-recheck.csv`): within 2% of beta.4 (median -1.1%, -2.1 to +0.6%). The first run was slowed by other work on the computer.
+
+## The first call of a new engine: `results-first-open.csv`
+
+`CONNECT=200 benchmarks/run.sh`: 200 times one after another, a new engine (no connection open, nothing cached) and its first `open_field`, which connects to the database over TLS and reads the key. This is what PHP-FPM pays on every request, since it keeps nothing between requests.
+
+| Database | Shared key, median ms | 99% ms | Public-key envelope, median ms | 99% ms |
+| :--- | ---: | ---: | ---: | ---: |
+| PostgreSQL 19.0, TLS with X25519MLKEM768 (post-quantum hybrid) | 18.9 | 27.0 | 24.4 | 34.0 |
+| PostgreSQL 19.0, TLS with X25519 only (`PG_SSL_GROUPS=X25519:prime256v1`) | 18.4 | 26.1 | 23.8 | 32.1 |
+| MySQL 8.4 | 10.4 | 17.5 | 14.6 | 19.7 |
+| MariaDB 12.3.3 | 12.1 | 18.5 | 16.0 | 22.5 |
+| PostgreSQL 19.0, keys in OpenBao 2.7.3 (TLS) | 25.0 | 32.8 | 32.4 | 42.1 |
+
+The post-quantum hybrid key exchange costs no measurable time here (0.5 ms, within the variation). MySQL and MariaDB offer no hybrid group (see the support matrix).
+
+## Keys in OpenBao: `results-openbao.csv`
+
+`SECRETS=vault_kv THREADS="1 4 16 64"`: the keys in OpenBao 2.7.3 (KV version 2, over TLS, in memory) instead of the database, with PostgreSQL 19.0.
+
+- **With the key cache** (300 seconds, the default): as fast as with the keys in the database, within 2 to 6%.
+- **Without it** (`KEY_TTL=0`, every call reads its keys): about 12 ms a call for the shared key and 16 ms for the envelope with one thread, and no more than about 500 calls a second with any number of threads. Keep the cache on; a shorter time (such as 30 seconds) still saves almost every read.
 
 ## Category 5: `results-category-5.csv`
 

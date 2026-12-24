@@ -1,0 +1,121 @@
+database,keys,operation,threads,repetition,per_second,median_us,p95_us,p99_us
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,1,1,105,9174,12253,13317
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,1,1,109,8879,11723,14048
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,1,1,174,5405,7719,10087
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,1,1,82,11479,16353,19966
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,1,1,68,14502,19085,21926
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,4,1,365,10694,14086,16072
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,4,1,386,9959,13679,16813
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,4,1,729,5162,7590,8978
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,4,1,293,13283,16834,20577
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,4,1,268,14639,18674,20903
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,16,1,503,31112,44606,52831
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,16,1,545,28298,43215,50201
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,16,1,1022,14969,24780,29484
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,16,1,380,41302,58715,68479
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,16,1,338,46060,65821,74924
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,64,1,446,140238,214582,253622
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,64,1,473,126616,215372,265772
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,64,1,878,65374,143978,196883
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,64,1,339,180810,287695,333938
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,64,1,341,177454,289996,351216
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,1,2,75,13048,15853,17357
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,1,2,80,12269,14871,16205
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,1,2,140,6998,8849,10313
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,1,2,59,15986,20873,29765
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,1,2,59,16726,19688,21425
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,4,2,312,12491,16449,19039
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,4,2,330,11708,15854,19342
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,4,2,608,6252,9030,10816
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,4,2,235,16697,21082,23693
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,4,2,234,16821,21517,24701
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,16,2,457,33808,50064,57393
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,16,2,494,31408,46346,56739
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,16,2,963,15869,26555,32223
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,16,2,391,39896,56213,64131
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,16,2,358,43249,62334,76558
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,64,2,471,130236,211762,261400
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,64,2,502,122675,208331,253044
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,64,2,921,64027,128537,169685
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,64,2,374,166267,254472,301552
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,64,2,351,175884,273472,316265
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,1,3,78,12584,15975,17152
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,1,3,79,12403,15768,16482
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,1,3,145,6646,8969,10412
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,1,3,61,15942,20093,22489
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,1,3,58,16700,20391,21738
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,4,3,318,12318,15961,18119
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,4,3,340,11579,14792,16350
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,4,3,600,6294,9389,11644
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,4,3,247,16037,20133,23241
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,4,3,224,16573,25828,40415
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,16,3,480,32553,45848,54718
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,16,3,527,29624,42679,48918
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,16,3,988,15342,25293,30921
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,16,3,393,39677,55049,61364
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,16,3,367,42186,60028,84473
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,protect,64,3,466,132986,210561,241986
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,open,64,3,500,121699,213041,259845
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),shared_key,search,64,3,963,61227,125615,160577
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,protect,64,3,384,160108,252680,296225
+PostgreSQL 19.0 + OpenBao 2.7.3 (no key cache),public_key_envelope,open,64,3,362,170269,266493,315197
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,1,1,1123,855,1254,1599
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,1,1,2526,374,569,737
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,1,1,1274,756,1093,1400
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,1,1,824,1161,1738,2261
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,1,1,1693,560,865,1112
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,4,1,4664,826,1147,1464
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,4,1,10493,365,518,670
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,4,1,5398,721,953,1166
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,4,1,3507,1105,1524,1834
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,4,1,7478,516,711,914
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,16,1,11111,1340,2583,3550
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,16,1,26507,539,1182,1678
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,16,1,12916,1129,2288,3386
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,16,1,8381,1776,3384,4539
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,16,1,18597,787,1603,2271
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,64,1,10407,5902,11677,14987
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,64,1,23700,2317,6127,9458
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,64,1,12642,4847,9311,11878
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,64,1,7130,8647,16542,22034
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,64,1,13219,3756,11156,29454
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,1,2,1274,753,1068,1346
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,1,2,2265,358,739,2065
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,1,2,1170,724,1403,3575
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,1,2,767,1125,2112,4143
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,1,2,1966,486,706,889
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,4,2,5045,764,990,1253
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,4,2,11232,342,453,564
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,4,2,5822,666,836,1015
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,4,2,3871,997,1330,1609
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,4,2,8048,479,622,774
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,16,2,12915,1162,2143,3061
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,16,2,30302,481,989,1373
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,16,2,15852,950,1689,2464
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,16,2,8734,1713,3197,4303
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,16,2,18652,786,1596,2224
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,64,2,10395,5845,11751,15364
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,64,2,24785,2280,5759,7598
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,64,2,12660,4780,9509,12644
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,64,2,7267,8526,15868,20362
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,64,2,15205,3678,9055,15718
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,1,3,1289,746,1022,1378
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,1,3,2857,335,474,624
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,1,3,1453,665,898,1176
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,1,3,951,1011,1435,1765
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,1,3,1981,476,663,879
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,4,3,5097,758,975,1265
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,4,3,11252,342,451,567
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,4,3,5755,671,856,1077
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,4,3,3874,999,1314,1560
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,4,3,8040,480,625,764
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,16,3,12975,1158,2107,3138
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,16,3,30462,479,988,1386
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,16,3,15914,951,1676,2307
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,16,3,8569,1739,3301,4530
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,16,3,18432,792,1613,2295
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,protect,64,3,10404,5816,11802,16168
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,open,64,3,24291,2288,6009,7954
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),shared_key,search,64,3,12721,4828,9373,12285
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,protect,64,3,7296,8519,15792,21226
+PostgreSQL 19.0 + OpenBao 2.7.3 (key cache 300 s),public_key_envelope,open,64,3,15205,3776,9105,12928
