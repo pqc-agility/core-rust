@@ -551,6 +551,30 @@ fn storage_binding_adapters() {
 
     // Inline: the target database has the same schema (here the same table stands in for it).
     let inline: Arc<PgInlineBinding> = Arc::new(inline);
+    // The Mode C column by stored format: the scan returns each row's data subject, and the
+    // value (written again; it was deleted above) carries the subject key commitment.
+    inline.write(&d_ctx, &dob, Some(&alice)).unwrap();
+    let formats = engine
+        .count_subject_values(
+            inline.clone(),
+            "customers_example",
+            "date_of_birth",
+            Some(&org),
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            formats.committed,
+            formats.uncommitted,
+            formats.unverifiable.len(),
+            formats.done
+        ),
+        (1, 0, 0, true),
+        "{formats:?}"
+    );
+    assert_eq!(inline.delete(&d_ctx).unwrap(), 1);
     let p = engine
         .rotate_batch(
             inline.clone(),

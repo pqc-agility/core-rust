@@ -9,8 +9,10 @@
 use std::sync::Arc;
 
 use pqc_agility_core::crypto_core::CoreResult;
-use pqc_agility_core::engine::{Engine, RotationBatch, RotationProgress, ValidationReport};
-use pqc_agility_core::storage::{RotationSource, StorageBinding};
+use pqc_agility_core::engine::{
+    Engine, RotationBatch, RotationProgress, SubjectValueCount, ValidationReport,
+};
+use pqc_agility_core::storage::{MAX_ROTATION_BATCH, RotationSource, StorageBinding};
 
 pub use pqc_agility_core::storage::{InlineField, InlineTable};
 
@@ -145,6 +147,70 @@ impl RotationTarget {
             engine.count_values(self.source.reader.clone(), table, column, org_id)?,
             engine.count_values(self.target.reader.clone(), table, column, org_id)?,
         ))
+    }
+
+    /// One page of a Mode C field's values on the source, by stored format (see
+    /// [`Engine::count_subject_values`]).
+    pub fn count_subject_values(
+        &self,
+        engine: &Engine,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> CoreResult<SubjectValueCount> {
+        engine.count_subject_values(
+            self.source.reader.clone(),
+            table,
+            column,
+            org_id,
+            after,
+            limit,
+        )
+    }
+
+    /// All of a Mode C field's values on the source, by stored format, in pages of
+    /// [`MAX_ROTATION_BATCH`]. Before setting `subject_values.accept_v1` to false, run it for
+    /// each Mode C column: `uncommitted` must be 0, and `unverifiable` lists what could not be
+    /// checked.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use pqc_agility::Engine;
+    /// # use pqc_agility::rotation::RotationTarget;
+    /// # fn example(engine: &Engine, target: &RotationTarget, org_id: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// let count = target.count_all_subject_values(engine, "patients", "date_of_birth", Some(org_id))?;
+    /// if count.uncommitted > 0 {
+    ///     println!("{} values still in the old format: run a rotation job first", count.uncommitted);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn count_all_subject_values(
+        &self,
+        engine: &Engine,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+    ) -> CoreResult<SubjectValueCount> {
+        let mut total = SubjectValueCount::default();
+        loop {
+            let after = total.next_after.clone();
+            let page = self.count_subject_values(
+                engine,
+                table,
+                column,
+                org_id,
+                after.as_deref(),
+                MAX_ROTATION_BATCH,
+            )?;
+            total.merge(page);
+            if total.done {
+                return Ok(total);
+            }
+        }
     }
 }
 

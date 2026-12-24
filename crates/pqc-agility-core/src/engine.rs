@@ -119,6 +119,35 @@ pub struct ValidationReport {
     pub done: bool,
 }
 
+/// The values of a Mode C field by stored format (from
+/// [`AsyncEngine::count_subject_values`]), one page at a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectValueCount {
+    /// Values with the subject key commitment (`DB_FIELD_SUBJECT:v2`).
+    pub committed: u64,
+    /// Values written before the commitment (`DB_FIELD_SUBJECT:v1`). They open only while
+    /// `subject_values.accept_v1` is true; a rotation job over the column rewrites them.
+    pub uncommitted: u64,
+    /// Values that could not be checked (an altered value, an erased data subject), with the
+    /// reason; counted in neither total.
+    pub unverifiable: Vec<(RecordPk, Reason)>,
+    /// Continue after this record key.
+    pub next_after: Option<RecordPk>,
+    /// The source returned fewer values than requested: this was the last page.
+    pub done: bool,
+}
+
+impl SubjectValueCount {
+    /// Adds a later page's counts.
+    pub fn merge(&mut self, other: Self) {
+        self.committed = self.committed.saturating_add(other.committed);
+        self.uncommitted = self.uncommitted.saturating_add(other.uncommitted);
+        self.unverifiable.extend(other.unverifiable);
+        self.next_after = other.next_after;
+        self.done = other.done;
+    }
+}
+
 /// One row for `rotation_validation_results`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationCheck {
@@ -2179,6 +2208,87 @@ impl AsyncEngine {
         self.note("count_values", result)
     }
 
+    /// Counts one page of a Mode C field's values by stored format: with the subject key
+    /// commitment (`DB_FIELD_SUBJECT:v2`) or without it (`v1`, written by `0.1.0-beta.4` and
+    /// earlier). Before setting `subject_values.accept_v1` to false, page through each Mode C
+    /// column until `done`: `uncommitted` must add up to 0. Only signatures are checked: no
+    /// subject key is unwrapped and nothing is decrypted. A field without data subject scope
+    /// fails with `policy_not_supported`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn count_subject_values(
+        &self,
+        source: &dyn AsyncRotationSource,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> CoreResult<SubjectValueCount> {
+        let result = async {
+            let input = RotationBatch {
+                table: table.to_owned(),
+                column: column.to_owned(),
+                org_id: org_id.map(str::to_owned),
+                target_version: 0,
+                after: after.map(<[String]>::to_vec),
+                limit,
+            };
+            if !batch_input_ok(&input) {
+                return fail(Reason::InvalidInput);
+            }
+            let policy = self.policy(table, column).await?;
+            if !policy.data_subject_scope || policy.blind_index == BlindIndexMode::Compound {
+                return fail(Reason::PolicyNotSupported);
+            }
+            let rows = source
+                .scan_for_rotation(
+                    table,
+                    column,
+                    org_id,
+                    &policy.key_label,
+                    u32::MAX,
+                    after,
+                    limit,
+                )
+                .await
+                .map_err(store)?;
+            let mut count = SubjectValueCount {
+                next_after: rows.last().map(|r| r.record_pk.clone()),
+                done: rows.len() < usize::try_from(limit).unwrap_or(usize::MAX),
+                ..SubjectValueCount::default()
+            };
+            for row in rows {
+                let ctx = FieldContext {
+                    table: table.to_owned(),
+                    column: column.to_owned(),
+                    record_pk: row.record_pk.clone(),
+                    row_version: row.value.row_version,
+                };
+                let checked = async {
+                    let subject = row
+                        .data_subject_id
+                        .as_deref()
+                        .filter(|s| crate::ids::is_canonical_uuid(s))
+                        .ok_or(CryptoError::new(Reason::InvalidInput))?;
+                    let value = self.from_stored(&row.value).await?;
+                    let (.., verified) = self
+                        .verify_subject_value(&policy, &ctx, &value, subject)
+                        .await?;
+                    Ok::<bool, CryptoError>(verified.is_committed())
+                }
+                .await;
+                match checked {
+                    Ok(true) => count.committed = count.committed.saturating_add(1),
+                    Ok(false) => count.uncommitted = count.uncommitted.saturating_add(1),
+                    Err(e) => count.unverifiable.push((row.record_pk, e.reason())),
+                }
+            }
+            Ok(count)
+        }
+        .await;
+        self.note("count_subject_values", result)
+    }
+
     async fn open_any(
         &self,
         ctx: &FieldContext,
@@ -2569,26 +2679,10 @@ impl AsyncEngine {
     ) -> CoreResult<Zeroizing<Vec<u8>>> {
         let result = async {
             let policy = self.subject_policy(ctx, data_subject_id).await?;
-            if value.binding.key_label != policy.key_label {
-                return fail(Reason::BindingMismatch);
-            }
-            let keys = self.resolver.resolve_for_open(&value.binding).await?;
-            let k: SubjectCacheKey = (
-                value.binding.org_id.clone(),
-                data_subject_id.to_owned(),
-                policy.key_label.clone(),
-            );
-            let source = self.subject_key_source(&k).await?;
-            let subject_key_id = match &source {
-                Ok(key) => key.id.clone(),
-                Err(rec) => rec.subject_key_id.clone(),
-            };
-            let r = SubjectKeyRef {
-                data_subject_id,
-                subject_key_id: &subject_key_id,
-            };
             // Verify first; only then obtain (unwrap) the subject key.
-            let verified = self.core.verify_subject_field(&keys, r, ctx, value)?;
+            let (keys, k, source, verified) = self
+                .verify_subject_value(&policy, ctx, value, data_subject_id)
+                .await?;
             if !verified.is_committed() && !self.accept_uncommitted_subject_values {
                 return fail(Reason::SubjectValueUncommitted);
             }
@@ -2605,6 +2699,42 @@ impl AsyncEngine {
         }
         .await;
         self.note("open_subject_field", result)
+    }
+
+    /// Verifies a Mode C value against its data subject's key record, without unwrapping the
+    /// subject key: the input binds the subject and subject key identifiers.
+    async fn verify_subject_value(
+        &self,
+        policy: &FieldPolicy,
+        ctx: &FieldContext,
+        value: &ProtectedValue,
+        data_subject_id: &str,
+    ) -> CoreResult<(
+        Arc<ResolvedFieldKeys>,
+        SubjectCacheKey,
+        Result<SubjectKey, WrappedSubjectKey>,
+        crate::crypto_core::VerifiedSubjectField,
+    )> {
+        if value.binding.key_label != policy.key_label {
+            return fail(Reason::BindingMismatch);
+        }
+        let keys = self.resolver.resolve_for_open(&value.binding).await?;
+        let k: SubjectCacheKey = (
+            value.binding.org_id.clone(),
+            data_subject_id.to_owned(),
+            policy.key_label.clone(),
+        );
+        let source = self.subject_key_source(&k).await?;
+        let subject_key_id = match &source {
+            Ok(key) => key.id.clone(),
+            Err(rec) => rec.subject_key_id.clone(),
+        };
+        let r = SubjectKeyRef {
+            data_subject_id,
+            subject_key_id: &subject_key_id,
+        };
+        let verified = self.core.verify_subject_field(&keys, r, ctx, value)?;
+        Ok((keys, k, source, verified))
     }
 
     /// Places a legal hold on a data subject's keys (e.g., KYC or AML retention). The reason must
@@ -3210,6 +3340,27 @@ impl Engine {
             self.inner
                 .count_values(&Inline(side), table, column, org_id),
         )
+    }
+
+    /// See [`AsyncEngine::count_subject_values`]; blocking port.
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_subject_values(
+        &self,
+        source: Arc<dyn RotationSource>,
+        table: &str,
+        column: &str,
+        org_id: Option<&str>,
+        after: Option<&[String]>,
+        limit: u32,
+    ) -> CoreResult<SubjectValueCount> {
+        block_on(self.inner.count_subject_values(
+            &Inline(source),
+            table,
+            column,
+            org_id,
+            after,
+            limit,
+        ))
     }
 
     /// See [`AsyncEngine::to_stored`].

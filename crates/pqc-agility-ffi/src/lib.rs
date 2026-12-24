@@ -147,6 +147,7 @@ pub mod operations {
         "clear_wire_cache",
         "rotate_batch",
         "validate_batch",
+        "count_subject_values",
     ];
     /// The provisioning handle.
     pub const PROVISIONING: &[&str] = &[

@@ -344,7 +344,7 @@ fn checks_from_json(req: &Value) -> FfiResult<Vec<ValidationCheck>> {
         .collect()
 }
 
-/// Engine operations: `rotate_batch`, `validate_batch`.
+/// Engine operations: `rotate_batch`, `validate_batch`, `count_subject_values`.
 pub(crate) fn engine_call(
     engine: &Engine,
     config: &str,
@@ -375,6 +375,26 @@ pub(crate) fn engine_call(
                 Value::Null
             };
             json!({ "report": report_json(&report), "checks": checks }).to_string()
+        }
+        "count_subject_values" => {
+            let target = targets.get(config, req)?;
+            let after = record_pk(req, "after")?;
+            let c = target.count_subject_values(
+                engine,
+                str_field(req, "table")?,
+                str_field(req, "column")?,
+                opt_str(req, "org_id")?,
+                after.as_deref(),
+                u32_field(req, "limit")?,
+            )?;
+            json!({
+                "committed": c.committed,
+                "uncommitted": c.uncommitted,
+                "unverifiable": failures_json(&c.unverifiable),
+                "next_after": c.next_after,
+                "done": c.done,
+            })
+            .to_string()
         }
         _ => return Ok(None),
     }))

@@ -47,7 +47,7 @@ pub use checkpoints::{AuditCheckpoints, generate_checkpoint_key};
 pub use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};
 pub use pqc_agility_core::engine::{
     EncryptionPublicKey, Engine, PublicKeys, RotationBatch, RotationProgress, SignaturePublicKey,
-    ValidationCheck, ValidationReport,
+    SubjectValueCount, ValidationCheck, ValidationReport,
 };
 pub use pqc_agility_core::provisioning::{
     ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport, FieldPolicySpec,

@@ -21,11 +21,12 @@ use pqc_agility_core::crypto_core::{
     SUBJECT_KEY_COMMITMENT_LEN,
 };
 use pqc_agility_core::engine::{
-    BlindIndexMode, Clock, Engine, FieldPolicy, SecretKeyStore, SubjectPorts,
+    BlindIndexMode, Clock, Engine, FieldPolicy, SecretKeyStore, SubjectPorts, SubjectValueCount,
 };
 use pqc_agility_core::memory::{KeySetSpec, MemoryStore};
 use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_core::signed_inputs::{DbField, DbSubjectField, KeyBinding, Payload};
+use pqc_agility_core::storage::{MemoryStorageBinding, StorageBinding};
 use pqc_agility_core::subject::{DataSubjectKeyRepository, ErasureOutcome, LocalKeyWrapper};
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_provider_rustcrypto::RustCryptoProvider;
@@ -34,6 +35,7 @@ const SERVICE: &str = "clinic";
 const ORG: &str = "0190f1a2-7b3c-7d4e-8f50-123456789abc";
 const ALICE: &str = "0190f1a2-8a00-7b11-9c22-00000000a11c";
 const BOB: &str = "0190f1a2-8a00-7b11-9c22-000000000b0b";
+const CAROL: &str = "0190f1a2-8a00-7b11-9c22-00000000ca01";
 const LABEL: &str = "patient-pii";
 const TTL_S: u64 = 300;
 
@@ -455,17 +457,35 @@ fn uncommitted_values_open_until_turned_off() {
     let v2 = e
         .protect_subject_field(&ctx(ROW_A), b"1990-04-01", ALICE, Some(ORG))
         .unwrap();
-    // The same value as written before the commitment existed: iv || ciphertext, signed as
-    // DB_FIELD_SUBJECT:v1.
+    let v1 = as_v1(&s, &e, &v2, ROW_A, ALICE);
+    assert_eq!(
+        *e.open_subject_field(&ctx(ROW_A), &v1, ALICE).unwrap(),
+        b"1990-04-01"
+    );
+    // Once every value has been rewritten, v1 values can be refused.
+    let strict = s.engine().with_uncommitted_subject_values(false);
+    assert_eq!(
+        reason(strict.open_subject_field(&ctx(ROW_A), &v1, ALICE)),
+        Reason::SubjectValueUncommitted
+    );
+    assert_eq!(
+        *strict.open_subject_field(&ctx(ROW_A), &v2, ALICE).unwrap(),
+        b"1990-04-01"
+    );
+}
+
+/// The v2 value `v2` of `row` as it would have been written before the subject key commitment
+/// existed (`0.1.0-beta.4` and earlier): iv || ciphertext, signed as `DB_FIELD_SUBJECT:v1`.
+fn as_v1(s: &Setup, e: &Engine, v2: &ProtectedValue, row: &str, subject: &str) -> ProtectedValue {
     let subject_key_id = s
         .store
-        .find(Some(ORG), ALICE, LABEL)
+        .find(Some(ORG), subject, LABEL)
         .unwrap()
         .unwrap()
         .subject_key_id;
     let rest = &v2.stored_ciphertext[SUBJECT_KEY_COMMITMENT_LEN..];
     let (iv, ciphertext) = rest.split_at(16);
-    let c = ctx(ROW_A);
+    let c = ctx(row);
     let input = DbSubjectField {
         field: DbField {
             key: KeyBinding {
@@ -483,7 +503,7 @@ fn uncommitted_values_open_until_turned_off() {
                 ciphertext,
             },
         },
-        data_subject_id: ALICE,
+        data_subject_id: subject,
         subject_key_id: &subject_key_id,
         commitment: None,
     }
@@ -491,26 +511,119 @@ fn uncommitted_values_open_until_turned_off() {
     .unwrap();
     let keys = e.resolve_keys(&b(1)).unwrap();
     let signer = keys.authentication.secret.as_ref().unwrap();
-    let v1 = ProtectedValue {
+    ProtectedValue {
         stored_ciphertext: rest.to_vec(),
         signature: AwsLcProvider::new()
             .unwrap()
             .sign("ML-DSA-65", signer, &input, &[])
             .unwrap(),
         ..v2.clone()
+    }
+}
+
+#[test]
+fn count_subject_values_by_format() {
+    let s = setup();
+    s.store.put_policy(
+        SERVICE,
+        "patients",
+        "notes",
+        FieldPolicy {
+            key_label: LABEL.into(),
+            data_subject_scope: false,
+            blind_index: BlindIndexMode::None,
+            normalization_rule: None,
+            compound_columns: Vec::new(),
+            active: true,
+        },
+    );
+    let e = s.engine();
+    let table = Arc::new(MemoryStorageBinding::new());
+    let rows: Vec<String> = (1..=7)
+        .map(|i| format!("0190f1a2-7c00-7a11-9b22-00000000010{i}"))
+        .collect();
+    let put = |row: &str, subject: &str, value: &ProtectedValue| {
+        let stored = e.to_stored(value).unwrap();
+        table.write(&ctx(row), &stored, Some(subject)).unwrap();
     };
+    // Rows 1 to 3: v2 (two subjects); 4 and 5: v1; 6: an altered v2 value; 7: an erased subject.
+    for (i, row) in rows.iter().enumerate() {
+        let subject = if i % 2 == 0 { ALICE } else { BOB };
+        let subject = if i == 6 { CAROL } else { subject };
+        let v2 = e
+            .protect_subject_field(&ctx(row), b"1990-04-01", subject, Some(ORG))
+            .unwrap();
+        let value = match i {
+            3 | 4 => as_v1(&s, &e, &v2, row, subject),
+            5 => {
+                let mut altered = v2.clone();
+                altered.signature[0] ^= 1;
+                altered
+            }
+            _ => v2,
+        };
+        put(row, subject, &value);
+    }
+    e.erase_data_subject(Some(ORG), CAROL).unwrap();
+    // Pages of three, as an operator would page through a large column.
+    let source: Arc<dyn pqc_agility_core::storage::RotationSource> = table.clone();
+    let mut total = SubjectValueCount::default();
+    let mut after = None;
+    let mut pages = 0;
+    loop {
+        let page = e
+            .count_subject_values(
+                source.clone(),
+                "patients",
+                "date_of_birth",
+                Some(ORG),
+                after.as_deref(),
+                3,
+            )
+            .unwrap();
+        pages += 1;
+        after = page.next_after.clone();
+        let done = page.done;
+        total.merge(page);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!((total.committed, total.uncommitted), (3, 2));
     assert_eq!(
-        *e.open_subject_field(&ctx(ROW_A), &v1, ALICE).unwrap(),
-        b"1990-04-01"
+        total.unverifiable,
+        vec![
+            (vec![rows[5].clone()], Reason::SignatureInvalid),
+            (vec![rows[6].clone()], Reason::KeyNotFound),
+        ]
     );
-    // Once every value has been rewritten, v1 values can be refused.
-    let strict = s.engine().with_uncommitted_subject_values(false);
+    // After rewriting the v1 values (as a rotation job would), the count is 0.
+    for i in [3, 4] {
+        let subject = if i % 2 == 0 { ALICE } else { BOB };
+        let v2 = e
+            .protect_subject_field(&ctx(&rows[i]), b"1990-04-01", subject, Some(ORG))
+            .unwrap();
+        put(&rows[i], subject, &v2);
+    }
+    let all = e
+        .count_subject_values(
+            source.clone(),
+            "patients",
+            "date_of_birth",
+            Some(ORG),
+            None,
+            100,
+        )
+        .unwrap();
+    assert_eq!((all.committed, all.uncommitted, all.done), (5, 0, true));
+    // Only Mode C fields; batch limits as for rotation.
     assert_eq!(
-        reason(strict.open_subject_field(&ctx(ROW_A), &v1, ALICE)),
-        Reason::SubjectValueUncommitted
+        reason(e.count_subject_values(source.clone(), "patients", "notes", Some(ORG), None, 10)),
+        Reason::PolicyNotSupported
     );
     assert_eq!(
-        *strict.open_subject_field(&ctx(ROW_A), &v2, ALICE).unwrap(),
-        b"1990-04-01"
+        reason(e.count_subject_values(source, "patients", "date_of_birth", Some(ORG), None, 0)),
+        Reason::InvalidInput
     );
 }

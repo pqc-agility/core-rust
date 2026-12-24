@@ -390,6 +390,13 @@ fn jobs(db: Db, host: &str, port: &str) {
         &json!({"job_id": job, "reason": "validated", "actor": approver}),
     )
     .unwrap();
+    // The format count (old and new Mode C values) is for Mode C columns only.
+    let count = json!({"layout": layout, "table": "customers_example", "column": "email",
+                       "org_id": org, "limit": 10});
+    assert_eq!(
+        h.engine("count_subject_values", &count).unwrap_err()["reason"],
+        "policy_not_supported"
+    );
     // A bad layout is a request error, not a database one.
     let mut bad = batch(&Value::Null);
     bad["layout"] = json!({"kind": "inline", "table": "customers_example"});
