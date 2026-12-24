@@ -10,7 +10,7 @@ build() { # example (or PACKAGE and EXAMPLES=--examples)
     cd /tls; new="openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
     $new -x509 -days 7 -keyout ca.key -out ca.crt -subj "/CN=benchmark CA"
     $new -keyout server.key -out server.csr -subj "/CN=pqca databases"
-    echo "subjectAltName=DNS:pqca-bench-db,DNS:pqca-bench-vault,DNS:pqca-soak-postgresql,DNS:pqca-soak-mysql,DNS:pqca-soak-mariadb" > ext
+    echo "subjectAltName=DNS:pqca-bench-db,DNS:pqca-bench-vault,DNS:pqca-bench-proxy,DNS:pqca-soak-postgresql,DNS:pqca-soak-mysql,DNS:pqca-soak-mariadb" > ext
     openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 7 -extfile ext -out server.crt' 2>/dev/null
 }
 

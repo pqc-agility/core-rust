@@ -82,6 +82,49 @@ Operations per second, compared with the shared key:
 
 Two measurements varied by about 13% between repetitions, each because of a single outlying repetition; the tables use the middle one.
 
+## When something fails: `failures.sh`
+
+`failures.sh` keeps one `Engine` busy (`examples/failures.rs`: 8 threads, 40 rounds a second each; a round protects a value, searches for it, opens it, and opens one protected earlier, and checks every result) while it breaks what the engine depends on. The engine reaches the database and OpenBao through [Toxiproxy](https://github.com/Shopify/toxiproxy) 2.12.0 (checked against its published SHA-256), which can cut, reset, hold or delay connections; containers are also frozen and restarted. The library's timeout was 2 seconds (`PQCA_DB_TIMEOUT_MS`, `PQCA_VAULTRT_TIMEOUT_MS`). Every line of `results-failures.csv` is one second: the fault, correct and failed rounds, the failure reasons, the slowest round, memory, open files and threads. `failures_table.py` summarizes it.
+
+24 December 2026, the library of commit `e2ab11c` (`0.1.0-beta.5` and later commits these calls do not use):
+
+| Fault | PostgreSQL 19.0 | MySQL 8.4 | MariaDB 12.3.3 |
+| :--- | :--- | :--- | :--- |
+| Frozen for 15 s (the server stops answering) | `store_busy`, `store_unavailable`; slowest 3.1 s; back after 1 s | `store_unavailable`; 2.0 s; back at once | the same as MySQL |
+| Connections reset, 3 s | `store_unavailable` at once; back after 1 s | the same | the same |
+| Unreachable, 10 s | `store_unavailable` at once; back at once | the same; back after 1 s | the same; back after 1 s |
+| Connections held, no answer, 15 s | `store_busy`, `store_unavailable`; slowest 3.1 s; back after 1 s | `store_unavailable`; 2.0 s; back after 1 s | the same as MySQL |
+| Restarted, at a new address (connecting directly) | back 2 s after the restart | back after 3 s | back after 2 s |
+
+- **No wrong value** in any run: 366,351 correct rounds, each checked, including a value protected earlier opened again in every round; 21,114 rounds failed with a reason.
+- **Every failure had a reason** for the application: `store_unavailable` (try again shortly), `store_busy` (the pool was full while the database did not answer). None was reported as tampering, a wrong key or an internal error.
+- **Each call ended within the timeout and 1 second** (at most 3.1 s with a 2 s timeout): no call waited for the database to come back.
+- **Recovery needed no restart** of the application: at most 3 s after the database was back.
+- **Memory, files and threads** stayed level with PostgreSQL (12 to 15 MB). With MySQL and MariaDB the client's memory rose during the faults (from 15 MB to between 48 and 72 MB) and stayed there, as in the 8-hour run, where it levelled off: memory the C library keeps for reuse after reconnections.
+- **Restarts are measured without the proxy** (`RESTART=1`): Toxiproxy dials the database in the loop that accepts connections, so a dial to the old address held up every new connection for up to 2 minutes, whatever the client did.
+
+**Distance:** with 1, 10 and 50 ms added to each round trip, a round took about 5 round trips with PostgreSQL and about 9 with MySQL and MariaDB; with 50 ms, 31 rounds a second instead of 320 with PostgreSQL, 17 with MySQL. No errors.
+
+**OpenBao** (keys in OpenBao 2.7.3, KV version 2, PostgreSQL for the rest), the same faults, then a restart (OpenBao comes back sealed), sealed for 15 s, and the engine's token revoked:
+
+| Key cache | During faults of OpenBao | After its token is revoked |
+| :--- | :--- | :--- |
+| On, 300 s (the default) | No errors while frozen, reset, unreachable, held, 50 ms away, or sealed: the cache served every call. Errors (`store_unavailable`) only once the cached keys had expired during the 100 s restart; back 1 s after unsealing | No errors in the 7 s measured: cached keys are used until they expire |
+| Off, 0 s | `store_unavailable`; slowest 6.5 s (3 tries of 2 s); back within 1 s | `store_refused` on every call: a configuration error, not worth repeating |
+
+**A key rotation under faults** (`failures.sh rotation`, `examples/faults/rotation_faults.rs`, `results-rotation-faults.csv`): 200 values in batches of 20. Each step was called first with the database unreachable, then with the connection cut after a random number of bytes, then repeated until it worked, as a job runner would: 96 calls. All 58 calls under a fault failed with `store_unavailable` within 29 ms; all 38 repeats worked. Adding a key version and planning the job create a record each time, so they were tried only with the database unreachable. Afterwards all 200 values were under the new version, opened to their text, and were found by their blind index; the audit chain (12 events) matched signed checkpoints taken before and after.
+
+**Requests to OpenBao per call** (`failures.sh openbao-reads`, OpenBao's audit log, `results-openbao-reads.csv`, 100 calls of each):
+
+| Key cache | Shared key: protect / search / open | Public-key envelope: protect / search / open |
+| :--- | :--- | :--- |
+| Off | 6 / 3 / 6 | 8 / 4 / 9 |
+| On, 300 s | 0 / 0 / 0 | 0 / 0 / 0.05 |
+
+With the cache off, each call reads each of its keys twice: the C interface turns values into their stored form and back, and each conversion looks the keys up again. A fix is planned.
+
+**Python and PHP** (`BINDING=python` or `php`, `BINDING_DIR`): the packages, in one process at 50 rounds a second, with the database frozen, unreachable and holding connections. Every failure reached the application as `PqcaError` (Python) or `PqcaException` (PHP) with the reason `store_unavailable`, within 3.2 s; back within 1 s; memory level (Python 25 to 26 MB, PHP 32 to 33 MB). Results in each package's `benchmarks/failures.csv`.
+
 ## A long run
 
 ```bash

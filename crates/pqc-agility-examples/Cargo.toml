@@ -16,3 +16,8 @@ pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc" }
 pqc-agility-store-postgres = { path = "../pqc-agility-store-postgres" }
 serde_json = "1"
 uuid = { version = "1.29", features = ["v7"] }
+
+# Run by benchmarks/failures.sh (needs Toxiproxy), not with the other examples.
+[[example]]
+name = "rotation_faults"
+path = "faults/rotation_faults.rs"

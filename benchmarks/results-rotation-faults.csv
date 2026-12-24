@@ -1,0 +1,99 @@
+step,fault,outcome,ms
+add_key_version,unreachable,store_unavailable,1
+add_key_version,repeat 1,succeeded,101
+plan_rotation,unreachable,store_unavailable,0
+plan_rotation,repeat 1,store_unavailable,0
+plan_rotation,repeat 2,succeeded,33
+approve_rotation,unreachable,store_unavailable,1
+approve_rotation,cut after 3586 bytes,store_unavailable,16
+approve_rotation,repeat 1,succeeded,23
+start_rotation,unreachable,store_unavailable,0
+start_rotation,cut after 1475 bytes,store_unavailable,4
+start_rotation,repeat 1,succeeded,24
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 3236 bytes,store_unavailable,14
+rotate_batch,repeat 1,store_unavailable,17
+rotate_batch,repeat 2,succeeded,732
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 1326 bytes,store_unavailable,4
+rotate_batch,repeat 1,store_unavailable,13
+rotate_batch,repeat 2,succeeded,719
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 4087 bytes,store_unavailable,16
+rotate_batch,repeat 1,succeeded,715
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 1915 bytes,store_unavailable,4
+rotate_batch,repeat 1,store_unavailable,14
+rotate_batch,repeat 2,succeeded,714
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 5682 bytes,store_unavailable,14
+rotate_batch,repeat 1,succeeded,718
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 4409 bytes,store_unavailable,15
+rotate_batch,repeat 1,succeeded,714
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 2308 bytes,store_unavailable,9
+rotate_batch,repeat 1,store_unavailable,13
+rotate_batch,repeat 2,succeeded,718
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 5657 bytes,store_unavailable,15
+rotate_batch,repeat 1,succeeded,722
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 3701 bytes,store_unavailable,15
+rotate_batch,repeat 1,succeeded,712
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 4473 bytes,store_unavailable,14
+rotate_batch,repeat 1,succeeded,696
+rotate_batch,unreachable,store_unavailable,0
+rotate_batch,cut after 5744 bytes,store_unavailable,15
+rotate_batch,repeat 1,succeeded,14
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 806 bytes,store_unavailable,4
+validate_batch,repeat 1,store_unavailable,13
+validate_batch,repeat 2,succeeded,804
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 4420 bytes,store_unavailable,17
+validate_batch,repeat 1,succeeded,762
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 4698 bytes,store_unavailable,13
+validate_batch,repeat 1,succeeded,770
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 4535 bytes,store_unavailable,13
+validate_batch,repeat 1,succeeded,772
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 1897 bytes,store_unavailable,5
+validate_batch,repeat 1,store_unavailable,12
+validate_batch,repeat 2,succeeded,810
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 5562 bytes,store_unavailable,13
+validate_batch,repeat 1,succeeded,778
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 5045 bytes,store_unavailable,13
+validate_batch,repeat 1,succeeded,781
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 2810 bytes,store_unavailable,14
+validate_batch,repeat 1,store_unavailable,12
+validate_batch,repeat 2,succeeded,782
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 2679 bytes,store_unavailable,11
+validate_batch,repeat 1,store_unavailable,14
+validate_batch,repeat 2,succeeded,787
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 4339 bytes,store_unavailable,13
+validate_batch,repeat 1,succeeded,778
+validate_batch,unreachable,store_unavailable,0
+validate_batch,cut after 5185 bytes,store_unavailable,15
+validate_batch,repeat 1,succeeded,15
+count_values,unreachable,store_unavailable,0
+count_values,cut after 4743 bytes,store_unavailable,13
+count_values,repeat 1,succeeded,14
+record_checks,unreachable,store_unavailable,2
+record_checks,cut after 737 bytes,store_unavailable,6
+record_checks,repeat 1,succeeded,44
+complete_validation,unreachable,store_unavailable,0
+complete_validation,cut after 4438 bytes,succeeded,26
+cut_over,unreachable,store_unavailable,0
+cut_over,cut after 5286 bytes,store_unavailable,29
+cut_over,repeat 1,succeeded,42
+final check,all values,repeated after store_unavailable: 2,0
+result,passed,200 values rotated and checked,12 audit events verified
