@@ -13,8 +13,8 @@ keywords = ["post-quantum", "aws", "kms", "key-wrapping", "encryption"]
 categories = ["cryptography"]
 
 [dependencies]
-pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.4" }
-pqc-agility-aws-client = { path = "../pqc-agility-aws-client", version = "=0.1.0-beta.4" }
+pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.5" }
+pqc-agility-aws-client = { path = "../pqc-agility-aws-client", version = "=0.1.0-beta.5" }
 base64 = "0.22"
 serde_json = "1"
 zeroize = "1"

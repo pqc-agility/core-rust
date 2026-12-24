@@ -13,15 +13,15 @@ keywords = ["post-quantum", "cryptography", "encryption", "pqc", "ml-kem"]
 categories = ["cryptography"]
 
 [dependencies]
-pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.4" }
-pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc", version = "=0.1.0-beta.4" }
-pqc-agility-provider-rustcrypto = { path = "../pqc-agility-provider-rustcrypto", version = "=0.1.0-beta.4" }
-pqc-agility-keywrap-awskms = { path = "../pqc-agility-keywrap-awskms", version = "=0.1.0-beta.4" }
-pqc-agility-keywrap-transit = { path = "../pqc-agility-keywrap-transit", version = "=0.1.0-beta.4" }
-pqc-agility-secrets-aws = { path = "../pqc-agility-secrets-aws", version = "=0.1.0-beta.4" }
-pqc-agility-secrets-vault = { path = "../pqc-agility-secrets-vault", version = "=0.1.0-beta.4" }
-pqc-agility-store-mysql = { path = "../pqc-agility-store-mysql", version = "=0.1.0-beta.4" }
-pqc-agility-store-postgres = { path = "../pqc-agility-store-postgres", version = "=0.1.0-beta.4" }
+pqc-agility-core = { path = "../pqc-agility-core", version = "=0.1.0-beta.5" }
+pqc-agility-provider-aws-lc = { path = "../pqc-agility-provider-aws-lc", version = "=0.1.0-beta.5" }
+pqc-agility-provider-rustcrypto = { path = "../pqc-agility-provider-rustcrypto", version = "=0.1.0-beta.5" }
+pqc-agility-keywrap-awskms = { path = "../pqc-agility-keywrap-awskms", version = "=0.1.0-beta.5" }
+pqc-agility-keywrap-transit = { path = "../pqc-agility-keywrap-transit", version = "=0.1.0-beta.5" }
+pqc-agility-secrets-aws = { path = "../pqc-agility-secrets-aws", version = "=0.1.0-beta.5" }
+pqc-agility-secrets-vault = { path = "../pqc-agility-secrets-vault", version = "=0.1.0-beta.5" }
+pqc-agility-store-mysql = { path = "../pqc-agility-store-mysql", version = "=0.1.0-beta.5" }
+pqc-agility-store-postgres = { path = "../pqc-agility-store-postgres", version = "=0.1.0-beta.5" }
 serde_json = "1"
 base64 = "0.22"
 zeroize = "1"
