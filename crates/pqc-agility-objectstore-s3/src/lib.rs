@@ -38,10 +38,14 @@ pub struct S3Config {
     pub retries: u32,
     /// Permit `http://` (local servers only).
     pub allow_plain_http: bool,
+    /// Permit TLS 1.2. Off by default: only TLS 1.3 has the post-quantum hybrid key exchange, and
+    /// Amazon S3 negotiates TLS 1.3 with `X25519MLKEM768`. Set it only for an S3-compatible store
+    /// (Ceph RGW, MinIO, SeaweedFS, a proxy in front of one) whose TLS endpoint lacks TLS 1.3.
+    pub allow_tls12: bool,
 }
 
 impl S3Config {
-    /// Defaults: path-style off, 10-second timeout, 2 retries, HTTPS only.
+    /// Defaults: path-style off, 10-second timeout, 2 retries, HTTPS only, TLS 1.3 only.
     pub fn new(endpoint: impl Into<String>, region: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
@@ -50,6 +54,7 @@ impl S3Config {
             timeout: Duration::from_secs(10),
             retries: 2,
             allow_plain_http: false,
+            allow_tls12: false,
         }
     }
 }
@@ -116,7 +121,7 @@ impl S3Bucket {
             .user_agent("pqc-agility-objectstore-s3")
             .tls_config(
                 ureq::tls::TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(tls_provider())
+                    .unversioned_rustls_crypto_provider(tls_provider(!config.allow_tls12))
                     .build(),
             )
             .build()
@@ -368,19 +373,46 @@ mod tests {
 /// `X25519MLKEM768` first, so key material in transit is protected against recorded-traffic
 /// ("harvest now, decrypt later") attacks wherever the server supports it (Blueprint Sections 5
 /// and 7.7). Without it, ureq falls back to the ring provider, which offers only classical groups.
-fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+/// With `tls13_only`, only its TLS 1.3 cipher suites: the client has no version setting, and
+/// without TLS 1.2 suites a TLS 1.2 handshake cannot succeed.
+fn tls_provider(tls13_only: bool) -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if tls13_only {
+        provider
+            .cipher_suites
+            .retain(|s| s.version() == &rustls::version::TLS13);
+    }
+    std::sync::Arc::new(provider)
 }
 
 #[cfg(test)]
 mod tls_tests {
     #[test]
     fn hybrid_post_quantum_key_exchange_is_preferred() {
-        let groups: Vec<_> = super::tls_provider()
+        let groups: Vec<_> = super::tls_provider(true)
             .kx_groups
             .iter()
             .map(|g| g.name())
             .collect();
         assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[test]
+    fn tls13_only_unless_tls12_is_allowed() {
+        assert!(!crate::S3Config::new("https://s3.example", "eu-west-2").allow_tls12);
+        let all = super::tls_provider(false);
+        let only = super::tls_provider(true);
+        assert!(
+            all.cipher_suites
+                .iter()
+                .any(|s| s.version() == &rustls::version::TLS12)
+        );
+        assert!(!only.cipher_suites.is_empty());
+        assert!(
+            only.cipher_suites
+                .iter()
+                .all(|s| s.version() == &rustls::version::TLS13)
+        );
+        assert_eq!(only.kx_groups.len(), all.kx_groups.len());
     }
 }

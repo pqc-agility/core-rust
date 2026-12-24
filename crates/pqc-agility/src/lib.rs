@@ -677,8 +677,9 @@ impl Deployment {
                 let kms = |e: pqc_agility_keywrap_awskms::AwsKmsError| {
                     Error::config(format!("key_wrapping ({prefix}): {e}"))
                 };
-                let c = pqc_agility_keywrap_awskms::AwsKmsConfig::from_env(prefix)
+                let mut c = pqc_agility_keywrap_awskms::AwsKmsConfig::from_env(prefix)
                     .map_err(|e| Error::config(format!("key_wrapping ({prefix}): {e}")))?;
+                self.production_tls13(&mut c.tls13_only);
                 if !self.development && c.allow_plain_http {
                     return Err(Error::config(
                         "key_wrapping: plain HTTP is refused in the production profile",
@@ -736,7 +737,7 @@ impl Deployment {
         Ok(cfg)
     }
 
-    /// In the production profile, a database or Vault connection without `TLS_MIN_VERSION` uses
+    /// In the production profile, a database, Vault, or AWS connection without `TLS_MIN_VERSION` uses
     /// TLS 1.3 only: TLS 1.2 has no post-quantum key exchange, so traffic recorded today could be
     /// decrypted later. `TLS_MIN_VERSION=1.2` is the explicit opt-out for a server without TLS 1.3.
     fn production_tls13(&self, tls13_only: &mut Option<bool>) {
@@ -806,7 +807,9 @@ impl Deployment {
                 let aws = |e: pqc_agility_secrets_aws::AwsError| {
                     Error::config(format!("secrets ({env_prefix}): {e}"))
                 };
-                let c = pqc_agility_secrets_aws::AwsConfig::from_env(env_prefix).map_err(aws)?;
+                let mut c =
+                    pqc_agility_secrets_aws::AwsConfig::from_env(env_prefix).map_err(aws)?;
+                self.production_tls13(&mut c.tls13_only);
                 if !self.development && c.allow_plain_http {
                     return Err(Error::config(
                         "secrets: plain HTTP is refused in the production profile",

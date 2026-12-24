@@ -185,8 +185,11 @@ impl AuditCheckpoints {
             SignerSpec::AwsKms { prefix, key } => {
                 let err =
                     |e: String| Error::config(format!("audit_checkpoints.signer ({prefix}): {e}"));
-                let c = pqc_agility_keywrap_awskms::AwsKmsConfig::from_env(prefix)
+                let mut c = pqc_agility_keywrap_awskms::AwsKmsConfig::from_env(prefix)
                     .map_err(|e| err(e.to_string()))?;
+                if !self.development && c.tls13_only.is_none() {
+                    c.tls13_only = Some(true);
+                }
                 plain_http(c.allow_plain_http)?;
                 Arc::new(
                     pqc_agility_keywrap_awskms::AwsKmsCheckpointSigner::new(

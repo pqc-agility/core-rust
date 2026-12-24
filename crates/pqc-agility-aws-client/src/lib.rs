@@ -74,6 +74,12 @@ pub struct AwsConfig {
     pub retries: u32,
     /// Permit `http://` endpoints (local emulators only).
     pub allow_plain_http: bool,
+    /// Lowest TLS version (`{prefix}_TLS_MIN_VERSION`, `1.2` or `1.3`). `None` (not set): TLS 1.2
+    /// or 1.3; the production profile of `pqc-agility` then requires TLS 1.3, the only version
+    /// with the post-quantum hybrid key exchange (AWS KMS, Secrets Manager and S3 endpoints
+    /// negotiate TLS 1.3 with `X25519MLKEM768`). `Some(true)`: TLS 1.3 only. `Some(false)`: TLS 1.2
+    /// allowed explicitly, for an endpoint (a proxy, a VPC endpoint service) without TLS 1.3.
+    pub tls13_only: Option<bool>,
 }
 
 impl AwsConfig {
@@ -86,6 +92,7 @@ impl AwsConfig {
             timeout: Duration::from_secs(5),
             retries: 2,
             allow_plain_http: false,
+            tls13_only: None,
         }
     }
 
@@ -108,7 +115,18 @@ impl AwsConfig {
             c.retries = r.parse().map_err(|_| AwsError::Config("RETRIES"))?;
         }
         c.allow_plain_http = var("ALLOW_PLAIN_HTTP").is_some_and(|v| v == "true");
+        c.tls13_only = tls_min_version(var("TLS_MIN_VERSION").as_deref())?;
         Ok(c)
+    }
+}
+
+/// `TLS_MIN_VERSION`: not set, `1.3` (TLS 1.3 only), or `1.2` (TLS 1.2 allowed explicitly).
+fn tls_min_version(value: Option<&str>) -> Result<Option<bool>, AwsError> {
+    match value {
+        None => Ok(None),
+        Some("1.3") => Ok(Some(true)),
+        Some("1.2") => Ok(Some(false)),
+        Some(_) => Err(AwsError::Config("TLS_MIN_VERSION must be 1.2 or 1.3")),
     }
 }
 
@@ -200,7 +218,9 @@ impl AwsJsonClient {
             .user_agent(user_agent)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(tls_provider())
+                    .unversioned_rustls_crypto_provider(tls_provider(
+                        config.tls13_only == Some(true),
+                    ))
                     .build(),
             )
             .build()
@@ -306,9 +326,17 @@ impl AwsJsonClient {
 }
 
 /// TLS over the aws-lc-rs provider, whose default key-exchange groups put the post-quantum hybrid
-/// `X25519MLKEM768` first (Blueprint Sections 5 and 7.7).
-fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+/// `X25519MLKEM768` first (Blueprint Sections 5 and 7.7). With `tls13_only`, only its TLS 1.3
+/// cipher suites: the client has no version setting, and without TLS 1.2 suites a TLS 1.2
+/// handshake cannot succeed.
+fn tls_provider(tls13_only: bool) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if tls13_only {
+        provider
+            .cipher_suites
+            .retain(|s| s.version() == &rustls::version::TLS13);
+    }
+    Arc::new(provider)
 }
 
 #[cfg(test)]
@@ -346,7 +374,38 @@ mod tests {
 
     #[test]
     fn hybrid_post_quantum_key_exchange_is_preferred() {
-        let groups: Vec<_> = tls_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let groups: Vec<_> = tls_provider(false)
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
         assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
+
+    #[test]
+    fn tls13_only_keeps_only_tls13_suites() {
+        let all = tls_provider(false);
+        let only = tls_provider(true);
+        assert!(
+            all.cipher_suites
+                .iter()
+                .any(|s| s.version() == &rustls::version::TLS12)
+        );
+        assert!(!only.cipher_suites.is_empty());
+        assert!(
+            only.cipher_suites
+                .iter()
+                .all(|s| s.version() == &rustls::version::TLS13)
+        );
+        assert_eq!(only.kx_groups.len(), all.kx_groups.len());
+    }
+
+    #[test]
+    fn tls_min_version_values() {
+        assert_eq!(tls_min_version(None).unwrap(), None);
+        assert_eq!(tls_min_version(Some("1.3")).unwrap(), Some(true));
+        assert_eq!(tls_min_version(Some("1.2")).unwrap(), Some(false));
+        assert!(tls_min_version(Some("1.1")).is_err());
+        assert!(tls_min_version(Some("TLSv1.3")).is_err());
     }
 }
