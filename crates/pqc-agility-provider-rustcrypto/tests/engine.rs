@@ -408,7 +408,7 @@ fn mode_b_write_only_deployment() {
         .unwrap();
     assert_eq!(
         reason(s.engine.open_field(&ctx("email"), &w)),
-        Reason::AlgorithmMismatch
+        Reason::DecryptionKeyMissing
     );
 }
 

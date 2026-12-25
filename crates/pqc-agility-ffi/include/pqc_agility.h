@@ -32,6 +32,10 @@
  * Status codes: PQCA_OK; PQCA_ERROR (*error_json = {"reason", "message", "correlation_id"});
  * PQCA_INVALID_ARGUMENT (null pointer or text that is not UTF-8).
  *
+ * Requests are JSON objects (strict: a name twice in one object is refused). A field the
+ * operation does not read is refused before the operation runs, with reason "invalid_request"
+ * and message "request: unknown key <name>" (of several, the smallest name by bytes).
+ *
  * Handles are numbers, not pointers; 0 is never a handle and numbers are never reused. A closed
  * or unknown handle is refused with reason "closed", another kind's handle with
  * "invalid_handle", and a handle opened before fork() and used in the child with "forked";

@@ -163,7 +163,9 @@ fn load(engine: &EngineHandle, org: &str, threads: usize, lasting: Duration, nam
                     let begin = Instant::now();
                     let result = call(engine, "protect_field", &request).and_then(|stored| {
                         request["value"] = stored;
-                        request.as_object_mut().unwrap().remove("plaintext_b64");
+                        let fields = request.as_object_mut().unwrap();
+                        fields.remove("plaintext_b64");
+                        fields.remove("org_id"); // opening reads the org from the value
                         call(engine, "open_field", &request)
                     });
                     let took = begin.elapsed();

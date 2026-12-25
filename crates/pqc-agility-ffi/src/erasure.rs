@@ -71,6 +71,7 @@ impl ErasureHandle {
             return Ok(out);
         }
         let req = parse(request_json)?;
+        crate::operations::check_fields(crate::operations::ERASURE_FIELDS, operation, &req)?;
         let org = opt_str(&req, "org_id")?;
         let subject = || str_field(&req, "data_subject_id");
         let e = &self.inner;

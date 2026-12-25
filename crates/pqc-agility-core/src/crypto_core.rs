@@ -103,6 +103,9 @@ pub enum Reason {
     /// A Mode C value written before the subject key commitment (`DB_FIELD_SUBJECT:v1`), refused
     /// because the deployment no longer accepts such values.
     SubjectValueUncommitted,
+    /// A Mode B value was opened with a key set that holds only the KEM public key: such a key
+    /// set can write values but not read them.
+    DecryptionKeyMissing,
 }
 
 impl Reason {
@@ -136,6 +139,7 @@ impl Reason {
             Self::IoFailed => "io_failed",
             Self::SubjectErased => "subject_erased",
             Self::SubjectKeyMismatch => "subject_key_mismatch",
+            Self::DecryptionKeyMissing => "decryption_key_missing",
             Self::SubjectValueUncommitted => "subject_value_uncommitted",
         }
     }
@@ -1108,7 +1112,7 @@ impl CryptoCore {
             } => {
                 let private_key = private_key
                     .as_ref()
-                    .ok_or(CryptoError::new(Reason::AlgorithmMismatch))?;
+                    .ok_or(CryptoError::new(Reason::DecryptionKeyMissing))?;
                 let kem_ciphertext =
                     kem_ciphertext.ok_or(CryptoError::new(Reason::ValueMalformed))?;
                 let ctx = kem_ctx(&key.binding, algorithm, public_key, kem_ciphertext);

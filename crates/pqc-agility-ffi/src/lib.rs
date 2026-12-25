@@ -230,6 +230,479 @@ pub mod operations {
         "verify",
     ];
 
+    /// The request fields each operation reads, by handle kind. A request with any other field is
+    /// refused before the operation runs (`invalid_request`, "request: unknown key {name}", the
+    /// smallest unknown name by bytes), as the deployment configuration and the key imports are.
+    pub(crate) const ENGINE_FIELDS: &[(&str, &[&str])] = &[
+        (
+            "protect_field",
+            &[
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "plaintext_b64",
+                "org_id",
+            ],
+        ),
+        (
+            "open_field",
+            &["table", "column", "record_pk", "row_version", "value"],
+        ),
+        ("blind_index_query", &["table", "column", "value", "org_id"]),
+        (
+            "protect_subject_field",
+            &[
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "plaintext_b64",
+                "data_subject_id",
+                "org_id",
+            ],
+        ),
+        (
+            "open_subject_field",
+            &[
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "value",
+                "data_subject_id",
+            ],
+        ),
+        (
+            "seal_wire",
+            &[
+                "payload_b64",
+                "channel",
+                "org_id",
+                "counterparty_id",
+                "internal_receiver_org_id",
+                "message_id",
+                "endpoint",
+                "session_id",
+                "stream_id",
+                "sequence",
+            ],
+        ),
+        ("open_wire", &["channel", "org_id", "endpoint", "envelope"]),
+        ("public_keys", &["org_id", "key_label", "key_version"]),
+        ("invalidate_counterparty", &["counterparty_id"]),
+        ("clear_wire_cache", &[]),
+        (
+            "rotate_batch",
+            &[
+                "layout",
+                "target_env_prefix",
+                "table",
+                "column",
+                "org_id",
+                "target_version",
+                "after",
+                "limit",
+            ],
+        ),
+        (
+            "validate_batch",
+            &[
+                "layout",
+                "target_env_prefix",
+                "table",
+                "column",
+                "org_id",
+                "target_version",
+                "after",
+                "limit",
+                "report",
+            ],
+        ),
+        (
+            "count_subject_values",
+            &[
+                "layout",
+                "target_env_prefix",
+                "table",
+                "column",
+                "org_id",
+                "after",
+                "limit",
+            ],
+        ),
+    ];
+    pub(crate) const PROVISIONING_FIELDS: &[(&str, &[&str])] = &[
+        (
+            "add_key_version",
+            &[
+                "actor",
+                "org_id",
+                "key_label",
+                "encryption_algorithm",
+                "kem_algorithm",
+                "ds_algorithm",
+                "blind_index_algorithm",
+                "subject_kek",
+            ],
+        ),
+        (
+            "change_key_status",
+            &[
+                "actor",
+                "org_id",
+                "key_label",
+                "key_version",
+                "status",
+                "reason",
+            ],
+        ),
+        (
+            "upsert_field_policy",
+            &[
+                "actor",
+                "service_name",
+                "table_name",
+                "column_name",
+                "classification",
+                "key_label",
+                "data_subject_scope",
+                "blind_index_mode",
+                "normalization_rule",
+                "compound_columns",
+                "active",
+            ],
+        ),
+        (
+            "assign_profile",
+            &[
+                "actor",
+                "org_id",
+                "counterparty_id",
+                "profile_name",
+                "effective_from",
+            ],
+        ),
+        ("evaluate_policy", &["actor", "as_of"]),
+        (
+            "list_actions",
+            &["states", "org_id", "key_label", "after", "limit"],
+        ),
+        (
+            "set_action_state",
+            &["actor", "action_id", "state", "reason"],
+        ),
+        ("verify_audit_chain", &["checkpoints", "include_stored"]),
+        ("write_checkpoint", &[]),
+        ("checkpoints", &[]),
+        ("generate_checkpoint_key", &[]),
+        ("export_cbom", &["include_tenants", "include_nodes"]),
+        (
+            "register_counterparty",
+            &["actor", "org_id", "partner_org_id", "display_name"],
+        ),
+        (
+            "set_counterparty_status",
+            &["actor", "counterparty_id", "status", "reason"],
+        ),
+        (
+            "import_counterparty_keys",
+            &[
+                "actor",
+                "counterparty_id",
+                "key_label",
+                "key_version",
+                "encryption",
+                "signature",
+            ],
+        ),
+        (
+            "upsert_wire_channel_policy",
+            &[
+                "actor",
+                "org_id",
+                "counterparty_id",
+                "channel",
+                "direction",
+                "signer_key_label",
+                "recipient_key_label",
+                "replay_window_seconds",
+                "enabled",
+            ],
+        ),
+        (
+            "plan_rotation",
+            &[
+                "actor",
+                "org_id",
+                "key_label",
+                "from_version",
+                "to_version",
+                "source_replica_ref",
+                "target_database_ref",
+            ],
+        ),
+        ("approve_rotation", &["actor", "job_id"]),
+        ("start_rotation", &["actor", "job_id"]),
+        ("cancel_rotation", &["actor", "job_id"]),
+        (
+            "record_checks",
+            &["actor", "job_id", "table_name", "checks"],
+        ),
+        ("complete_validation", &["actor", "job_id"]),
+        ("cut_over", &["actor", "job_id", "reason"]),
+    ];
+    pub(crate) const ERASURE_FIELDS: &[(&str, &[&str])] = &[
+        (
+            "set_retention",
+            &[
+                "actor",
+                "org_id",
+                "data_subject_id",
+                "key_label",
+                "basis_ref",
+                "rule",
+            ],
+        ),
+        (
+            "record_trigger",
+            &[
+                "actor",
+                "org_id",
+                "data_subject_id",
+                "trigger_name",
+                "occurred_on",
+            ],
+        ),
+        (
+            "release_retention",
+            &[
+                "actor",
+                "org_id",
+                "data_subject_id",
+                "key_label",
+                "basis_ref",
+            ],
+        ),
+        (
+            "set_legal_hold",
+            &["actor", "org_id", "data_subject_id", "reason"],
+        ),
+        (
+            "release_legal_hold",
+            &["actor", "org_id", "data_subject_id"],
+        ),
+        (
+            "request_erasure",
+            &[
+                "actor",
+                "org_id",
+                "data_subject_id",
+                "key_label",
+                "request_ref",
+                "today",
+            ],
+        ),
+        ("process_due", &["actor", "today", "limit"]),
+        ("cancel_request", &["actor", "request_id", "reason"]),
+        (
+            "reinstate",
+            &["actor", "org_id", "data_subject_id", "key_label"],
+        ),
+    ];
+    pub(crate) const CORE_FIELDS: &[(&str, &[&str])] = &[
+        (
+            "import_field_keys",
+            &["encryption", "authentication", "blind_index"],
+        ),
+        ("import_wire_keys", &["signer", "recipient"]),
+        ("release_keys", &["keys_id"]),
+        (
+            "protect_field",
+            &[
+                "keys_id",
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "plaintext_b64",
+                "normalized_for_index",
+            ],
+        ),
+        (
+            "open_field",
+            &[
+                "keys_id",
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "value",
+            ],
+        ),
+        (
+            "blind_indexes",
+            &["keys_id", "table", "column", "normalized"],
+        ),
+        (
+            "protect_log_field",
+            &[
+                "keys_id",
+                "log_stream",
+                "field_name",
+                "log_event_id",
+                "plaintext_b64",
+            ],
+        ),
+        (
+            "open_log_field",
+            &[
+                "keys_id",
+                "log_stream",
+                "field_name",
+                "log_event_id",
+                "value",
+            ],
+        ),
+        (
+            "protect_subject_field",
+            &[
+                "keys_id",
+                "subject_key_b64",
+                "data_subject_id",
+                "subject_key_id",
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "plaintext_b64",
+                "normalized_for_index",
+            ],
+        ),
+        (
+            "verify_subject_field",
+            &[
+                "keys_id",
+                "data_subject_id",
+                "subject_key_id",
+                "table",
+                "column",
+                "record_pk",
+                "row_version",
+                "value",
+            ],
+        ),
+        ("decrypt_subject_field", &["verified_id", "subject_key_b64"]),
+        ("parse_wire", &["envelope"]),
+        ("seal_wire", &["keys_id", "payload_b64", "header"]),
+        (
+            "open_wire",
+            &[
+                "keys_id",
+                "envelope",
+                "receiver_org_id",
+                "channel",
+                "now_epoch_ms",
+                "window_ms",
+                "last_sequence",
+                "message_id_seen",
+                "endpoint",
+            ],
+        ),
+        ("file_prefix_length", &["head_b64"]),
+        ("file_footer_length", &["tail_b64"]),
+        ("seal_file_start", &["keys_id", "file_id", "chunk_size"]),
+        (
+            "seal_file_chunk",
+            &["file_state_id", "plaintext_b64", "is_final"],
+        ),
+        ("seal_file_finish", &["file_state_id"]),
+        ("open_file_start", &["keys_id", "prefix_b64", "footer_b64"]),
+        (
+            "open_file_chunk",
+            &["file_state_id", "index", "ciphertext_b64"],
+        ),
+        ("file_chunk_location", &["file_state_id", "index"]),
+        (
+            "file_chunks_for_range",
+            &["file_state_id", "offset", "length"],
+        ),
+        ("verify_file_start", &["keys_id", "prefix_b64"]),
+        (
+            "verify_file_chunk",
+            &["file_state_id", "ciphertext_b64", "is_final"],
+        ),
+        ("verify_file_finish", &["file_state_id", "footer_b64"]),
+        ("file_close", &["file_state_id"]),
+        ("random_bytes", &["length"]),
+        ("generate_key", &["algorithm"]),
+        ("digest", &["algorithm", "data_b64"]),
+        ("mac", &["algorithm", "key_b64", "data_b64"]),
+        (
+            "mac_verify",
+            &["algorithm", "key_b64", "data_b64", "tag_b64"],
+        ),
+        ("encrypt", &["algorithm", "key_b64", "iv_b64", "data_b64"]),
+        ("decrypt", &["algorithm", "key_b64", "iv_b64", "data_b64"]),
+        ("kem_encapsulate", &["algorithm", "public_key_b64"]),
+        (
+            "kem_decapsulate",
+            &["algorithm", "private_key_b64", "ciphertext_b64"],
+        ),
+        (
+            "sign",
+            &["algorithm", "private_key_b64", "message_b64", "context_b64"],
+        ),
+        (
+            "verify",
+            &[
+                "algorithm",
+                "public_key_b64",
+                "message_b64",
+                "signature_b64",
+                "context_b64",
+            ],
+        ),
+    ];
+
+    /// The request fields `operation` of a handle kind (`engine`, `provisioning`, `erasure`,
+    /// `core`) reads.
+    #[must_use]
+    pub fn request_fields(kind: &str, operation: &str) -> Option<&'static [&'static str]> {
+        let table = match kind {
+            "engine" => ENGINE_FIELDS,
+            "provisioning" => PROVISIONING_FIELDS,
+            "erasure" => ERASURE_FIELDS,
+            "core" => CORE_FIELDS,
+            _ => return None,
+        };
+        table
+            .iter()
+            .find(|(op, _)| *op == operation)
+            .map(|(_, f)| *f)
+    }
+
+    /// Refuses a request object with a field `operation` does not read. Other JSON values are
+    /// left to the operation, which refuses them as before.
+    pub(crate) fn check_fields(
+        table: &[(&str, &[&str])],
+        operation: &str,
+        req: &serde_json::Value,
+    ) -> FfiResult<()> {
+        let allowed = table
+            .iter()
+            .find(|(op, _)| *op == operation)
+            .map_or(&[][..], |(_, f)| *f);
+        if let serde_json::Value::Object(m) = req
+            && let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str()))
+        {
+            return Err(crate::FfiError::request(format!(
+                "request: unknown key {k}"
+            )));
+        }
+        Ok(())
+    }
+
     /// The operations of a handle kind (`engine`, `provisioning`, `erasure`, `core`).
     #[must_use]
     pub fn operations_of(kind: &str) -> Option<&'static [&'static str]> {
@@ -471,7 +944,8 @@ impl EngineHandle {
             return Ok(out);
         }
         let mut req = parse(request_json)?;
-        let result = self.dispatch(operation, &req);
+        let result = operations::check_fields(operations::ENGINE_FIELDS, operation, &req)
+            .and_then(|()| self.dispatch(operation, &req));
         wipe_json(&mut req);
         result
     }
@@ -695,6 +1169,7 @@ impl ProvisioningHandle {
             return Ok(out);
         }
         let req = parse(request_json)?;
+        operations::check_fields(operations::PROVISIONING_FIELDS, operation, &req)?;
         let out = match operation {
             "add_key_version" => {
                 let r = KeyVersionRequest {
@@ -945,6 +1420,46 @@ impl ProvisioningHandle {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn every_operation_lists_its_request_fields() {
+        for kind in ["engine", "provisioning", "erasure", "core"] {
+            let ops = operations::operations_of(kind).unwrap();
+            for op in ops {
+                assert!(
+                    operations::request_fields(kind, op).is_some(),
+                    "{kind} {op}"
+                );
+            }
+            let table = match kind {
+                "engine" => operations::ENGINE_FIELDS,
+                "provisioning" => operations::PROVISIONING_FIELDS,
+                "erasure" => operations::ERASURE_FIELDS,
+                _ => operations::CORE_FIELDS,
+            };
+            assert_eq!(table.len(), ops.len(), "{kind}");
+            for (op, fields) in table {
+                let mut f = fields.to_vec();
+                f.sort_unstable();
+                f.dedup();
+                assert_eq!(f.len(), fields.len(), "{kind} {op} names a field twice");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_request_field_is_refused_before_the_operation_runs() {
+        let req = serde_json::json!({ "length": 16, "zeta": 1, "beta": 2 });
+        let e =
+            operations::check_fields(operations::CORE_FIELDS, "random_bytes", &req).unwrap_err();
+        assert_eq!(e.reason, "invalid_request");
+        assert_eq!(e.message, "request: unknown key beta");
+        let ok = serde_json::json!({ "length": 16 });
+        operations::check_fields(operations::CORE_FIELDS, "random_bytes", &ok).unwrap();
+        let e = operations::check_fields(operations::ENGINE_FIELDS, "clear_wire_cache", &ok)
+            .unwrap_err();
+        assert_eq!(e.message, "request: unknown key length");
+    }
 
     fn err<T: std::fmt::Debug>(r: FfiResult<T>) -> FfiError {
         r.unwrap_err()

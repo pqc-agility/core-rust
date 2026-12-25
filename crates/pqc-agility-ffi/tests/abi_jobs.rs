@@ -466,7 +466,9 @@ fn jobs(db: Db, host: &str, port: &str) {
     let email = protect("newsletter_email", "ana@example.com");
     let tax_id = protect("tax_id", "ABCDE1234F");
     let open_subject = |column: &str, value: &Value| {
-        let mut req = field(column);
+        // Opening reads the org from the stored value's binding, so the request has no org_id.
+        let mut req = json!({"table": "customers", "column": column, "record_pk": [customer],
+                             "data_subject_id": customer});
         req["value"] = value.clone();
         h.engine("open_subject_field", &req)
     };

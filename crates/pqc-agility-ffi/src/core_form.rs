@@ -1003,7 +1003,9 @@ impl CoreHandle {
             return Ok(out);
         }
         let mut req = parse(request_json)?;
-        let result = self.dispatch(operation, &req);
+        let result =
+            crate::operations::check_fields(crate::operations::CORE_FIELDS, operation, &req)
+                .and_then(|()| self.dispatch(operation, &req));
         wipe_json(&mut req);
         result
     }
@@ -1632,13 +1634,13 @@ mod tests {
             ("digest", "HMAC-SHA256", "not a hash"),
             ("sign", "ML-KEM-768", "not a signature"),
         ] {
-            let e = call(
-                &core,
-                op,
-                &json!({"algorithm": alg, "data_b64": "", "private_key_b64": "",
-                "message_b64": ""}),
-            )
-            .unwrap_err();
+            // Only the fields each operation reads, so the algorithm check is what refuses it.
+            let request = match op {
+                "digest" => json!({"algorithm": alg, "data_b64": ""}),
+                "sign" => json!({"algorithm": alg, "private_key_b64": "", "message_b64": ""}),
+                _ => json!({"algorithm": alg}),
+            };
+            let e = call(&core, op, &request).unwrap_err();
             assert_eq!(e.reason, "algorithm_not_served", "{alg}");
             assert!(e.message.contains(why), "{alg}: {}", e.message);
         }

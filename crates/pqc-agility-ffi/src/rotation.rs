@@ -209,6 +209,7 @@ const REASONS: &[Reason] = &[
     Reason::SubjectErased,
     Reason::SubjectKeyMismatch,
     Reason::SubjectValueUncommitted,
+    Reason::DecryptionKeyMissing,
 ];
 
 fn reason(s: &str) -> FfiResult<Reason> {
@@ -564,7 +565,8 @@ mod tests {
             | Reason::IoFailed
             | Reason::SubjectErased
             | Reason::SubjectKeyMismatch
-            | Reason::SubjectValueUncommitted => {}
+            | Reason::SubjectValueUncommitted
+            | Reason::DecryptionKeyMissing => {}
         }
     }
 

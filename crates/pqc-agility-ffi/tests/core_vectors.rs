@@ -1029,10 +1029,13 @@ fn primitives(r: &mut Recorder, keygen: &ProviderChain) {
         ("digest", "HMAC-SHA256"),
         ("sign", "ML-KEM-768"),
     ] {
-        r.err(
-            op,
-            json!({"algorithm": alg, "data_b64": "", "private_key_b64": "", "message_b64": ""}),
-        );
+        // Only the fields each operation reads, so the algorithm check is what refuses it.
+        let request = match op {
+            "digest" => json!({"algorithm": alg, "data_b64": ""}),
+            "sign" => json!({"algorithm": alg, "private_key_b64": "", "message_b64": ""}),
+            _ => json!({"algorithm": alg}),
+        };
+        r.err(op, request);
     }
 }
 
@@ -1071,15 +1074,20 @@ fn keys_and_requests(r: &mut Recorder, keygen: &ProviderChain) {
     );
     let id = mode_a_keys(r, keygen, "patients", "active");
     let field = json!({"keys_id": id, "table": "patients", "column": "mrn", "record_pk": [ROW]});
-    // Recorded as the core answers them (some are accepted).
+    // A missing or malformed field, and a field the operation does not read.
     for request in [
-        with(field.clone(), json!({"value": {}})),
         field.clone(),
         with(field.clone(), json!({"plaintext_b64": "not base64!"})),
         with(field.clone(), json!({"plaintext_b64": "", "extra": 1})),
     ] {
-        r.call("protect_field", request.clone()).ok();
-        r.call("open_field", request).ok();
+        r.err("protect_field", request);
+    }
+    for request in [
+        field.clone(),
+        with(field.clone(), json!({"value": {}})),
+        with(field.clone(), json!({"value": {}, "extra": 1})),
+    ] {
+        r.err("open_field", request);
     }
     r.err(
         "protect_field",

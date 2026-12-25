@@ -190,11 +190,16 @@ fn engine_and_provisioning_through_the_c_functions() {
     )
     .unwrap();
     assert_eq!(q["blind_indexes"][0], stored["blind_index"]);
-    let mut req = ctx.clone();
+    // Opening reads the org from the stored value's binding, so the request has no org_id.
+    let mut open = ctx;
+    if let Some(m) = open.as_object_mut() {
+        m.remove("org_id");
+    }
+    let mut req = open.clone();
     req["value"] = stored.clone();
     let opened = call_engine(engine, "open_field", &req).unwrap();
     assert_eq!(opened["plaintext_b64"], "YWxpY2VAZXhhbXBsZS5jb20=");
-    let mut wrong = ctx;
+    let mut wrong = open;
     wrong["record_pk"] = json!([uuid(6)]);
     wrong["value"] = stored;
     let e = call_engine(engine, "open_field", &wrong).unwrap_err();

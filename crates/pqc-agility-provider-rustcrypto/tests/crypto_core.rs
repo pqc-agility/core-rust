@@ -448,7 +448,7 @@ fn mode_b_writer_cannot_read() {
         .unwrap();
     assert_eq!(
         reason(f.core.open_field(&writer, &ctx(), &v)),
-        Reason::AlgorithmMismatch
+        Reason::DecryptionKeyMissing
     );
 }
 
