@@ -149,6 +149,10 @@ pub struct CoreHandle {
     files: Mutex<HashMap<String, FileState>>,
     /// `subject_values.accept_v1`: whether Mode C values without a key commitment still open.
     accept_v1_subject_values: bool,
+    /// Reference vectors only (feature `kat`): handle ids from a counter instead of the clock
+    /// and the provider's randomness, so recorded randomness is used only by the operations.
+    #[cfg(feature = "kat")]
+    counter_ids: Option<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for CoreHandle {
@@ -319,6 +323,21 @@ impl CoreHandle {
     /// and `io` are read; `io` must be `native` (the host performs I/O) or absent. Other
     /// sections of a deployment configuration are accepted and left to the host.
     pub fn open(config_json: &str) -> FfiResult<Self> {
+        Self::open_with(config_json, None)
+    }
+
+    /// Opens a core handle over a given provider chain, with handle ids from a counter. For the
+    /// reference vectors only (spec/conformance/vectors/core-operations-v1.json): the chain's
+    /// provider replays recorded randomness. Not in release builds.
+    #[cfg(feature = "kat")]
+    #[doc(hidden)]
+    pub fn open_for_vectors(config_json: &str, chain: Arc<ProviderChain>) -> FfiResult<Self> {
+        let mut handle = Self::open_with(config_json, Some(chain))?;
+        handle.counter_ids = Some(std::sync::atomic::AtomicU64::new(1));
+        Ok(handle)
+    }
+
+    fn open_with(config_json: &str, chain: Option<Arc<ProviderChain>>) -> FfiResult<Self> {
         let c = parse(config_json).map_err(|_| FfiError::config("config is not JSON"))?;
         only_keys(
             &c,
@@ -361,7 +380,11 @@ impl CoreHandle {
             }
             Some(other) => return Err(FfiError::config(format!("io {other}"))),
         }
-        let chain = CryptoSettings::parse(&c)?.chain()?;
+        let settings = CryptoSettings::parse(&c)?;
+        let chain = match chain {
+            Some(chain) => chain,
+            None => settings.chain()?,
+        };
         Ok(Self {
             core: CryptoCore::new(chain.clone()),
             chain,
@@ -369,6 +392,8 @@ impl CoreHandle {
             verified: Mutex::new(Verified::default()),
             files: Mutex::new(HashMap::new()),
             accept_v1_subject_values,
+            #[cfg(feature = "kat")]
+            counter_ids: None,
         })
     }
 
@@ -723,6 +748,11 @@ impl CoreHandle {
     }
 
     fn new_id(&self) -> FfiResult<String> {
+        #[cfg(feature = "kat")]
+        if let Some(counter) = &self.counter_ids {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(format!("00000000-0000-7000-8000-{n:012x}"));
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

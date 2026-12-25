@@ -31,6 +31,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy -p pqc-agility-ffi --features kat --all-targets --locked -- -D warnings
       - name: unsafe code only in the permitted modules (engineering standards 3.2)
         run: bash ci/check-unsafe.sh
 
@@ -50,6 +51,9 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --locked
+      # The reference vectors every language's native backend must match (Core operations, with
+      # replayed randomness), checked against the core on each platform.
+      - run: cargo test --locked -p pqc-agility-ffi --features kat --test core_vectors
 
   msrv:
     name: Minimum supported Rust version (1.89)

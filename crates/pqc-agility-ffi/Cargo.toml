@@ -30,9 +30,18 @@ base64 = "0.22"
 serde_json = "1"
 zeroize = "1"
 
+[features]
+# Reference vectors only: CoreHandle::open_for_vectors (a given provider chain, counter handle ids).
+# Never enabled in release builds.
+kat = []
+
 [dev-dependencies]
 # The same as pqc-agility-store-mysql's, for the MySQL end-to-end test to write the application table.
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls"] }
+
+[[test]]
+name = "core_vectors"
+required-features = ["kat"]
 
 # The workspace forbids unsafe code; this crate denies it and allows it only in `src/abi.rs`,
 # the C boundary (engineering standards, Section 3.2), like `provider-openssl/src/ffi.rs`.
