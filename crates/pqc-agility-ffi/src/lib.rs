@@ -23,7 +23,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use pqc_agility_core::crypto_core::{Binding, CryptoError, FieldContext, KeyStatus};
 use pqc_agility_core::engine::{Engine, StoreError};
 use pqc_agility_core::provisioning::{
-    ActorContext, AssignmentSubject, FieldPolicySpec, KeyVersionRequest, ProvisioningError,
+    ActionFilter, ActorContext, AssignmentSubject, FieldPolicySpec, KeyVersionRequest,
+    ProvisioningError,
 };
 use pqc_agility_core::storage::StoredValue;
 use serde_json::{Value, json};
@@ -156,6 +157,8 @@ pub mod operations {
         "upsert_field_policy",
         "assign_profile",
         "evaluate_policy",
+        "list_actions",
+        "set_action_state",
         "verify_audit_chain",
         "write_checkpoint",
         "checkpoints",
@@ -832,8 +835,62 @@ impl ProvisioningHandle {
                     "unassigned_orgs": r.unassigned_orgs,
                     "out_of_band": r.out_of_band,
                     "inventory_observations": r.inventory_observations,
+                    "closed": r.closed,
                 })
                 .to_string()
+            }
+            "list_actions" => {
+                let states = match req.get("states") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(list)) => list
+                        .iter()
+                        .map(|s| {
+                            s.as_str().map(str::to_owned).ok_or_else(|| {
+                                FfiError::request("states must be a list of strings")
+                            })
+                        })
+                        .collect::<FfiResult<_>>()?,
+                    Some(_) => return Err(FfiError::request("states must be a list of strings")),
+                };
+                let filter = ActionFilter {
+                    states,
+                    org_id: opt_str(&req, "org_id")?.map(str::to_owned),
+                    key_label: opt_str(&req, "key_label")?.map(str::to_owned),
+                    after: opt_str(&req, "after")?.map(str::to_owned),
+                    limit: opt_u32(&req, "limit")?.unwrap_or(ActionFilter::default().limit),
+                };
+                let list = both!(self, p => p.list_actions(&filter))?;
+                let actions: Vec<Value> = list
+                    .into_iter()
+                    .map(|a| {
+                        json!({
+                            "action_id": a.action_id,
+                            "org_id": a.org_id,
+                            "key_label": a.key_label,
+                            "key_version": a.key_version,
+                            "finding_type": a.finding_type,
+                            "severity": a.severity,
+                            "description": a.description,
+                            "proposed_change": a.proposed_change,
+                            "external_due_date": a.external_due_date,
+                            "internal_due_date": a.internal_due_date,
+                            "state": a.state,
+                            "state_reason": a.state_reason,
+                            "created": a.created,
+                        })
+                    })
+                    .collect();
+                json!({ "actions": actions }).to_string()
+            }
+            "set_action_state" => {
+                let a = actor(&req)?;
+                both!(self, p => p.set_action_state(
+                    str_field(&req, "action_id")?,
+                    str_field(&req, "state")?,
+                    str_field(&req, "reason")?,
+                    &a,
+                ))?;
+                "{}".to_owned()
             }
             "export_cbom" => {
                 let options = pqc_agility_core::cbom::CbomOptions {

@@ -390,6 +390,34 @@ fn jobs(db: Db, host: &str, port: &str) {
         &json!({"job_id": job, "reason": "validated", "actor": approver}),
     )
     .unwrap();
+    // Transition actions without SQL (none for this tenant: no profile asks for changes).
+    let listed = h
+        .prov(
+            "list_actions",
+            &json!({"org_id": org, "states": ["proposed", "done"], "limit": 10}),
+        )
+        .unwrap();
+    assert_eq!(listed["actions"], json!([]), "{listed}");
+    for bad in [
+        json!({"limit": 0}),
+        json!({"states": ["closed"]}),
+        json!({"states": "done"}),
+        json!({"org_id": "x'"}),
+    ] {
+        assert_eq!(
+            h.prov("list_actions", &bad).unwrap_err()["reason"],
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    // Changing an action needs the policy administration user; this handle is the
+    // provisioning user's, which the database refuses.
+    let change = json!({"action_id": uuid(77), "state": "approved", "reason": "go",
+                        "actor": approver});
+    assert_eq!(
+        h.prov("set_action_state", &change).unwrap_err()["reason"],
+        "store_refused"
+    );
     // The format count (old and new Mode C values) is for Mode C columns only.
     let count = json!({"layout": layout, "table": "customers_example", "column": "email",
                        "org_id": org, "limit": 10});

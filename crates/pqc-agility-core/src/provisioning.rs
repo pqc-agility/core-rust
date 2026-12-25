@@ -152,6 +152,106 @@ pub struct EvaluationReport {
     pub out_of_band: u64,
     /// Provider inventory observations considered (latest per node, service, and provider).
     pub inventory_observations: u64,
+    /// Open actions about a key version that a rotation has since cut over, now `done`.
+    pub closed: u64,
+}
+
+/// Transition action states that still need work.
+pub const ACTION_OPEN_STATES: [&str; 3] = ["proposed", "approved", "in_progress"];
+
+/// Every transition action state.
+pub const ACTION_STATES: [&str; 5] = ["proposed", "approved", "in_progress", "done", "dismissed"];
+
+/// Most transition actions one `list_actions` call returns.
+pub const MAX_ACTIONS_LISTED: u32 = 500;
+
+/// Which transition actions to list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionFilter {
+    /// States to include; empty means the open ones ([`ACTION_OPEN_STATES`]).
+    pub states: Vec<String>,
+    /// Only this tenant's actions.
+    pub org_id: Option<String>,
+    /// Only actions about this key label.
+    pub key_label: Option<String>,
+    /// Paging: only actions after this `action_id` (ids are UUIDv7, so in creation order).
+    pub after: Option<String>,
+    /// At most this many, 1 to [`MAX_ACTIONS_LISTED`].
+    pub limit: u32,
+}
+
+impl Default for ActionFilter {
+    fn default() -> Self {
+        Self {
+            states: Vec::new(),
+            org_id: None,
+            key_label: None,
+            after: None,
+            limit: 100,
+        }
+    }
+}
+
+impl ActionFilter {
+    /// Checks the filter and returns the states to include.
+    pub fn checked_states(&self) -> ProvisioningResult<Vec<&str>> {
+        opt_uuid(self.org_id.as_deref(), "org_id")?;
+        opt_uuid(self.after.as_deref(), "after")?;
+        if !(1..=MAX_ACTIONS_LISTED).contains(&self.limit) {
+            return Err(ProvisioningError::Invalid("limit (1 to 500)"));
+        }
+        if self
+            .key_label
+            .as_deref()
+            .is_some_and(|l| l.is_empty() || l.len() > 200)
+        {
+            return Err(ProvisioningError::Invalid("key_label"));
+        }
+        if self.states.is_empty() {
+            return Ok(ACTION_OPEN_STATES.to_vec());
+        }
+        self.states
+            .iter()
+            .map(|s| {
+                ACTION_STATES
+                    .iter()
+                    .copied()
+                    .find(|known| known == s)
+                    .ok_or(ProvisioningError::Invalid("state"))
+            })
+            .collect()
+    }
+}
+
+/// A transition action: a policy finding and the work it asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionAction {
+    /// UUIDv7.
+    pub action_id: String,
+    /// Tenant; `None` for application scope or a deployment finding.
+    pub org_id: Option<String>,
+    /// Key label the finding concerns, if any.
+    pub key_label: Option<String>,
+    /// Key version the finding concerns, if any.
+    pub key_version: Option<u32>,
+    /// `algorithm_not_permitted`, `milestone_due`, `out_of_band_change`, and the others.
+    pub finding_type: String,
+    /// `violation`, `non_conformance`, `advisory`, or `watch`.
+    pub severity: String,
+    /// What was found.
+    pub description: String,
+    /// What to change, when the policy says.
+    pub proposed_change: Option<String>,
+    /// The authority's date (`YYYY-MM-DD`).
+    pub external_due_date: Option<String>,
+    /// The planning date, ahead of the authority's (`YYYY-MM-DD`).
+    pub internal_due_date: Option<String>,
+    /// `proposed`, `approved`, `in_progress`, `done`, or `dismissed`.
+    pub state: String,
+    /// Why the state was last changed.
+    pub state_reason: Option<String>,
+    /// When it was found (`YYYY-MM-DD HH:MM:SS`, UTC).
+    pub created: String,
 }
 
 /// A new lock-step key version set.

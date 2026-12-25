@@ -10,8 +10,9 @@
  *     invalidate_counterparty, clear_wire_cache; rotation batches: rotate_batch, validate_batch,
  *     count_subject_values
  *   - provisioning: add_key_version, change_key_status, upsert_field_policy, assign_profile,
- *     evaluate_policy, verify_audit_chain, export_cbom, register_counterparty,
- *     set_counterparty_status, import_counterparty_keys, upsert_wire_channel_policy; rotation
+ *     evaluate_policy, list_actions, set_action_state, verify_audit_chain, export_cbom,
+ *     register_counterparty, set_counterparty_status, import_counterparty_keys,
+ *     upsert_wire_channel_policy; rotation
  *     jobs: plan_rotation, approve_rotation, start_rotation, cancel_rotation, record_checks,
  *     complete_validation, cut_over; signed audit checkpoints: write_checkpoint, checkpoints,
  *     generate_checkpoint_key

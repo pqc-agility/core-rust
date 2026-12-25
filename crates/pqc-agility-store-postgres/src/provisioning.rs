@@ -43,8 +43,9 @@ use pqc_agility_core::provisioning::{
     unhex32,
 };
 pub use pqc_agility_core::provisioning::{
-    ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport, FieldPolicySpec,
-    KeyVersionRequest, ProvisioningConfig, ProvisioningError, ProvisioningResult, WirePolicySpec,
+    ActionFilter, ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport,
+    FieldPolicySpec, KeyVersionRequest, ProvisioningConfig, ProvisioningError, ProvisioningResult,
+    TransitionAction, WirePolicySpec,
 };
 use sha2::{Digest, Sha256};
 
@@ -1717,7 +1718,9 @@ impl PgProvisioning {
     /// (`YYYY-MM-DD`), detects rows changed outside the library, adds validated-module findings
     /// from the provider inventory (Section 6.2), and records new findings as `proposed`
     /// transition actions (with history and one audit event). Findings matching an open action
-    /// are not repeated. Never changes keys. Runs under the policy administration role.
+    /// are not repeated. Open actions about a key version that a rotation has since cut over
+    /// become `done` ("cut over to version N"), each with its own audit event. Never changes
+    /// keys. Runs under the policy administration role.
     pub fn evaluate_policy(
         &self,
         as_of: &str,
@@ -1912,12 +1915,38 @@ impl PgProvisioning {
             )?;
             report.proposed = report.proposed.saturating_add(1);
         }
+        // A finished rotation is what an open action about its old key version asks for. The
+        // provisioning role that cuts over cannot change actions, so they are closed here.
+        let rows = t
+            .tx
+            .query(
+                &format!(
+                    "SELECT a.action_id::text, a.org_id::text, a.state, (SELECT MAX(j.to_key_version) FROM {k}.rotation_jobs j \
+                     WHERE j.org_id IS NOT DISTINCT FROM a.org_id AND j.key_label = a.key_label \
+                     AND j.from_key_version = a.key_version AND j.state = 'cut_over') FROM {k}.crypto_transition_actions a \
+                     WHERE a.state IN ('proposed', 'approved', 'in_progress') AND a.key_version IS NOT NULL \
+                     ORDER BY a.action_id FOR UPDATE OF a"
+                ),
+                &[],
+            )
+            .map_err(dbe)?;
+        for r in &rows {
+            let Some(to) = col::<Option<i64>>(r, 3)? else {
+                continue;
+            };
+            let (id, org, from) = (text(r, 0)?, opt_text(r, 1)?, text(r, 2)?);
+            let reason = format!("cut over to version {to}");
+            self.move_action(&mut t, &id, org.as_deref(), &from, "done", &reason, actor)?;
+            report.closed = report.closed.saturating_add(1);
+        }
         t.tx.commit().map_err(dbe)?;
         Ok(report)
     }
 
     /// Moves a transition action through its workflow: `proposed -> approved | dismissed`,
-    /// `approved -> in_progress | done | dismissed`, `in_progress -> done | dismissed`.
+    /// `approved -> in_progress | done | dismissed`, `in_progress -> done | dismissed`. Runs
+    /// under the policy administration role; the database refuses the provisioning role
+    /// (`store_refused`).
     pub fn set_action_state(
         &self,
         action_id: &str,
@@ -1945,14 +1974,39 @@ impl PgProvisioning {
             .ok_or(ProvisioningError::NotFound("transition action"))?;
         let (from, org) = (text(&row, 0)?, opt_text(&row, 1)?);
         check_action_state_change(&from, state)?;
+        self.move_action(
+            &mut t,
+            action_id,
+            org.as_deref(),
+            &from,
+            state,
+            reason,
+            actor,
+        )?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    /// Records a state change of a locked transition action, with its audit event and history.
+    #[allow(clippy::too_many_arguments)]
+    fn move_action(
+        &self,
+        t: &mut Tx<'_>,
+        action_id: &str,
+        org: Option<&str>,
+        from: &str,
+        state: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        let k = self.k.clone();
         let mut ev = AuditEntry::new("transition_action_state_changed");
-        ev.org_id = org.as_deref();
+        ev.org_id = org;
         ev.target_table = Some("crypto_transition_actions");
         ev.target_id = Some(action_id);
-        ev.old_value = Some(&from);
+        ev.old_value = Some(from);
         ev.new_value = Some(state);
         ev.details = serde_json::json!({ "reason": reason });
-        let audit_id = self.audit(&mut t, actor, ev)?;
+        let audit_id = self.audit(t, actor, ev)?;
         let (now, epoch) = (t.now, t.epoch());
         t.tx
             .execute(
@@ -1965,14 +2019,65 @@ impl PgProvisioning {
             )
             .map_err(dbe)?;
         self.snapshot(
-            &mut t,
+            t,
             "crypto_transition_actions",
             action_id,
             "update",
             &audit_id,
             actor,
-        )?;
-        t.tx.commit().map_err(dbe)
+        )
+    }
+
+    /// Transition actions, oldest first, at most `filter.limit`; page with `filter.after`.
+    /// Reads only; the provisioning and policy administration roles can run it.
+    pub fn list_actions(&self, filter: &ActionFilter) -> ProvisioningResult<Vec<TransitionAction>> {
+        let states: Vec<String> = filter
+            .checked_states()?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let k = &self.k;
+        let limit = i64::from(filter.limit);
+        let mut conn = self.pool.get()?;
+        let rows = conn
+            .client()?
+            .query(
+                &format!(
+                    "SELECT action_id::text, org_id::text, key_label, key_version, finding_type, severity, description, \
+                     proposed_change, external_due_date::text, internal_due_date::text, state, state_reason, \
+                     to_char(created_datetime, 'YYYY-MM-DD HH24:MI:SS') FROM {k}.crypto_transition_actions \
+                     WHERE state = ANY($1) AND ($2::text IS NULL OR org_id = $2::text::uuid) \
+                     AND ($3::text IS NULL OR key_label = $3) AND ($4::text IS NULL OR action_id > $4::text::uuid) \
+                     ORDER BY action_id LIMIT $5"
+                ),
+                &[&states, &filter.org_id, &filter.key_label, &filter.after, &limit],
+            )
+            .map_err(dbe)?;
+        rows.iter()
+            .map(|r| {
+                Ok(TransitionAction {
+                    action_id: text(r, 0)?,
+                    org_id: opt_text(r, 1)?,
+                    key_label: opt_text(r, 2)?,
+                    key_version: col::<Option<i64>>(r, 3)?
+                        .map(|v| {
+                            u32::try_from(v).map_err(|_| {
+                                ProvisioningError::Store(StoreError::data("value out of range"))
+                            })
+                        })
+                        .transpose()?,
+                    finding_type: text(r, 4)?,
+                    severity: text(r, 5)?,
+                    description: text(r, 6)?,
+                    proposed_change: opt_text(r, 7)?,
+                    external_due_date: opt_text(r, 8)?,
+                    internal_due_date: opt_text(r, 9)?,
+                    state: text(r, 10)?,
+                    state_reason: opt_text(r, 11)?,
+                    created: text(r, 12)?,
+                })
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------------------- audit chain

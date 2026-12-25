@@ -50,8 +50,8 @@ pub use pqc_agility_core::engine::{
     SubjectValueCount, ValidationCheck, ValidationReport,
 };
 pub use pqc_agility_core::provisioning::{
-    ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport, FieldPolicySpec,
-    KeyVersionRequest, WirePolicySpec,
+    ActionFilter, ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport,
+    FieldPolicySpec, KeyVersionRequest, TransitionAction, WirePolicySpec,
 };
 pub use pqc_agility_core::storage::StoredValue;
 

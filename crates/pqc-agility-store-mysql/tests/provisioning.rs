@@ -25,8 +25,8 @@ use pqc_agility_core::provider::CryptoProvider;
 use pqc_agility_provider_aws_lc::AwsLcProvider;
 use pqc_agility_store_mysql::dev::{DevSecretStore, DevSecretWriter};
 use pqc_agility_store_mysql::provisioning::{
-    ActorContext, AssignmentSubject, CounterpartyKeyImport, FieldPolicySpec, KeyVersionRequest,
-    MySqlProvisioning, ProvisioningConfig, ProvisioningError,
+    ActionFilter, ActorContext, AssignmentSubject, CounterpartyKeyImport, FieldPolicySpec,
+    KeyVersionRequest, MySqlProvisioning, ProvisioningConfig, ProvisioningError,
 };
 use pqc_agility_store_mysql::{MySqlConfig, MySqlStore};
 
@@ -743,6 +743,153 @@ fn policy_profiles_govern_new_keys_and_evaluation() {
         .unwrap();
     assert_eq!(e.count("SELECT COUNT(*) FROM security_keys.crypto_transition_actions_history WHERE action_id = ?", &action), 3);
     assert!(admin.verify_audit_chain().is_ok());
+}
+
+/// Open actions can be listed without SQL, and once a rotation has cut over, the next
+/// evaluation closes the actions about the old key version.
+#[test]
+fn actions_are_listed_and_closed_after_a_cut_over() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = require_env!();
+    let (org, planner, approver) = (uuid(), actor(), actor());
+    let admin = e.policy_admin();
+    let p = e.dev();
+    p.add_key_version(&request(&org, "pre-hybrid"), &planner)
+        .unwrap();
+    // The tenant then follows a profile that asks for hybrids: version 1 draws findings.
+    admin
+        .assign_profile(
+            &AssignmentSubject::Tenant(org.clone()),
+            "EU_BSI_HYBRID",
+            "2026-01-01",
+            &planner,
+        )
+        .unwrap();
+    let report = admin.evaluate_policy("2026-12-25", &planner).unwrap();
+    assert_eq!(report.closed, 0);
+    let mine = ActionFilter {
+        org_id: Some(org.clone()),
+        key_label: Some("pre-hybrid".into()),
+        ..ActionFilter::default()
+    };
+    let open = p.list_actions(&mine).unwrap();
+    assert!(!open.is_empty(), "{report:?}");
+    assert!(open.iter().all(|a| a.key_version == Some(1)
+        && a.state == "proposed"
+        && a.org_id.as_deref() == Some(org.as_str())));
+    // Paging: one at a time, in creation order.
+    let first = p
+        .list_actions(&ActionFilter {
+            limit: 1,
+            ..mine.clone()
+        })
+        .unwrap();
+    assert_eq!(first, open[..1]);
+    let rest = p
+        .list_actions(&ActionFilter {
+            after: Some(first[0].action_id.clone()),
+            ..mine.clone()
+        })
+        .unwrap();
+    assert_eq!(rest, open[1..]);
+    // An operator takes one on.
+    admin
+        .set_action_state(
+            &open[0].action_id,
+            "approved",
+            "rotate to a hybrid",
+            &approver,
+        )
+        .unwrap();
+
+    // The rotation to a hybrid version 2.
+    let mut hybrid = request(&org, "pre-hybrid");
+    hybrid.kem_algorithm = Some("X25519MLKEM768".into());
+    hybrid.ds_algorithm = "MLDSA65-Ed25519-SHA512".into();
+    p.add_key_version(&hybrid, &planner).unwrap();
+    let job = p
+        .plan_rotation(
+            Some(&org),
+            "pre-hybrid",
+            1,
+            2,
+            "replica://ro-1",
+            "mysql://target",
+            &planner,
+        )
+        .unwrap();
+    p.approve_rotation(&job, &approver).unwrap();
+    p.start_rotation(&job, &planner).unwrap();
+    for check in ["row_count", "signature_verification"] {
+        p.record_validation(&job, check, Some("customers"), None, None, true, &planner)
+            .unwrap();
+    }
+    assert!(p.complete_validation(&job, &planner).unwrap());
+    p.cut_over(&job, "validated cutover", &planner).unwrap();
+    // The cut-over itself leaves the actions alone (the provisioning role cannot change them).
+    assert_eq!(p.list_actions(&mine).unwrap().len(), open.len());
+
+    let report = admin.evaluate_policy("2026-12-25", &planner).unwrap();
+    assert_eq!(report.closed, open.len() as u64, "{report:?}");
+    let still_open = p.list_actions(&mine).unwrap();
+    assert!(
+        still_open.iter().all(|a| a.key_version != Some(1)),
+        "{still_open:?}"
+    );
+    let done = p
+        .list_actions(&ActionFilter {
+            states: vec!["done".into()],
+            ..mine.clone()
+        })
+        .unwrap();
+    assert_eq!(done.len(), open.len());
+    assert!(
+        done.iter()
+            .all(|a| a.state_reason.as_deref() == Some("cut over to version 2"))
+    );
+    // Each closed action has its own history row and audit event; the chain still verifies.
+    for a in &done {
+        assert!(e.count("SELECT COUNT(*) FROM security_keys.crypto_transition_actions_history WHERE action_id = ?", &a.action_id) >= 2);
+    }
+    assert_eq!(
+        admin
+            .evaluate_policy("2026-12-25", &planner)
+            .unwrap()
+            .closed,
+        0
+    );
+    assert!(admin.verify_audit_chain().is_ok());
+
+    // Filters are checked.
+    for bad in [
+        ActionFilter {
+            limit: 0,
+            ..ActionFilter::default()
+        },
+        ActionFilter {
+            limit: 501,
+            ..ActionFilter::default()
+        },
+        ActionFilter {
+            states: vec!["closed".into()],
+            ..ActionFilter::default()
+        },
+        ActionFilter {
+            org_id: Some("x'".into()),
+            ..ActionFilter::default()
+        },
+        ActionFilter {
+            after: Some("not-a-uuid".into()),
+            ..ActionFilter::default()
+        },
+    ] {
+        assert!(
+            matches!(p.list_actions(&bad), Err(ProvisioningError::Invalid(_))),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]

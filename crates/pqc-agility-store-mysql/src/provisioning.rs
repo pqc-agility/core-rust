@@ -46,11 +46,19 @@ use crate::{ident, time};
 
 // The request, settings, and result types are shared with the other store adapters.
 pub use pqc_agility_core::provisioning::{
-    ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport, FieldPolicySpec,
-    KeyVersionRequest, ProvisioningConfig, ProvisioningError, ProvisioningResult, WirePolicySpec,
+    ActionFilter, ActorContext, AssignmentSubject, CounterpartyKeyImport, EvaluationReport,
+    FieldPolicySpec, KeyVersionRequest, ProvisioningConfig, ProvisioningError, ProvisioningResult,
+    TransitionAction, WirePolicySpec,
 };
 
 type Event<'a> = AuditEntry<'a>;
+
+/// Column `i` of a row, converted.
+fn take<T: mysql::prelude::FromValue>(row: &mut mysql::Row, i: usize) -> ProvisioningResult<T> {
+    row.take_opt(i)
+        .ok_or(ProvisioningError::Store(StoreError::data("missing column")))?
+        .map_err(|_| ProvisioningError::Store(StoreError::data("unexpected column type")))
+}
 
 fn dbe(e: mysql::Error) -> ProvisioningError {
     ProvisioningError::Store(crate::db(e))
@@ -1650,7 +1658,9 @@ impl MySqlProvisioning {
     /// (`YYYY-MM-DD`), detects rows changed outside the library, adds validated-module findings
     /// from the provider inventory (Section 6.2), and records new findings as `proposed`
     /// transition actions (with history and one audit event). Findings matching an open action
-    /// are not repeated. Never changes keys. Runs under the policy administration role.
+    /// are not repeated. Open actions about a key version that a rotation has since cut over
+    /// become `done` ("cut over to version N"), each with its own audit event. Never changes
+    /// keys. Runs under the policy administration role.
     pub fn evaluate_policy(
         &self,
         as_of: &str,
@@ -1839,12 +1849,37 @@ impl MySqlProvisioning {
             )?;
             report.proposed = report.proposed.saturating_add(1);
         }
+        // A finished rotation is what an open action about its old key version asks for. The
+        // provisioning role that cuts over cannot change actions, so they are closed here.
+        let rows: Vec<(String, Option<String>, String, Option<u32>)> = t
+            .tx
+            .exec(
+                format!(
+                    "SELECT a.action_id, a.org_id, CAST(a.state AS CHAR), (SELECT MAX(j.to_key_version) FROM {k}.rotation_jobs j \
+                     WHERE j.org_id <=> a.org_id AND j.key_label = a.key_label AND j.from_key_version = a.key_version \
+                     AND j.state = 'cut_over') FROM {k}.crypto_transition_actions a \
+                     WHERE a.state IN ('proposed', 'approved', 'in_progress') AND a.key_version IS NOT NULL \
+                     ORDER BY a.action_id FOR UPDATE"
+                ),
+                (),
+            )
+            .map_err(dbe)?;
+        for (id, org, from, to) in rows {
+            let Some(to) = to else {
+                continue;
+            };
+            let reason = format!("cut over to version {to}");
+            self.move_action(&mut t, &id, org.as_deref(), &from, "done", &reason, actor)?;
+            report.closed = report.closed.saturating_add(1);
+        }
         t.tx.commit().map_err(dbe)?;
         Ok(report)
     }
 
     /// Moves a transition action through its workflow: `proposed -> approved | dismissed`,
-    /// `approved -> in_progress | done | dismissed`, `in_progress -> done | dismissed`.
+    /// `approved -> in_progress | done | dismissed`, `in_progress -> done | dismissed`. Runs
+    /// under the policy administration role; the database refuses the provisioning role
+    /// (`store_refused`).
     pub fn set_action_state(
         &self,
         action_id: &str,
@@ -1865,14 +1900,39 @@ impl MySqlProvisioning {
             .map_err(dbe)?;
         let (from, org) = row.ok_or(ProvisioningError::NotFound("transition action"))?;
         check_action_state_change(&from, state)?;
+        self.move_action(
+            &mut t,
+            action_id,
+            org.as_deref(),
+            &from,
+            state,
+            reason,
+            actor,
+        )?;
+        t.tx.commit().map_err(dbe)
+    }
+
+    /// Records a state change of a locked transition action, with its audit event and history.
+    #[allow(clippy::too_many_arguments)]
+    fn move_action(
+        &self,
+        t: &mut Tx<'_>,
+        action_id: &str,
+        org: Option<&str>,
+        from: &str,
+        state: &str,
+        reason: &str,
+        actor: &ActorContext,
+    ) -> ProvisioningResult<()> {
+        let k = self.k.clone();
         let mut ev = Event::new("transition_action_state_changed");
-        ev.org_id = org.as_deref();
+        ev.org_id = org;
         ev.target_table = Some("crypto_transition_actions");
         ev.target_id = Some(action_id);
-        ev.old_value = Some(&from);
+        ev.old_value = Some(from);
         ev.new_value = Some(state);
         ev.details = serde_json::json!({ "reason": reason });
-        let audit_id = self.audit(&mut t, actor, ev)?;
+        let audit_id = self.audit(t, actor, ev)?;
         let (now, epoch) = (
             time::datetime(t.now_ms),
             i64::try_from(t.now_ms).unwrap_or(i64::MAX),
@@ -1887,14 +1947,63 @@ impl MySqlProvisioning {
             )
             .map_err(dbe)?;
         self.snapshot(
-            &mut t,
+            t,
             "crypto_transition_actions",
             action_id,
             "update",
             &audit_id,
             actor,
-        )?;
-        t.tx.commit().map_err(dbe)
+        )
+    }
+
+    /// Transition actions, oldest first, at most `filter.limit`; page with `filter.after`.
+    /// Reads only; the provisioning and policy administration roles can run it.
+    pub fn list_actions(&self, filter: &ActionFilter) -> ProvisioningResult<Vec<TransitionAction>> {
+        let states = filter.checked_states()?;
+        let k = &self.k;
+        let marks = vec!["?"; states.len()].join(", ");
+        let mut params: Vec<mysql::Value> = states.iter().map(|s| (*s).into()).collect();
+        params.extend([
+            filter.org_id.clone().into(),
+            filter.org_id.clone().into(),
+            filter.key_label.clone().into(),
+            filter.key_label.clone().into(),
+            filter.after.clone().into(),
+            filter.after.clone().into(),
+            filter.limit.into(),
+        ]);
+        let mut conn = self.pool.get_conn().map_err(dbe)?;
+        let rows: Vec<mysql::Row> = conn
+            .exec(
+                format!(
+                    "SELECT action_id, org_id, key_label, key_version, finding_type, severity, description, proposed_change, \
+                     DATE_FORMAT(external_due_date, '%Y-%m-%d'), DATE_FORMAT(internal_due_date, '%Y-%m-%d'), \
+                     CAST(state AS CHAR), state_reason, DATE_FORMAT(created_datetime, '%Y-%m-%d %H:%i:%s') \
+                     FROM {k}.crypto_transition_actions WHERE state IN ({marks}) AND (? IS NULL OR org_id = ?) \
+                     AND (? IS NULL OR key_label = ?) AND (? IS NULL OR action_id > ?) ORDER BY action_id LIMIT ?"
+                ),
+                mysql::Params::Positional(params),
+            )
+            .map_err(dbe)?;
+        rows.into_iter()
+            .map(|mut r| {
+                Ok(TransitionAction {
+                    action_id: take(&mut r, 0)?,
+                    org_id: take(&mut r, 1)?,
+                    key_label: take(&mut r, 2)?,
+                    key_version: take(&mut r, 3)?,
+                    finding_type: take(&mut r, 4)?,
+                    severity: take(&mut r, 5)?,
+                    description: take(&mut r, 6)?,
+                    proposed_change: take(&mut r, 7)?,
+                    external_due_date: take(&mut r, 8)?,
+                    internal_due_date: take(&mut r, 9)?,
+                    state: take(&mut r, 10)?,
+                    state_reason: take(&mut r, 11)?,
+                    created: take(&mut r, 12)?,
+                })
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------------------- audit chain
