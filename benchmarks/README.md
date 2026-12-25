@@ -118,10 +118,10 @@ Two measurements varied by about 13% between repetitions, each because of a sing
 
 | Key cache | Shared key: protect / search / open | Public-key envelope: protect / search / open |
 | :--- | :--- | :--- |
-| Off | 6 / 3 / 6 | 8 / 4 / 9 |
+| Off | 3 / 1 / 3 | 4 / 1 / 5 |
 | On, 300 s | 0 / 0 / 0 | 0 / 0 / 0.05 |
 
-With the cache off, each call reads each of its keys twice: the C interface turns values into their stored form and back, and each conversion looks the keys up again. A fix is planned.
+With the cache off, each call reads each of its keys once (a search only its blind-index key), and a call to OpenBao on the same computer took 3 to 10 ms. Until 25 December each call read its keys twice, because the stored-form conversions of the C interface looked them up again; that took 7.5 to 18 ms.
 
 **Python and PHP** (`BINDING=python` or `php`, `BINDING_DIR`): the packages, in one process at 50 rounds a second, with the database frozen, unreachable and holding connections. Every failure reached the application as `PqcaError` (Python) or `PqcaException` (PHP) with the reason `store_unavailable`, within 3.2 s; back within 1 s; memory level (Python 25 to 26 MB, PHP 32 to 33 MB). Results in each package's `benchmarks/failures.csv`.
 

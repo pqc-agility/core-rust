@@ -167,6 +167,78 @@ fn protect_open_and_search() {
     assert_eq!(q, vec![v.blind_index.clone().unwrap()]);
 }
 
+/// Counts what the engine reads from the secrets store.
+struct CountingSecrets {
+    store: Arc<MemoryStore>,
+    reads: AtomicU64,
+}
+
+impl pqc_agility_core::engine::SecretKeyStore for CountingSecrets {
+    fn load(
+        &self,
+        reference: &str,
+    ) -> pqc_agility_core::engine::StoreResult<zeroize::Zeroizing<Vec<u8>>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.store.load(reference)
+    }
+}
+
+#[test]
+fn secret_reads_without_the_key_cache() {
+    // With the key cache off, every call reads its keys: the stored-form conversions read none,
+    // and a search reads only the blind-index key.
+    let s = setup();
+    s.store
+        .put_policy(SERVICE, "customers", "email", email_policy());
+    s.store
+        .provision(
+            &s.chain,
+            &binding("customer-pii", 1),
+            &spec("ML-DSA-65", None, true),
+        )
+        .unwrap();
+    let secrets = Arc::new(CountingSecrets {
+        store: s.store.clone(),
+        reads: AtomicU64::new(0),
+    });
+    let engine = Engine::new(
+        SERVICE,
+        s.chain.clone(),
+        s.store.clone(),
+        secrets.clone(),
+        s.store.clone(),
+        s.clock.clone(),
+        0,
+    );
+    let reads = || secrets.reads.swap(0, Ordering::SeqCst);
+    let v = engine
+        .protect_field(&ctx("email"), b"alice@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(
+        reads(),
+        3,
+        "protect: encryption, signature and blind-index keys"
+    );
+    let stored = engine.to_stored(&v).unwrap();
+    let back = engine.from_stored(&stored).unwrap();
+    assert_eq!(back, v);
+    assert_eq!(reads(), 0, "stored-form conversions");
+    assert_eq!(
+        *engine.open_field(&ctx("email"), &back).unwrap(),
+        b"alice@example.com"
+    );
+    assert_eq!(reads(), 3, "open");
+    let q = engine
+        .blind_index_query_values("customers", "email", "alice@example.com", Some(ORG))
+        .unwrap();
+    assert_eq!(q, vec![stored.blind_index.clone().unwrap()]);
+    assert_eq!(reads(), 1, "search: the blind-index key only");
+    // A value whose key version does not exist still fails to convert.
+    let mut unknown = stored.clone();
+    unknown.binding.key_version = 9;
+    assert_eq!(reason(engine.from_stored(&unknown)), Reason::KeyNotFound);
+}
+
 #[test]
 fn rotation_cache_and_status() {
     let s = setup();

@@ -765,7 +765,42 @@ pub struct KeyResolver {
     cache: Mutex<HashMap<Binding, CacheEntry>>,
     own_authentication: TtlCache<Binding, Arc<AuthenticationKey>>,
     own_encryption: TtlCache<Binding, Arc<EncryptionKey>>,
+    blind_index_only: TtlCache<Binding, BlindIndexKeys>,
+    /// Encodings are public metadata fixed when a key version is created, so they are kept
+    /// whatever the key cache's lifetime: converting a value to or from its stored text form
+    /// then reads no key material.
+    encodings: Mutex<HashMap<Binding, ValueEncodings>>,
 }
+
+/// The blind-index keys of one key version, from its fully resolved keys or loaded alone.
+#[derive(Clone)]
+pub enum BlindIndexKeys {
+    /// Taken from the cached keys of the version.
+    Resolved(Arc<ResolvedFieldKeys>),
+    /// Loaded alone, with the version's blind-index encoding.
+    Only(Arc<Vec<BlindIndexKey>>, TextEncoding),
+}
+
+impl BlindIndexKeys {
+    /// The keys.
+    pub fn keys(&self) -> &[BlindIndexKey] {
+        match self {
+            Self::Resolved(k) => &k.blind_index,
+            Self::Only(k, _) => k,
+        }
+    }
+
+    /// The version's blind-index encoding.
+    pub fn encoding(&self) -> TextEncoding {
+        match self {
+            Self::Resolved(k) => k.encodings.blind_index,
+            Self::Only(_, e) => *e,
+        }
+    }
+}
+
+/// Most key versions whose encodings are kept; the map starts again past it.
+const MAX_ENCODINGS: usize = 4096;
 
 impl KeyResolver {
     /// Creates a resolver; `key_cache_ttl_seconds` bounds how long resolved keys stay in memory.
@@ -786,7 +821,24 @@ impl KeyResolver {
             cache: Mutex::new(HashMap::new()),
             own_authentication: TtlCache::new(ttl_ms),
             own_encryption: TtlCache::new(ttl_ms),
+            blind_index_only: TtlCache::new(ttl_ms),
+            encodings: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn encodings_map(&self) -> std::sync::MutexGuard<'_, HashMap<Binding, ValueEncodings>> {
+        // A poisoned lock only means another thread panicked while holding it; the map is still usable.
+        self.encodings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn keep_encodings(&self, binding: &Binding, encodings: ValueEncodings) {
+        let mut map = self.encodings_map();
+        if map.len() >= MAX_ENCODINGS {
+            map.clear();
+        }
+        map.insert(binding.clone(), encodings);
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<Binding, CacheEntry>> {
@@ -802,6 +854,8 @@ impl KeyResolver {
         self.cache().remove(binding);
         self.own_authentication.remove(binding);
         self.own_encryption.remove(binding);
+        self.blind_index_only.remove(binding);
+        self.encodings_map().remove(binding);
     }
 
     /// Drops every cached key.
@@ -809,6 +863,8 @@ impl KeyResolver {
         self.cache().clear();
         self.own_authentication.clear();
         self.own_encryption.clear();
+        self.blind_index_only.clear();
+        self.encodings_map().clear();
     }
 
     /// This deployment's signature or MAC key for a binding, cached (wire envelopes).
@@ -856,6 +912,84 @@ impl KeyResolver {
         self.resolve_with(binding, true).await
     }
 
+    /// The stored-text encodings of one key version, from its metadata only: no key material
+    /// is read.
+    pub async fn encodings(&self, binding: &Binding) -> CoreResult<ValueEncodings> {
+        let now = self.clock.now_epoch_ms();
+        if let Some(keys) = self.cached(binding, now, false) {
+            return Ok(keys.encodings);
+        }
+        if let Some(e) = self.encodings_map().get(binding) {
+            return Ok(*e);
+        }
+        let not_found = || CryptoError::new(Reason::KeyNotFound);
+        let mut encodings = ValueEncodings::default();
+        if let Some(b) = self
+            .metadata
+            .blind_index_key(binding)
+            .await
+            .map_err(store)?
+        {
+            encodings.blind_index = b.output_encoding;
+        }
+        encodings.value = self
+            .metadata
+            .encryption_key(binding)
+            .await
+            .map_err(store)?
+            .ok_or_else(not_found)?
+            .output_encoding;
+        encodings.signature = self
+            .metadata
+            .signature_key(binding)
+            .await
+            .map_err(store)?
+            .ok_or_else(not_found)?
+            .output_encoding;
+        self.keep_encodings(binding, encodings);
+        Ok(encodings)
+    }
+
+    /// The blind-index keys of one key version, for searching: its encryption and signature
+    /// keys are not loaded.
+    pub async fn resolve_blind_index(&self, binding: &Binding) -> CoreResult<BlindIndexKeys> {
+        let now = self.clock.now_epoch_ms();
+        if let Some(keys) = self.cached(binding, now, false) {
+            return Ok(BlindIndexKeys::Resolved(keys));
+        }
+        if let Some(found) = self.blind_index_only.get(binding, now) {
+            return Ok(found);
+        }
+        let (keys, encoding) = self.load_blind_index(binding).await?;
+        let found = BlindIndexKeys::Only(Arc::new(keys), encoding);
+        self.blind_index_only
+            .insert(binding.clone(), found.clone(), now);
+        Ok(found)
+    }
+
+    async fn load_blind_index(
+        &self,
+        binding: &Binding,
+    ) -> CoreResult<(Vec<BlindIndexKey>, TextEncoding)> {
+        let bi = self
+            .metadata
+            .blind_index_key(binding)
+            .await
+            .map_err(store)?;
+        Ok(match bi {
+            Some(b) => (
+                vec![BlindIndexKey {
+                    key: self.import(&b.algorithm, &b.key_ref, None).await?,
+                    binding: b.binding,
+                    status: b.status,
+                    algorithm: b.algorithm,
+                }],
+                b.output_encoding,
+            ),
+            None => (Vec::new(), TextEncoding::default()),
+        })
+    }
+
     async fn resolve_with(
         &self,
         binding: &Binding,
@@ -879,23 +1013,10 @@ impl KeyResolver {
     }
 
     async fn load(&self, binding: &Binding, to_open: bool) -> CoreResult<ResolvedFieldKeys> {
-        let bi = self
-            .metadata
-            .blind_index_key(binding)
-            .await
-            .map_err(store)?;
-        let mut encodings = ValueEncodings::default();
-        let blind_index = match bi {
-            Some(b) => {
-                encodings.blind_index = b.output_encoding;
-                vec![BlindIndexKey {
-                    key: self.import(&b.algorithm, &b.key_ref, None).await?,
-                    binding: b.binding,
-                    status: b.status,
-                    algorithm: b.algorithm,
-                }]
-            }
-            None => Vec::new(),
+        let (blind_index, bi_encoding) = self.load_blind_index(binding).await?;
+        let mut encodings = ValueEncodings {
+            blind_index: bi_encoding,
+            ..ValueEncodings::default()
         };
         let not_found = || CryptoError::new(Reason::KeyNotFound);
         let enc = self
@@ -912,6 +1033,7 @@ impl KeyResolver {
             .ok_or_else(not_found)?;
         encodings.value = enc.output_encoding;
         encodings.signature = sig.output_encoding;
+        self.keep_encodings(binding, encodings);
         Ok(ResolvedFieldKeys {
             encryption: self.encryption_with(enc, to_open).await?,
             authentication: self.authentication_from(sig).await?,
@@ -1853,18 +1975,18 @@ impl AsyncEngine {
             .collect();
         let core = &self.core;
         self.per_version(org_id, &policy.key_label, |keys| {
-            core.compound_blind_indexes(&keys.blind_index, table, &borrowed)
+            core.compound_blind_indexes(keys, table, &borrowed)
         })
         .await
     }
 
-    /// Runs `f` for every usable key version of a label and tags the results with that version's
-    /// blind-index encoding.
+    /// Runs `f` with the blind-index keys of every usable key version of a label and tags the
+    /// results with that version's blind-index encoding.
     async fn per_version(
         &self,
         org_id: Option<&str>,
         key_label: &str,
-        f: impl Fn(&ResolvedFieldKeys) -> CoreResult<Vec<Vec<u8>>> + Send,
+        f: impl Fn(&[BlindIndexKey]) -> CoreResult<Vec<Vec<u8>>> + Send,
     ) -> CoreResult<Vec<(Vec<u8>, TextEncoding)>> {
         let versions = self
             .metadata
@@ -1878,9 +2000,9 @@ impl AsyncEngine {
                 key_label: key_label.to_owned(),
                 key_version: version,
             };
-            let keys = self.resolver.resolve(&binding).await?;
-            let encoding = keys.encodings.blind_index;
-            out.extend(f(&keys)?.into_iter().map(|b| (b, encoding)));
+            let keys = self.resolver.resolve_blind_index(&binding).await?;
+            let encoding = keys.encoding();
+            out.extend(f(keys.keys())?.into_iter().map(|b| (b, encoding)));
         }
         Ok(out)
     }
@@ -1955,7 +2077,7 @@ impl AsyncEngine {
             .ok_or(CryptoError::new(Reason::PolicyNotSupported))?;
         let core = &self.core;
         self.per_version(org_id, &policy.key_label, |keys| {
-            core.blind_indexes(&keys.blind_index, table, column, &normalized)
+            core.blind_indexes(keys, table, column, &normalized)
         })
         .await
     }
@@ -2152,7 +2274,7 @@ impl AsyncEngine {
                     let (table, column) = (&batch.table, &batch.column);
                     let lookup = encoded(
                         self.per_version(org_id, &policy.key_label, |keys| {
-                            core.blind_indexes(&keys.blind_index, table, column, &normalized)
+                            core.blind_indexes(keys, table, column, &normalized)
                         })
                         .await?,
                     );
@@ -2308,7 +2430,7 @@ impl AsyncEngine {
     /// The stored text form of a protected value, in its key version's encodings (Section 10).
     pub async fn to_stored(&self, value: &ProtectedValue) -> CoreResult<StoredValue> {
         let result = async {
-            let e = self.resolver.resolve(&value.binding).await?.encodings;
+            let e = self.resolver.encodings(&value.binding).await?;
             Ok(StoredValue {
                 binding: value.binding.clone(),
                 ciphertext: e.value.encode(&value.stored_ciphertext),
@@ -2334,7 +2456,7 @@ impl AsyncEngine {
             if let Some(b) = &value.blind_index {
                 check_encoded(b, MAX_BLIND_INDEX)?;
             }
-            let e = self.resolver.resolve(&value.binding).await?.encodings;
+            let e = self.resolver.encodings(&value.binding).await?;
             let bad = || CryptoError::new(Reason::ValueMalformed);
             let blind_index = match &value.blind_index {
                 Some(b) => Some(e.blind_index.decode(b).ok_or_else(bad)?),
