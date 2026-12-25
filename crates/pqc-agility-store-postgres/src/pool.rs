@@ -228,6 +228,7 @@ impl PgConfig {
                     idle: Vec::new(),
                     open: 0,
                     broken_at: None,
+                    abandoned: 0,
                 }),
                 freed: Condvar::new(),
             }),
@@ -288,6 +289,9 @@ struct PoolState {
     /// When a connection last turned out broken: a server restart or a network cut usually
     /// breaks every connection at once, so each one idle since then is checked before use.
     broken_at: Option<Instant>,
+    /// Connection attempts still running after their caller stopped waiting; they no longer
+    /// count in `open`.
+    abandoned: usize,
 }
 
 impl PoolState {
@@ -388,16 +392,17 @@ impl PgPool {
                 st.note_broken();
             }
             if st.open < inner.max {
+                if st.abandoned >= inner.max.saturating_mul(2) {
+                    // Twice as many attempts as the pool holds are waiting for a server that
+                    // accepted them and says nothing: do not start more threads. Below that, new
+                    // attempts can reach a server that answers again.
+                    return Err(StoreError::unavailable(
+                        "postgres connection attempts are not answered",
+                    ));
+                }
                 st.open = st.open.saturating_add(1);
                 drop(st);
-                return Self::connect(
-                    PgConn {
-                        client: None,
-                        retire_at: None,
-                        pool: inner.clone(),
-                    },
-                    left(),
-                );
+                return Self::connect(inner.clone(), left());
             }
             let wait = left();
             if wait.is_zero() {
@@ -412,25 +417,112 @@ impl PgPool {
     }
 
     /// Connects on another thread, because the driver has no time limit for a server that accepts
-    /// the connection and then says nothing. A connection that is ready too late goes to the pool;
-    /// until then it keeps its place there, so there are never more than `pool_max` attempts.
-    fn connect(mut conn: PgConn, wait: Duration) -> StoreResult<PgConn> {
+    /// the connection and then says nothing (a proxy that holds it, for example). The caller holds
+    /// a place in `open`. When its wait ends first, the attempt gives that place up and counts as
+    /// abandoned, so new attempts can start as soon as the server answers again; an abandoned
+    /// attempt that connects later joins the pool if there is room, and closes otherwise.
+    fn connect(pool: Arc<PoolInner>, wait: Duration) -> StoreResult<PgConn> {
+        let claim = Arc::new(Mutex::new(Claim::Waiting));
         let (done, result) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let (thread_pool, thread_claim) = (pool.clone(), claim.clone());
+        let started = std::thread::Builder::new()
             .name("pqca-pg-connect".into())
             .spawn(move || {
-                let connected = conn.pool.connect().map(|(client, retire_at)| {
-                    conn.client = Some(client);
-                    conn.retire_at = retire_at;
-                    conn
-                });
-                // Nobody waits any more: dropping the connection returns it to the pool.
-                let _ = done.send(connected);
-            })
-            .map_err(|_| StoreError::unavailable("cannot start a thread to connect"))?;
-        result
-            .recv_timeout(wait)
-            .map_err(|_| StoreError::unavailable("postgres connection timed out"))?
+                let connected = thread_pool.connect();
+                let mut claim = lock(&thread_claim);
+                if *claim == Claim::Abandoned {
+                    drop(claim);
+                    thread_pool.adopt(connected.ok());
+                    return;
+                }
+                *claim = Claim::Taken;
+                drop(claim);
+                // The caller's place in `open` goes with the guard; a failed attempt gives it up.
+                let sent = match connected {
+                    Ok((client, retire_at)) => Ok(PgConn {
+                        client: Some(client),
+                        retire_at,
+                        pool: thread_pool.clone(),
+                    }),
+                    Err(e) => {
+                        thread_pool.release_place();
+                        Err(e)
+                    }
+                };
+                // A guard the caller no longer receives returns its connection to the pool.
+                let _ = done.send(sent);
+            });
+        if started.is_err() {
+            pool.release_place();
+            return Err(StoreError::unavailable("cannot start a thread to connect"));
+        }
+        if let Ok(connected) = result.recv_timeout(wait) {
+            return connected;
+        }
+        let mut c = lock(&claim);
+        if *c == Claim::Taken {
+            // Ready just as the wait ended.
+            drop(c);
+            return result
+                .recv()
+                .map_err(|_| StoreError::unavailable("postgres connection timed out"))?;
+        }
+        *c = Claim::Abandoned;
+        drop(c);
+        {
+            let mut st = pool.state();
+            st.abandoned = st.abandoned.saturating_add(1);
+        }
+        pool.release_place();
+        Err(StoreError::unavailable("postgres connection timed out"))
+    }
+}
+
+/// Who gets a connection attempt's result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// The caller is still waiting.
+    Waiting,
+    /// The result is on its way to the caller.
+    Taken,
+    /// The caller stopped waiting.
+    Abandoned,
+}
+
+fn lock(claim: &Mutex<Claim>) -> MutexGuard<'_, Claim> {
+    claim.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PoolInner {
+    /// Gives up one place in `open`.
+    fn release_place(&self) {
+        let mut st = self.state();
+        st.open = st.open.saturating_sub(1);
+        drop(st);
+        self.freed.notify_one();
+    }
+
+    /// An abandoned attempt has ended: its connection joins the pool if there is room.
+    fn adopt(&self, connected: Option<(Client, Option<Instant>)>) {
+        let surplus = {
+            let mut st = self.state();
+            st.abandoned = st.abandoned.saturating_sub(1);
+            match connected {
+                Some((client, retire_at)) if st.open < self.max => {
+                    st.open = st.open.saturating_add(1);
+                    st.idle.push(Idle {
+                        client,
+                        retire_at,
+                        since: Instant::now(),
+                    });
+                    None
+                }
+                other => other,
+            }
+        };
+        // Closing takes a round trip: not while holding the lock.
+        drop(surplus);
+        self.freed.notify_one();
     }
 }
 

@@ -4,7 +4,9 @@
 // (workspace lints in Cargo.toml).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pqc_agility_core::engine::ReplayGuardStore;
@@ -104,6 +106,82 @@ fn one_break_costs_one_error() {
         }
     }
     assert!(errors <= 1, "{errors} calls failed after one break");
+}
+
+/// A relay to the test server on 127.0.0.1 that, while `silent` is set, accepts connections and
+/// says nothing, as a proxy holding them would; afterwards it forwards them.
+fn relay(silent: Arc<AtomicBool>) -> u16 {
+    let target = (
+        std::env::var("PQCA_TEST_PG_HOST").unwrap(),
+        std::env::var("PQCA_TEST_PG_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            if silent.load(Ordering::SeqCst) {
+                held.push(client);
+                continue;
+            }
+            let server = TcpStream::connect((target.0.as_str(), target.1)).unwrap();
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    port
+}
+
+/// Behind a proxy that holds connection attempts without answering, every attempt gives up its
+/// place in the pool when its caller's wait ends, so the pool connects as soon as the server
+/// answers again; and it stops starting attempts once twice `pool_max` are left waiting.
+#[test]
+fn unanswered_connection_attempts_give_up_their_place() {
+    let Some(mut c) = config(Duration::from_millis(500)) else {
+        return;
+    };
+    let silent = Arc::new(AtomicBool::new(true));
+    c.host = "127.0.0.1".into();
+    c.port = relay(silent.clone());
+    c.pool_max = 2;
+    let pool = c.pool().unwrap();
+    // Every place holds an attempt that is never answered.
+    for _ in 0..2 {
+        let start = Instant::now();
+        assert!(pool.get().is_err());
+        assert!(start.elapsed() < Duration::from_millis(1500));
+    }
+    // The server answers again: the next call connects within its time limit.
+    silent.store(false, Ordering::SeqCst);
+    let mut conn = pool.get().unwrap();
+    assert!(backend(&mut conn) > 0);
+    drop(conn);
+    // Twice pool_max waiting attempts: the next call fails at once instead of starting more.
+    silent.store(true, Ordering::SeqCst);
+    // Hold the idle connection, so that the next calls must connect.
+    let _held = pool.get().unwrap();
+    for _ in 0..2 {
+        assert!(pool.get().is_err());
+    }
+    let start = Instant::now();
+    let refused = pool.get();
+    assert!(refused.is_err());
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 /// A statement that hangs ends at the timeout, and the connection stays usable.
