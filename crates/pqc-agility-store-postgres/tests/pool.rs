@@ -70,6 +70,42 @@ fn closed_idle_connections_are_replaced() {
     }
 }
 
+/// When every connection breaks at once (a server restart, a network cut), the first call that
+/// meets a broken one fails and the pool checks the others: one error, not one per connection.
+#[test]
+fn one_break_costs_one_error() {
+    let (Some(pool), Some(other)) = (pool(TIMEOUT), pool(TIMEOUT)) else {
+        return;
+    };
+    let before: Vec<i32> = {
+        let mut held: Vec<PgConn> = (0..4).map(|_| pool.get().unwrap()).collect();
+        held.iter_mut().map(backend).collect()
+    };
+    for pid in &before {
+        let mut conn = other.get().unwrap();
+        let ended = conn
+            .client()
+            .unwrap()
+            .query_one("SELECT pg_terminate_backend($1)", &[pid]);
+        assert!(ended.unwrap().get::<_, bool>(0));
+    }
+    // Well within the time after which idle connections are checked anyway.
+    std::thread::sleep(Duration::from_millis(100));
+    let mut errors = 0;
+    for _ in 0..4 {
+        let mut conn = pool.get().unwrap();
+        match conn
+            .client()
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+        {
+            Ok(row) => assert!(!before.contains(&row.get::<_, i32>(0))),
+            Err(_) => errors += 1,
+        }
+    }
+    assert!(errors <= 1, "{errors} calls failed after one break");
+}
+
 /// A statement that hangs ends at the timeout, and the connection stays usable.
 #[test]
 fn a_statement_ends_at_the_timeout() {

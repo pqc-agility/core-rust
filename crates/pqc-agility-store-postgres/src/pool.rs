@@ -227,6 +227,7 @@ impl PgConfig {
                 state: Mutex::new(PoolState {
                     idle: Vec::new(),
                     open: 0,
+                    broken_at: None,
                 }),
                 freed: Condvar::new(),
             }),
@@ -284,6 +285,20 @@ struct Idle {
 struct PoolState {
     idle: Vec<Idle>,
     open: usize,
+    /// When a connection last turned out broken: a server restart or a network cut usually
+    /// breaks every connection at once, so each one idle since then is checked before use.
+    broken_at: Option<Instant>,
+}
+
+impl PoolState {
+    fn note_broken(&mut self) {
+        self.broken_at = Some(Instant::now());
+    }
+
+    /// Whether a connection idle since `since` must be checked before use.
+    fn suspect(&self, since: Instant) -> bool {
+        since.elapsed() >= CHECK_AFTER_IDLE || self.broken_at.is_some_and(|b| since <= b)
+    }
 }
 
 struct PoolInner {
@@ -357,6 +372,7 @@ impl PgPool {
         let mut st = inner.state();
         loop {
             while let Some(idle) = st.idle.pop() {
+                let check = st.suspect(idle.since);
                 // The check is a round trip, and closing takes time: not while holding the lock.
                 drop(st);
                 let mut conn = PgConn {
@@ -364,11 +380,12 @@ impl PgPool {
                     retire_at: idle.retire_at,
                     pool: inner.clone(),
                 };
-                if conn.usable(idle.since, left()) {
+                if conn.usable(check, left()) {
                     return Ok(conn);
                 }
                 conn.discard();
                 st = inner.state();
+                st.note_broken();
             }
             if st.open < inner.max {
                 st.open = st.open.saturating_add(1);
@@ -431,13 +448,11 @@ impl std::fmt::Debug for PgConn {
 }
 
 impl PgConn {
-    /// Whether a connection that was idle since `since` can be used.
-    fn usable(&mut self, since: Instant, wait: Duration) -> bool {
+    /// Whether an idle connection can be used; `check` asks the server first.
+    fn usable(&mut self, check: bool, wait: Duration) -> bool {
         let retired = due(self.retire_at);
         self.client.as_mut().is_some_and(|client| {
-            !client.is_closed()
-                && !retired
-                && (since.elapsed() < CHECK_AFTER_IDLE || client.is_valid(wait).is_ok())
+            !client.is_closed() && !retired && (!check || client.is_valid(wait).is_ok())
         })
     }
 
@@ -456,11 +471,13 @@ impl PgConn {
 
 impl Drop for PgConn {
     fn drop(&mut self) {
-        let keep = self
-            .client
-            .take()
-            .filter(|client| !client.is_closed() && !due(self.retire_at));
+        let client = self.client.take();
+        let broken = client.as_ref().is_some_and(Client::is_closed);
+        let keep = client.filter(|client| !client.is_closed() && !due(self.retire_at));
         let mut st = self.pool.state();
+        if broken {
+            st.note_broken();
+        }
         match keep {
             Some(client) => st.idle.push(Idle {
                 client,

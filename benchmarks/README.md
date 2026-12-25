@@ -91,12 +91,13 @@ Two measurements varied by about 13% between repetitions, each because of a sing
 | Fault | PostgreSQL 19.0 | MySQL 8.4 | MariaDB 12.3.3 |
 | :--- | :--- | :--- | :--- |
 | Frozen for 15 s (the server stops answering) | `store_busy`, `store_unavailable`; slowest 3.1 s; back after 1 s | `store_unavailable`; 2.0 s; back at once | the same as MySQL |
-| Connections reset, 3 s | `store_unavailable` at once; back after 1 s | the same | the same |
+| Connections reset, 3 s | `store_unavailable` at once; back at once | `store_unavailable` at once; back after 1 s | the same as MySQL |
 | Unreachable, 10 s | `store_unavailable` at once; back at once | the same; back after 1 s | the same; back after 1 s |
 | Connections held, no answer, 15 s | `store_busy`, `store_unavailable`; slowest 3.1 s; back after 1 s | `store_unavailable`; 2.0 s; back after 1 s | the same as MySQL |
 | Restarted, at a new address (connecting directly) | back 2 s after the restart | back after 3 s | back after 2 s |
 
-- **No wrong value** in any run: 366,351 correct rounds, each checked, including a value protected earlier opened again in every round; 21,114 rounds failed with a reason.
+- **No wrong value** in any run: 370,922 correct rounds, each checked, including a value protected earlier opened again in every round; 20,990 rounds failed with a reason.
+- **One break costs one error per pool** (PostgreSQL rows measured again on 25 December, after commit F-2): when a call finds its connection broken, the pool checks the other idle connections before handing them out. Before, each idle connection failed once on its next use: 240 failed rounds after the reset, now 0. MySQL and MariaDB: the driver checks every connection it hands out.
 - **Every failure had a reason** for the application: `store_unavailable` (try again shortly), `store_busy` (the pool was full while the database did not answer). None was reported as tampering, a wrong key or an internal error.
 - **Each call ended within the timeout and 1 second** (at most 3.1 s with a 2 s timeout): no call waited for the database to come back.
 - **Recovery needed no restart** of the application: at most 3 s after the database was back.
