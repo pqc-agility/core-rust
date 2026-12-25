@@ -1354,8 +1354,9 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
+ "base64 0.22.1",
  "pqc-agility-core",
  "pqc-agility-keywrap-awskms",
  "pqc-agility-keywrap-transit",
@@ -1366,11 +1367,12 @@ dependencies = [
  "pqc-agility-store-mysql",
  "pqc-agility-store-postgres",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
 name = "pqc-agility-aws-client"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "pqc-agility-aws-sigv4",
  "rustls",
@@ -1381,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-aws-sigv4"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "hmac 0.13.0",
  "sha2 0.11.3",
@@ -1390,10 +1392,11 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-core"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "hkdf 0.12.4",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "unicode-normalization",
@@ -1402,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-ffi"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "pqc-agility",
@@ -1432,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-keywrap-awskms"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "pqc-agility-aws-client",
@@ -1443,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-keywrap-transit"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "pqc-agility-core",
@@ -1454,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-provider-aws-lc"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "aws-lc-rs",
  "pqc-agility-core",
@@ -1463,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-provider-rustcrypto"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "aes",
  "aes-kw",
@@ -1490,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-secrets-aws"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "pqc-agility-aws-client",
@@ -1501,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-secrets-vault"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "pqc-agility-core",
@@ -1512,11 +1515,12 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-store-mysql"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "mysql",
  "pqc-agility-core",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "zeroize",
@@ -1524,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-store-postgres"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "base64 0.22.1",
  "postgres",
@@ -1541,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-agility-vault-client"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "rustls",
  "serde_json",
