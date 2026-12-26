@@ -1,0 +1,56 @@
+name: macos
+
+# The test suite on macOS, kept out of the per-push ci (Linux and Windows) because GitHub's free
+# macOS runners are scarce. It runs when started by hand (before every release: the release
+# requires a successful run on the tagged commit) and daily, only when main has moved since the
+# last successful run.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changed:
+    name: Is there a commit without a macOS run?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != schedule ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          c=$(gh run list -R "$GITHUB_REPOSITORY" --workflow macos --commit "$GITHUB_SHA" \
+                --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
+          if [ "${c:-0}" -ge 1 ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
+
+  test:
+    name: Tests (macos-latest)
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-15
+        with:
+          toolchain: stable
+      - run: cargo test --locked
+      - run: cargo test --locked -p pqc-agility-ffi --features kat --test core_vectors
