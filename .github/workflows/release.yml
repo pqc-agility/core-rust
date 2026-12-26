@@ -59,6 +59,10 @@ jobs:
                   --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
             [ "${c:-0}" -ge 1 ] || { echo "workflow $wf has no successful run for $GITHUB_SHA"; exit 1; }
           done
+          # The macOS tests run by hand (or daily) rather than on every push.
+          c=$(gh run list -R "$GITHUB_REPOSITORY" --workflow macos --commit "$GITHUB_SHA" \
+                --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
+          [ "${c:-0}" -ge 1 ] || { echo "workflow macos has no successful run for $GITHUB_SHA: start it by hand"; exit 1; }
 
   native:
     name: C library ${{ matrix.target }}
@@ -88,13 +92,11 @@ jobs:
             image: quay.io/pypa/musllinux_1_2_aarch64@sha256:7d5d2e0dea0621ba2d623a0ddf04d442892d67aeb04e2178b5579ed676dd80b0
             rustflags: -C target-feature=-crt-static
             lib: libpqc_agility.so
+          # Both Mac libraries on the Apple Silicon runner: arm64 natively, x86_64 cross-compiled and
+          # checked under Rosetta 2. Intel runners are scarce on GitHub; this needs none.
           - os: macos-15
-            target: aarch64-macos
-            deployment_target: "11.0"
-            lib: libpqc_agility.dylib
-          - os: macos-15-intel
-            target: x86_64-macos
-            deployment_target: "10.15"
+            target: macos
+            targets: aarch64-macos x86_64-macos
             lib: libpqc_agility.dylib
           - os: windows-2025
             target: x86_64-windows
@@ -116,43 +118,69 @@ jobs:
           toolchain: stable
         if: ${{ !matrix.image }}
       - name: Build
-        if: ${{ !matrix.image }}
+        if: ${{ !matrix.image && runner.os != 'macOS' }}
         shell: bash
         run: |
           cargo build --release --locked -p pqc-agility-ffi
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            # Relocatable: no build-machine path as the library's install name (then sign again).
-            install_name_tool -id "@rpath/${{ matrix.lib }}" "target/release/${{ matrix.lib }}"
-            codesign --force --sign - "target/release/${{ matrix.lib }}"
-          fi
+          mkdir -p "out/${{ matrix.target }}" && cp "target/release/${{ matrix.lib }}" "out/${{ matrix.target }}/"
         env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
           # Windows: the C runtime linked statically, so the library needs no separate runtime.
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-      - name: Archive, then load the archived library and check its version
+      - name: Build both Mac libraries (x86_64 cross-compiled)
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for t in ${{ matrix.targets }}; do
+            case "$t" in
+              aarch64-macos) triple=aarch64-apple-darwin arch=arm64 min=11.0 ;;
+              x86_64-macos) triple=x86_64-apple-darwin arch=x86_64 min=10.15 ;;
+            esac
+            MACOSX_DEPLOYMENT_TARGET=$min cargo build --release --locked -p pqc-agility-ffi --target "$triple"
+            lib="target/$triple/release/${{ matrix.lib }}"
+            [ "$(lipo -archs "$lib")" = "$arch" ] || { echo "$lib is $(lipo -archs "$lib"), not $arch"; exit 1; }
+            # Relocatable: no build-machine path as the library's install name (then sign again).
+            install_name_tool -id "@rpath/${{ matrix.lib }}" "$lib"
+            codesign --force --sign - "$lib"
+            mkdir -p "out/$t" && cp "$lib" "out/$t/"
+          done
+      - name: Rosetta 2, to load the x86_64 Mac library on this arm64 runner
+        if: ${{ runner.os == 'macOS' }}
+        run: |
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 /usr/bin/true
+      - name: Archive, then load each archived library and check its version
         shell: bash
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          name="pqc-agility-c-$version-${{ matrix.target }}"
-          mkdir -p "$name" dist
-          cp "target/release/${{ matrix.lib }}" crates/pqc-agility-ffi/include/pqc_agility.h LICENSE "$name/"
-          tar -czf "dist/$name.tar.gz" "$name"
-          rm -r "$name" && tar -xzf "dist/$name.tar.gz"
-          case "${{ matrix.target }}" in
-            *-musl) run="docker run --rm -i -e VERSION -v $PWD:/work -w /work ${{ matrix.image }} python3" ;;
-            *-windows) run=python ;;
-            *) run=python3 ;;
-          esac
-          if [ "$RUNNER_OS" = Linux ]; then readelf -d "$name/${{ matrix.lib }}" | grep NEEDED; fi
           export VERSION="$version"
-          $run - "$name/${{ matrix.lib }}" <<'EOF'
-          import ctypes, os, sys
+          mkdir -p dist
+          for t in ${{ matrix.targets || matrix.target }}; do
+            name="pqc-agility-c-$version-$t"
+            mkdir -p "$name"
+            # The build step copied the library to out/<target>/ (Linux containers: target/release).
+            if [ -f "out/$t/${{ matrix.lib }}" ]; then src="out/$t"; else src=target/release; fi
+            cp "$src/${{ matrix.lib }}" crates/pqc-agility-ffi/include/pqc_agility.h LICENSE "$name/"
+            tar -czf "dist/$name.tar.gz" "$name"
+            rm -r "$name" && tar -xzf "dist/$name.tar.gz"
+            case "$t" in
+              *-musl) run="docker run --rm -i -e VERSION -v $PWD:/work -w /work ${{ matrix.image }} python3" ;;
+              *-windows) run=python ;;
+              # The system Python is universal: arch picks the architecture it runs as.
+              aarch64-macos) run="arch -arm64 /usr/bin/python3" ;;
+              x86_64-macos) run="arch -x86_64 /usr/bin/python3" ;;
+              *) run=python3 ;;
+            esac
+            if [ "$RUNNER_OS" = Linux ]; then readelf -d "$name/${{ matrix.lib }}" | grep NEEDED; fi
+            $run - "$name/${{ matrix.lib }}" <<'EOF'
+          import ctypes, os, platform, sys
           lib = ctypes.CDLL(os.path.abspath(sys.argv[1]))
           lib.pqca_version.restype = ctypes.c_char_p
           found = lib.pqca_version().decode()
-          print(found)
+          print(platform.machine(), found)
           sys.exit(0 if os.environ["VERSION"] in found else "the library reports another version")
           EOF
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.target }}
@@ -191,7 +219,7 @@ jobs:
           pattern: native-*
           merge-multiple: true
           path: release
-      - name: Checksums (15 crates, 5 C libraries)
+      - name: Checksums (15 crates, 7 C libraries)
         run: |
           [ "$(ls release/*.crate | wc -l)" -eq 15 ] && [ "$(ls release/pqc-agility-c-*.tar.gz | wc -l)" -eq 7 ] || { ls release; exit 1; }
           (cd release && sha256sum * > SHA256SUMS)
